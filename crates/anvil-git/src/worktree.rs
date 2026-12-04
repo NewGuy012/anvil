@@ -3,11 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anvil_intent::{
-    IntentStore, TaskStatus, UpdateTaskInput, lexical_clean, safe_rel_path, validate_task_id,
-    write_atomic,
+    GlobMatcher, IntentStore, TaskStatus, Timestamp, UpdateTaskInput, lexical_clean, safe_rel_path,
+    validate_task_id, write_atomic,
 };
-use chrono::{DateTime, Utc};
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
@@ -24,7 +22,7 @@ pub struct WorktreeLease {
     pub worktree_path: PathBuf,
     pub branch: String,
     pub owned_paths: Vec<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 fn leases_dir(workspace_root: &Path) -> PathBuf {
@@ -72,7 +70,7 @@ pub fn worktree_open(
     }
 
     // Validate glob patterns upfront before modifying git or DB state.
-    build_globset(&owned_paths)?;
+    GlobMatcher::compile(&owned_paths)?;
 
     let branch = branch_name
         .map(str::to_string)
@@ -115,7 +113,7 @@ pub fn worktree_open(
         worktree_path: PathBuf::from(&rel_wt),
         branch: branch.clone(),
         owned_paths: owned_paths.clone(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     let lease = WorktreeLease {
         worktree_path: wt_path.clone(),
@@ -313,14 +311,14 @@ pub fn worktree_close(
 /// Precompiled path matcher for a `WorktreeLease`.
 pub struct LeaseMatcher<'a> {
     lease: &'a WorktreeLease,
-    globs: Option<GlobSet>,
+    globs: Option<GlobMatcher>,
 }
 
 impl WorktreeLease {
     /// Compiles this lease's `owned_paths` glob matcher once for repeated path checks.
     pub fn compile_matcher(&self) -> Result<LeaseMatcher<'_>> {
         let globs = (!self.owned_paths.is_empty())
-            .then(|| build_globset(&self.owned_paths))
+            .then(|| GlobMatcher::compile(&self.owned_paths))
             .transpose()?;
         Ok(LeaseMatcher { lease: self, globs })
     }
@@ -372,10 +370,10 @@ pub fn audit_snapshot_against_lease(
     if lease.owned_paths.is_empty() {
         return Ok(dirty);
     }
-    let globset = build_globset(&lease.owned_paths)?;
+    let matcher = GlobMatcher::compile(&lease.owned_paths)?;
     for path in &dirty {
         let norm = path.replace('\\', "/");
-        if !globset.is_match(&norm) {
+        if !matcher.is_match(&norm) {
             return Err(GitError::PathLeaseViolation {
                 task_id: lease.task_id.clone(),
                 path: norm,
@@ -452,14 +450,6 @@ pub fn worktree_prune(workspace_root: impl AsRef<Path>, dry_run: bool) -> Result
         }
     }
     Ok(pruned)
-}
-
-fn build_globset(patterns: &[String]) -> Result<GlobSet> {
-    let mut builder = GlobSetBuilder::new();
-    for pat in patterns {
-        builder.add(Glob::new(pat)?);
-    }
-    Ok(builder.build()?)
 }
 
 pub(crate) fn normalize_rel_path(worktree_root: &Path, candidate: &Path) -> Result<PathBuf> {

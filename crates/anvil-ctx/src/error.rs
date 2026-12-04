@@ -6,8 +6,8 @@ pub enum CtxError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("glob pattern error: {0}")]
-    Glob(#[from] globset::Error),
+    #[error("intent error: {0}")]
+    Intent(#[from] anvil_intent::IntentError),
 
     #[error("tree-sitter language error: {0}")]
     TreeSitter(String),

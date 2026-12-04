@@ -4,10 +4,9 @@ use std::path::Path;
 use anvil_git::{resolve_task_root, try_head_sha};
 use anvil_intent::{
     CompleteReviewJobInput, EnqueueReviewJobInput, Finding, FindingCategory, FindingConfidence,
-    FindingSeverity, IntentStore, LearningRule, OpenFindingInput, ReviewJob, ReviewVerdict,
-    RiskLevel, WalkthroughFile, validate_rel_path_syntax,
+    FindingSeverity, GlobMatcher, IntentStore, LearningRule, OpenFindingInput, ReviewJob,
+    ReviewVerdict, RiskLevel, WalkthroughFile, validate_rel_path_syntax,
 };
-use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 
 use crate::config::load_review_config;
@@ -285,9 +284,9 @@ pub fn ingest_review_output(
         .iter()
         .filter(|r| r.active)
         .filter_map(|r| {
-            Glob::new(&r.path_glob)
+            GlobMatcher::compile_one(&r.path_glob)
                 .ok()
-                .map(|g| (r, g.compile_matcher(), r.pattern.to_ascii_lowercase()))
+                .map(|m| (r, m, r.pattern.to_ascii_lowercase()))
         })
         .collect();
     let existing_open = store.list_findings(task_id.as_deref(), true)?;

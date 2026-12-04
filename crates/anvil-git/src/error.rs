@@ -15,9 +15,6 @@ pub enum GitError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("glob pattern error: {0}")]
-    Glob(#[from] globset::Error),
-
     #[error("worktree already exists for task '{0}'")]
     WorktreeExists(String),
 

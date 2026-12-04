@@ -8,8 +8,7 @@ use std::process::Command;
 use std::str::FromStr;
 
 use anvil_git::{current_head_sha, get_lease, git_ls_files, resolve_task_root};
-use anvil_intent::{IntentStore, RecordVerifyRunInput, validate_task_id, write_atomic};
-use chrono::Utc;
+use anvil_intent::{IntentStore, RecordVerifyRunInput, Timestamp, validate_task_id, write_atomic};
 
 use crate::anti_tautology::lint_tests_in_diff;
 use crate::error::{Result, VerifyError};
@@ -329,7 +328,7 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         tree_blake3: tree_after.clone(),
         clean_stamp,
         stamp_status,
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         checks,
         verified_facts: state.verified_facts,
         inferences: state.inferences,
@@ -861,7 +860,7 @@ pub fn verify_status(
             tree_blake3: current_tree,
             clean_stamp: false,
             stamp_status: StampStatus::Missing,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             checks: CheckSummary {
                 scope: "none".to_string(),
                 ..Default::default()

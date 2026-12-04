@@ -104,8 +104,8 @@ dependencies = [
 name = "anvil-ctx"
 version = "0.1.0"
 dependencies = [
+ "anvil-intent",
  "blake3",
- "globset",
  "serde",
  "tempfile",
  "thiserror",
@@ -119,8 +119,6 @@ version = "0.1.0"
 dependencies = [
  "anvil-intent",
  "blake3",
- "chrono",
- "globset",
  "serde",
  "serde_json",
  "tempfile",
@@ -131,7 +129,6 @@ dependencies = [
 name = "anvil-intent"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "rusqlite",
  "serde",
  "serde_json",
@@ -166,8 +163,6 @@ dependencies = [
  "anvil-intent",
  "anvil-verify",
  "blake3",
- "chrono",
- "globset",
  "serde",
  "serde_json",
  "tempfile",
@@ -178,16 +173,15 @@ dependencies = [
 name = "anvil-verify"
 version = "0.1.0"
 dependencies = [
+ "anvil-ctx",
  "anvil-git",
  "anvil-intent",
  "blake3",
- "chrono",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tree-sitter",
- "tree-sitter-rust",
 ]
 
 [[package]]
@@ -246,16 +240,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bstr"
-version = "1.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
-dependencies = [
- "memchr",
- "serde_core",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -297,16 +281,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "num-traits",
- "serde",
-]
 
 [[package]]
 name = "clap"
@@ -676,19 +650,6 @@ dependencies = [
  "libc",
  "r-efi",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "globset"
-version = "0.4.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
-dependencies = [
- "aho-corasick",
- "bstr",
- "log",
- "regex-automata",
- "regex-syntax",
 ]
 
 [[package]]

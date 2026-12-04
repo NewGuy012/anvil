@@ -4,11 +4,12 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 
+use anvil_ctx::{new_rust_parser, visit_ast};
 use anvil_git::{
     diff_changed_line_ranges, git_ls_files, parse_unified_diff, resolve_merge_base_target,
 };
 use anvil_intent::safe_rel_path;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::error::{Result, VerifyError};
 use crate::model::{LintViolationKind, TestLintViolation};
@@ -29,11 +30,7 @@ pub fn lint_tests_in_diff(
         return Ok(Vec::new());
     }
 
-    let mut parser = Parser::new();
-    let lang = tree_sitter_rust::LANGUAGE;
-    parser
-        .set_language(&lang.into())
-        .map_err(|e| VerifyError::TreeSitter(e.to_string()))?;
+    let mut parser = new_rust_parser()?;
 
     let mut violations = Vec::new();
     for (rel_path, ranges) in changed_ranges {
@@ -159,20 +156,6 @@ fn collect_diff_line_ranges(
     }
 
     Ok(ranges)
-}
-
-fn visit_ast<'a, R>(root: Node<'a>, mut f: impl FnMut(Node<'a>) -> ControlFlow<R>) -> Option<R> {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if let ControlFlow::Break(res) = f(node) {
-            return Some(res);
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    None
 }
 
 fn txt<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {

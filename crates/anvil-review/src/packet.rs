@@ -7,9 +7,8 @@ use anvil_git::{
     FileDiff, compute_commit_diff, compute_merge_base_diff, default_base_ref,
     diff_changed_line_ranges, resolve_task_root, try_head_sha,
 };
-use anvil_intent::{FindingComment, IntentStore, LearningRule};
+use anvil_intent::{FindingComment, GlobMatcher, IntentStore, LearningRule};
 use anvil_verify::{StampStatus, verify_status};
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{lens_instructions, load_review_config, resolve_lenses};
@@ -79,7 +78,7 @@ pub fn build_review_packet(
         compute_merge_base_diff(&target_root, Some(&resolved_base), opts.include_workdir, 3)?
     };
 
-    let ignore_set = build_globset(&config.ignore_paths)?;
+    let ignore_set = GlobMatcher::compile(&config.ignore_paths)?;
     let diffs: Vec<FileDiff> = raw_diffs
         .into_iter()
         .filter(|d| !ignore_set.is_match(&d.path))
@@ -334,14 +333,6 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
     out
 }
 
-pub(crate) fn build_globset(patterns: &[String]) -> Result<GlobSet> {
-    let mut builder = GlobSetBuilder::new();
-    for pat in patterns {
-        builder.add(Glob::new(pat)?);
-    }
-    Ok(builder.build()?)
-}
-
 pub(crate) fn filter_matching_learnings(
     learnings: &[LearningRule],
     changed_files: &[String],
@@ -352,9 +343,8 @@ pub(crate) fn filter_matching_learnings(
     learnings
         .iter()
         .filter(|rule| {
-            Glob::new(&rule.path_glob)
+            GlobMatcher::compile_one(&rule.path_glob)
                 .ok()
-                .map(|g| g.compile_matcher())
                 .is_some_and(|m| changed_files.iter().any(|f| m.is_match(f)))
         })
         .cloned()

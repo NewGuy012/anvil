@@ -21,9 +21,6 @@ pub enum ReviewError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("glob pattern error: {0}")]
-    Glob(#[from] globset::Error),
-
     #[error("invalid review input: {0}")]
     InvalidInput(String),
 

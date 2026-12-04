@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::{IntentError, Result};
@@ -9,6 +8,7 @@ use crate::model::{
     LearningRule, ReviewJob, ReviewJobStatus, ReviewVerdict, RiskLevel, WalkthroughFile,
 };
 use crate::store::{IntentStore, parse_enum, parse_json_col, parse_rfc3339};
+use crate::time::Timestamp;
 
 const REVIEW_JOB_COLS: &str = "id, task_id, commit_sha, base_ref, review_type, \
     panel_models_json, agent_backend, status, verdict, effort_score, risk_level, \
@@ -44,7 +44,7 @@ impl IntentStore {
                 .optional()?
                 .ok_or_else(|| IntentError::FindingNotFound(finding_id.to_string()))?;
 
-            let now = Utc::now();
+            let now = Timestamp::now();
             tx.execute(
                 "INSERT INTO finding_comments (finding_id, author, body, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -119,7 +119,7 @@ impl IntentStore {
             }
 
             let id = format!("REV-{}", Self::next_counter(tx, "review_seq")?);
-            let now = Utc::now();
+            let now = Timestamp::now();
             let panel_json = serde_json::to_string(&input.panel_models)?;
 
             tx.execute(
@@ -191,7 +191,7 @@ impl IntentStore {
     pub fn complete_review_job(&self, input: CompleteReviewJobInput) -> Result<ReviewJob> {
         self.run_tx_with_event("review_completed", |tx| {
             let mut job = get_review_job_with_conn(tx, &input.id)?;
-            let now = Utc::now();
+            let now = Timestamp::now();
             job.status = ReviewJobStatus::Completed;
             job.verdict = Some(input.verdict);
             job.effort_score = input.effort_score.map(|s| s.clamp(1, 5));
@@ -249,7 +249,7 @@ impl IntentStore {
     ) -> Result<ReviewJob> {
         self.run_tx_with_event("review_failed", |tx| {
             let mut job = get_review_job_with_conn(tx, id)?;
-            let now = Utc::now();
+            let now = Timestamp::now();
             job.status = ReviewJobStatus::Failed;
             job.error_msg = Some(error_msg.to_string());
             job.duration_ms = duration_ms;
@@ -374,7 +374,7 @@ impl IntentStore {
             }
 
             let id = format!("LRN-{}", Self::next_counter(tx, "learning_seq")?);
-            let now = Utc::now();
+            let now = Timestamp::now();
 
             tx.execute(
                 "INSERT INTO learnings (

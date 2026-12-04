@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use anvil_intent::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::error::VerifyError;
@@ -124,7 +124,7 @@ pub struct VerifyReport {
     pub tree_blake3: String,
     pub clean_stamp: bool,
     pub stamp_status: StampStatus,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub checks: CheckSummary,
     pub verified_facts: Vec<String>,
     pub inferences: Vec<String>,

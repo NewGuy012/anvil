@@ -6,15 +6,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anvil-ctx = { path = "../anvil-ctx" }
 anvil-git = { path = "../anvil-git" }
 anvil-intent = { path = "../anvil-intent" }
 blake3 = { workspace = true }
-chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tree-sitter = { workspace = true }
-tree-sitter-rust = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

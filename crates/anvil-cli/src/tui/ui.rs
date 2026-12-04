@@ -787,7 +787,7 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
         )));
     } else {
         for ev in app.recent_events.iter().take(6) {
-            let ts = ev.ts.format("%H:%M:%S").to_string();
+            let ts = ev.ts.format_hms();
             let tid = ev.task_id.as_deref().unwrap_or("-");
             lines.push(Line::from(vec![
                 Span::styled(format!("  {ts}  "), Style::default().fg(TEXT_MUTED)),

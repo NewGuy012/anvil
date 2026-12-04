@@ -6,8 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anvil-intent = { path = "../anvil-intent" }
 blake3 = { workspace = true }
-globset = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tree-sitter = { workspace = true }

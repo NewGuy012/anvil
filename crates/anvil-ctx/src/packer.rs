@@ -1,9 +1,9 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use anvil_intent::{GlobMatcher, safe_rel_path};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
@@ -44,8 +44,8 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
         )));
     }
 
-    let target_globs = build_globset(&opts.target_files)?;
-    let scope_globs = build_globset(&opts.scope_paths)?;
+    let target_globs = GlobMatcher::compile(&opts.target_files)?;
+    let scope_globs = GlobMatcher::compile(&opts.scope_paths)?;
     let files = collect_rust_files(root, &scope_globs, &opts.scope_paths)?;
 
     let mut parser = crate::review_ctx::new_rust_parser()?;
@@ -189,17 +189,9 @@ fn compute_reduction(raw_bytes: usize, packed_bytes: usize) -> f64 {
     }
 }
 
-fn build_globset(patterns: &[String]) -> Result<GlobSet> {
-    let mut builder = GlobSetBuilder::new();
-    for pat in patterns {
-        builder.add(Glob::new(pat)?);
-    }
-    Ok(builder.build()?)
-}
-
 pub(crate) fn collect_rust_files(
     root: &Path,
-    scope_globs: &GlobSet,
+    scope_globs: &GlobMatcher,
     raw_scopes: &[String],
 ) -> Result<Vec<(String, PathBuf)>> {
     let mut candidates = Vec::new();
@@ -453,48 +445,4 @@ fn extract_impl_summary(node: Node<'_>, bytes: &[u8], include_private: bool) -> 
     } else {
         Some(format!("{header} {{\n{}\n}}", members.join("\n")))
     }
-}
-
-pub(crate) fn safe_rel_path(root: &Path, candidate: &Path) -> Result<PathBuf> {
-    let raw = candidate.to_string_lossy();
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(CtxError::InvalidInput(format!("invalid path '{raw}'")));
-    }
-    let normalized = raw.replace('\\', "/");
-    let path = Path::new(&normalized);
-    if path.is_absolute() || normalized.starts_with('/') {
-        return Err(CtxError::InvalidInput(format!(
-            "absolute path '{raw}' is forbidden"
-        )));
-    }
-    let mut clean = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => clean.push(seg),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(CtxError::InvalidInput(format!(
-                    "path traversal outside workspace is forbidden: '{raw}'"
-                )));
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(CtxError::InvalidInput("empty target path".to_string()));
-    }
-    let mut cursor = fs::canonicalize(root)?;
-    for comp in clean.components() {
-        cursor.push(comp);
-        match fs::symlink_metadata(&cursor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(CtxError::InvalidInput(format!(
-                    "symlinks are forbidden inside repository paths: '{raw}'"
-                )));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(clean)
 }

@@ -1,10 +1,10 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IntentError;
+use crate::time::Timestamp;
 
 macro_rules! define_str_enum {
     (
@@ -135,14 +135,14 @@ pub struct Task {
     pub findings_resolved: i64,
     pub revision: i64,
     pub claimed_by: Option<String>,
-    pub claim_expires_at: Option<DateTime<Utc>>,
+    pub claim_expires_at: Option<Timestamp>,
     pub attention: AttentionState,
     pub attention_msg: Option<String>,
     pub handoff_note: Option<String>,
     pub closed_sha: Option<String>,
     pub close_evidence: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Compact YAML task card returned by `intent_get_card`.
@@ -166,13 +166,13 @@ pub struct TaskCard {
     pub resolved_findings: i64,
     pub revision: i64,
     pub claimed_by: Option<String>,
-    pub claim_expires_at: Option<DateTime<Utc>>,
+    pub claim_expires_at: Option<Timestamp>,
     pub attention: AttentionState,
     pub attention_msg: Option<String>,
     pub handoff_note: Option<String>,
     pub closed_sha: Option<String>,
     pub close_evidence: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 impl TaskCard {
@@ -445,8 +445,8 @@ pub struct Finding {
     pub status: FindingStatus,
     pub resolved_sha: Option<String>,
     pub resolution_note: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub resolved_at: Option<Timestamp>,
 }
 
 /// Input to open a new adversarial finding.
@@ -475,7 +475,7 @@ pub struct FindingComment {
     pub finding_id: String,
     pub author: String,
     pub body: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 define_str_enum! {
@@ -542,8 +542,8 @@ pub struct ReviewJob {
     pub prompt_hash: Option<String>,
     pub error_msg: Option<String>,
     pub duration_ms: Option<i64>,
-    pub created_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
 }
 
 /// Input to enqueue a background or interactive code review job.
@@ -585,7 +585,7 @@ pub struct LearningRule {
     pub source_finding_id: Option<String>,
     pub hit_count: i64,
     pub active: bool,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Input to register a new persistent review learning rule.
@@ -611,7 +611,7 @@ pub struct VerifyRunRecord {
     pub anti_tautology_ok: bool,
     pub tests_passed: i64,
     pub tests_failed: i64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Input to persist a verification run metric.
@@ -663,7 +663,7 @@ pub struct AnvilStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentEvent {
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub kind: String,
     pub task_id: Option<String>,
     pub payload: serde_json::Value,

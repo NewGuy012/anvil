@@ -5,7 +5,6 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{IntentError, Result};
@@ -15,6 +14,7 @@ use crate::model::{
     TaskCard, TaskMode, TaskStats, TaskStatus, UpdateTaskInput, VerifyRunRecord,
 };
 use crate::router::{route_task, suggest_tier};
+use crate::time::Timestamp;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS counters (
@@ -277,7 +277,7 @@ impl IntentStore {
     ) -> Result<IntentEvent> {
         Ok(IntentEvent {
             seq: Self::next_counter(tx, "event_seq")?,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             kind: kind.to_string(),
             task_id: task_id.map(str::to_string),
             payload,
@@ -374,7 +374,7 @@ impl IntentStore {
             });
             let mode = input.mode.unwrap_or(TaskMode::Implement);
             let status = TaskStatus::Open;
-            let now = Utc::now();
+            let now = Timestamp::now();
 
             tx.execute(
                 "INSERT INTO tasks (
@@ -470,7 +470,7 @@ impl IntentStore {
             let mut task = get_task_with_conn(tx, id)?;
             mutate(tx, &mut task)?;
             task.revision += 1;
-            task.updated_at = Utc::now();
+            task.updated_at = Timestamp::now();
 
             tx.execute(
                 "UPDATE tasks SET
@@ -569,7 +569,7 @@ impl IntentStore {
             ));
         }
         self.with_task_tx(id, "task_claimed", |_, task| {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let active_holder = task
                 .claimed_by
                 .as_deref()
@@ -584,8 +584,7 @@ impl IntentStore {
                 )));
             }
             task.claimed_by = Some(actor.to_string());
-            task.claim_expires_at =
-                Some(now + Duration::seconds(ttl_secs.clamp(30, 86_400) as i64));
+            task.claim_expires_at = Some(now.add_secs(ttl_secs.clamp(30, 86_400) as i64));
             if task.status == TaskStatus::Open {
                 task.status = TaskStatus::InProgress;
             }
@@ -600,7 +599,7 @@ impl IntentStore {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
         let tx = Self::begin_immediate(&mut conn)?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut swept = Vec::new();
         let mut events = Vec::new();
 
@@ -768,7 +767,7 @@ impl IntentStore {
                 Self::ensure_task_exists(tx, tid)?;
             }
 
-            let now = Utc::now();
+            let now = Timestamp::now();
             tx.execute(
                 "INSERT INTO verify_runs (
                     task_id, head_sha, tree_blake3, clean_stamp,
@@ -844,7 +843,7 @@ impl IntentStore {
             }
 
             let id = format!("F-{}", Self::next_counter(tx, "finding_seq")?);
-            let now = Utc::now();
+            let now = Timestamp::now();
             let category = input.category.unwrap_or_default();
             let confidence = input.confidence.unwrap_or_default();
 
@@ -978,7 +977,7 @@ impl IntentStore {
         self.run_tx_with_event("finding_resolved", |tx| {
             let mut finding = get_finding_with_conn(tx, id)?;
             let was_open = finding.status == FindingStatus::Open;
-            let now = Utc::now();
+            let now = Timestamp::now();
             finding.status = status;
             finding.resolved_sha = resolved_sha;
             finding.resolution_note = resolution_note;
@@ -1344,10 +1343,8 @@ fn from_sql_err<E: std::error::Error + Send + Sync + 'static>(
     rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(err))
 }
 
-pub(crate) fn parse_rfc3339(s: &str) -> rusqlite::Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| from_sql_err(0, e))
+pub(crate) fn parse_rfc3339(s: &str) -> rusqlite::Result<Timestamp> {
+    Timestamp::parse_rfc3339(s).map_err(|e| from_sql_err(0, e))
 }
 
 pub(crate) fn parse_enum<T: FromStr>(s: &str) -> rusqlite::Result<T>

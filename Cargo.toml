@@ -19,10 +19,8 @@ repository = "https://github.com/NewGuy012/anvil"
 [workspace.dependencies]
 anyhow = "1.0"
 blake3 = "1.8"
-chrono = { version = "0.4", default-features = false, features = ["now", "serde"] }
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
-globset = "0.4"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 rmcp = { version = "3.12", default-features = false, features = ["macros", "server", "transport-io"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

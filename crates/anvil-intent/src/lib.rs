@@ -1,12 +1,15 @@
 //! Local SQLite + JSONL intent tracker and task-scale router for `anvil`.
 
 pub mod error;
+pub mod glob;
 pub mod model;
 pub mod review_store;
 pub mod router;
 pub mod store;
+pub mod time;
 
 pub use error::{IntentError, Result};
+pub use glob::GlobMatcher;
 pub use model::{
     AnvilStats, AttentionState, CompleteReviewJobInput, CreateLearningInput, CreateTaskInput,
     EnqueueReviewJobInput, Finding, FindingCategory, FindingComment, FindingConfidence,
@@ -20,3 +23,4 @@ pub use store::{
     IntentStore, lexical_clean, safe_rel_path, validate_rel_path_syntax, validate_task_id,
     write_atomic,
 };
+pub use time::Timestamp;

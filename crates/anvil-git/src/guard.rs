@@ -2,8 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anvil_intent::write_atomic;
-use chrono::{DateTime, Duration, Utc};
+use anvil_intent::{Timestamp, write_atomic};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -15,13 +14,13 @@ pub const OVERRIDE_ENV_VAR: &str = "ANVIL_GIT_OVERRIDE_TOKEN";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverrideToken {
     pub token: String,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
 }
 
 impl OverrideToken {
     pub fn remaining_secs(&self) -> i64 {
-        (self.expires_at - Utc::now()).num_seconds().max(0)
+        self.expires_at.num_seconds_since(Timestamp::now()).max(0)
     }
 }
 
@@ -70,8 +69,8 @@ pub fn issue_override_token(
     fs::create_dir_all(&anvil_dir)?;
 
     let token = format!("anv-ovr-{}", random_hex(24)?);
-    let issued_at = Utc::now();
-    let expires_at = issued_at + Duration::seconds(ttl_secs.min(3600) as i64);
+    let issued_at = Timestamp::now();
+    let expires_at = issued_at.add_secs(ttl_secs.min(3600) as i64);
 
     let record = OverrideToken {
         token,
@@ -105,7 +104,7 @@ fn random_hex(bytes_len: usize) -> Result<String> {
 pub fn active_override_token(workspace_root: impl AsRef<Path>) -> Option<OverrideToken> {
     let raw = fs::read_to_string(override_token_path(workspace_root.as_ref())).ok()?;
     let record: OverrideToken = serde_json::from_str(&raw).ok()?;
-    (Utc::now() <= record.expires_at).then_some(record)
+    (Timestamp::now() <= record.expires_at).then_some(record)
 }
 
 fn verify_override_token(workspace_root: &Path, candidate: Option<&str>) -> bool {

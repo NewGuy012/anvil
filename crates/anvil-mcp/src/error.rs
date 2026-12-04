@@ -48,7 +48,7 @@ impl From<McpServerError> for ErrorData {
                 | anvil_git::GitError::Intent(_),
             )
             | McpServerError::Ctx(
-                anvil_ctx::CtxError::InvalidInput(_) | anvil_ctx::CtxError::Glob(_),
+                anvil_ctx::CtxError::InvalidInput(_) | anvil_ctx::CtxError::Intent(_),
             )
             | McpServerError::Verify(
                 anvil_verify::VerifyError::Intent(_) | anvil_verify::VerifyError::Command(_),
@@ -57,8 +57,7 @@ impl From<McpServerError> for ErrorData {
                 anvil_review::ReviewError::InvalidInput(_)
                 | anvil_review::ReviewError::Intent(_)
                 | anvil_review::ReviewError::Git(_)
-                | anvil_review::ReviewError::Ctx(_)
-                | anvil_review::ReviewError::Glob(_),
+                | anvil_review::ReviewError::Ctx(_),
             ) => ErrorData::invalid_params(err.to_string(), None),
             other => ErrorData::internal_error(other.to_string(), None),
         }

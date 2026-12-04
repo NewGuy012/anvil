@@ -3,13 +3,13 @@ use std::fs;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use globset::GlobSet;
+use anvil_intent::{GlobMatcher, safe_rel_path};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::error::{CtxError, Result};
 use crate::fence::{xml_escape_attr, xml_escape_text};
-use crate::packer::{collect_rust_files, extract_tree_symbols, safe_rel_path};
+use crate::packer::{collect_rust_files, extract_tree_symbols};
 
 /// Options controlling AST enclosing & blast-radius extraction for code reviews.
 #[derive(Debug, Clone)]
@@ -159,7 +159,7 @@ pub fn build_review_context(
     let mut neighbor_test_files = Vec::new();
 
     if opts.include_blast_radius || opts.include_neighbor_tests {
-        let empty_globs = GlobSet::empty();
+        let empty_globs = GlobMatcher::empty();
         let all_rust = collect_rust_files(root, &empty_globs, &[])?;
         let modified_stems: Vec<String> = changed_ranges
             .keys()

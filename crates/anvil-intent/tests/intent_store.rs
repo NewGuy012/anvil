@@ -411,3 +411,38 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
             .is_err()
     );
 }
+
+#[test]
+fn timestamp_rfc3339_and_glob_matcher_behave_accurately() {
+    use anvil_intent::{GlobMatcher, Timestamp};
+
+    let t_utc = Timestamp::parse_rfc3339("2024-02-29T23:59:60.123456Z").unwrap();
+    assert_eq!(t_utc.format_hms(), "23:59:59");
+    assert_eq!(t_utc.to_rfc3339(), "2024-02-29T23:59:59.123456Z");
+    let roundtrip = Timestamp::parse_rfc3339(&t_utc.to_rfc3339()).unwrap();
+    assert_eq!(roundtrip, t_utc);
+
+    let t_off = Timestamp::parse_rfc3339("2026-12-04T15:00:00-08:00").unwrap();
+    assert_eq!(t_off.format_hms(), "23:00:00");
+    assert_eq!(t_off.add_secs(90).num_seconds_since(t_off), 90);
+
+    assert!(Timestamp::parse_rfc3339("2025-02-29T00:00:00Z").is_err());
+    assert!(Timestamp::parse_rfc3339("2026-13-01T00:00:00Z").is_err());
+
+    let gm = GlobMatcher::compile(&[
+        "crates/**".to_string(),
+        "src/*.{rs,py}".to_string(),
+        "[a-c]?.toml".to_string(),
+    ])
+    .unwrap();
+    assert!(gm.is_match("crates/anvil-intent/src/lib.rs"));
+    assert!(gm.is_match("./crates"));
+    assert!(!gm.is_match("crates_other/lib.rs"));
+    assert!(gm.is_match("src/main.rs"));
+    assert!(gm.is_match("src/app.py"));
+    assert!(!gm.is_match("src/nested/main.rs"));
+    assert!(gm.is_match("a1.toml"));
+    assert!(!gm.is_match("d1.toml"));
+    assert!(GlobMatcher::compile_one("crates/[unclosed").is_err());
+    assert!(GlobMatcher::compile_one("crates/{a,b").is_err());
+}

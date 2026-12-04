@@ -12,6 +12,9 @@ pub enum VerifyError {
     #[error("intent store error: {0}")]
     Intent(#[from] anvil_intent::IntentError),
 
+    #[error("context error: {0}")]
+    Ctx(#[from] anvil_ctx::CtxError),
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 

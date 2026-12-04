@@ -11,8 +11,6 @@ anvil-git = { path = "../anvil-git" }
 anvil-intent = { path = "../anvil-intent" }
 anvil-verify = { path = "../anvil-verify" }
 blake3 = { workspace = true }
-chrono = { workspace = true }
-globset = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

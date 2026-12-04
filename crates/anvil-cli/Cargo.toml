@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
+
 [[bin]]
 name = "anvil"
 path = "src/main.rs"
@@ -18,8 +22,8 @@ anvil-mcp = { path = "../anvil-mcp" }
 anvil-review = { path = "../anvil-review" }
 anvil-verify = { path = "../anvil-verify" }
 clap = { workspace = true }
-crossterm = { workspace = true }
-ratatui = { workspace = true }
+crossterm = { workspace = true, optional = true }
+ratatui = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

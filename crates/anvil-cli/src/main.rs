@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anvil_cli::{statusline::render_statusline, tui::run_tui};
+use anvil_cli::statusline::render_statusline;
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
     GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease, execute_git_guard,
@@ -499,12 +499,27 @@ fn main() -> ExitCode {
     }
 }
 
+fn launch_tui(ws: &std::path::Path) -> Result<()> {
+    #[cfg(feature = "tui")]
+    {
+        anvil_cli::tui::run_tui(ws)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = ws;
+        anyhow::bail!(
+            "anvil was built without the `tui` feature; pass a subcommand (`anvil --help`)"
+        )
+    }
+}
+
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let ws = &cli.workspace;
 
     let Some(command) = cli.command else {
-        run_tui(ws)?;
+        launch_tui(ws)?;
         return Ok(ExitCode::SUCCESS);
     };
 
@@ -1051,7 +1066,7 @@ fn run() -> Result<ExitCode> {
             }
         }
         Commands::Ui => {
-            run_tui(ws)?;
+            launch_tui(ws)?;
         }
         Commands::Init {
             force,

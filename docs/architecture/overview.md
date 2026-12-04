@@ -12,7 +12,7 @@
 | `anvil-verify` | `HEAD`-stamped + `blake3`-fingerprinted Cargo check/clippy/test runner, AST anti-tautology test linter | `thiserror` |
 | `anvil-review` | SARIF-lite findings ledger, transcript-free `pr_bundle` (`Outcome`/`Verification`/`Risk`), `anvil doctor` | `thiserror` |
 | `anvil-mcp` | Official `rmcp` stdio server with physical `--read-only` mutating tool omission | `thiserror` -> `ErrorData` |
-| `anvil-cli` | Unified `anvil` binary, subcommands, `statusline` stdin HUD, and `stats` reporter | `anyhow` |
+| `anvil-cli` | Unified `anvil` binary, subcommands, interactive `ui`/`tui` command center, `statusline` stdin HUD, and `stats` reporter | `anyhow` |
 
 ## Local Storage Layout (`.anvil/`)
 

@@ -16,7 +16,10 @@ anvil-intent = { path = "../anvil-intent" }
 anvil-mcp = { path = "../anvil-mcp" }
 anvil-review = { path = "../anvil-review" }
 anvil-verify = { path = "../anvil-verify" }
+chrono = { workspace = true }
 clap = { workspace = true }
+crossterm = { workspace = true }
+ratatui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

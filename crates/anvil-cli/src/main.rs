@@ -1,9 +1,8 @@
-mod statusline;
-
 use std::io::{self, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use anvil_cli::{statusline::render_statusline, tui::run_tui};
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
     GuardExecOutcome, OVERRIDE_ENV_VAR, check_path_lease, execute_git_guard,
@@ -17,8 +16,6 @@ use anvil_mcp::AnvilMcpServer;
 use anvil_review::{doctor_check, finding_list, finding_open, finding_resolve, pr_bundle};
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
 use clap::{Parser, Subcommand};
-
-use crate::statusline::render_statusline;
 
 #[derive(Debug, Parser)]
 #[command(name = "anvil", version, about = "Anvil CLI & local stdio MCP server for Google Antigravity")]
@@ -119,6 +116,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Launch the interactive central human supervision command center (TUI).
+    #[command(visible_alias = "tui")]
+    Ui,
 }
 
 #[derive(Debug, Subcommand)]
@@ -560,6 +561,9 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Commands::Ui => {
+            run_tui(ws)?;
         }
     }
 

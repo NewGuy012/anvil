@@ -20,9 +20,11 @@ anyhow = "1.0"
 blake3 = "1.8"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
 git2 = { version = "0.21", default-features = false }
 globset = "0.4"
 ignore = "0.4"
+ratatui = { version = "0.30", default-features = false, features = ["all-widgets", "crossterm_0_29", "macros", "underline-color"] }
 regex = "1.13"
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

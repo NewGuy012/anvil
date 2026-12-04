@@ -25,6 +25,9 @@
 # Build the unified release binary referenced by .agents/mcp_config.json
 cargo build --release -p anvil-cli
 
+# Launch the interactive central human supervision command center (TUI)
+./target/release/anvil ui
+
 # Audit Antigravity rules, skills, symlinks, and repo hygiene
 ./target/release/anvil doctor
 
@@ -45,7 +48,17 @@ cargo build --release -p anvil-cli
 | `anvil-verify` | `HEAD`-stamped & `blake3`-fingerprinted Cargo check/clippy/test runner, AST anti-tautology test linter, and epistemic reporting |
 | `anvil-review` | SARIF-lite findings ledger (`finding_*`), transcript-free 3-section `pr_bundle` (`Outcome`, `Verification`, `Risk`), and `doctor` |
 | `anvil-mcp` | Official `rmcp` stdio MCP server physically omitting mutating tools under `--read-only` |
-| `anvil-cli` | Unified `anvil` binary, `statusline` stdin HUD (`[task-id \| tier \| worktree \| HEAD \| open findings]`), and quality `stats` |
+| `anvil-cli` | Unified `anvil` binary, `ui`/`tui` central human command center (`ratatui`), `statusline` stdin HUD, and quality `stats` |
+
+## Command Center TUI (`anvil ui` / `anvil tui`)
+
+Run `./target/release/anvil ui` for an interactive 5-tab supervision terminal:
+
+- **`1 Overview`**: Tasks, Task-Scale Router policy, worktree/lease inspector, and live `.anvil/events.jsonl` stream (`n` create task, `s` cycle status, `m` toggle `read_only`/`implement`).
+- **`2 Worktrees & Git`**: Active `.anvil/worktrees/*`, `owned_paths` violation alerts, repository `git status`, and short-lived override token issuance (`w` open, `X` close, `o` issue 120s override).
+- **`3 Verify & Lint`**: Async `HEAD`-stamped verification runner (`v`) with animated spinner, epistemic breakdown, AST anti-tautology findings, and blocker panel.
+- **`4 Findings`**: Adversarial SARIF-lite review ledger (`f` open-only filter, `x` resolve with `HEAD` SHA, `W` mark `wont_fix`).
+- **`5 Doctor & PR`**: Live `anvil doctor` hygiene audit alongside the transcript-free 3-section `pr_bundle` preview.
 
 ## Antigravity Integration Surface
 

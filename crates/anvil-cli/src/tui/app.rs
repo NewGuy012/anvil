@@ -1,0 +1,613 @@
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use anvil_git::{
+    GitStatusSnapshot, OverrideToken, WorktreeLease, audit_worktree_leases,
+    git_status_snapshot, issue_override_token, worktree_close, worktree_open, worktree_list,
+};
+use anvil_intent::{
+    AnvilStats, CreateTaskInput, Finding, FindingStatus, IntentEvent, IntentStore,
+    ListTasksFilter, ScaleRoute, Task, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
+    route_task,
+};
+use anvil_review::{DoctorReport, PrBundle, doctor_check, finding_list, finding_resolve, pr_bundle};
+use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
+use chrono::Utc;
+use tokio::sync::mpsc;
+
+/// Active tab in the `anvil` command center TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Overview = 0,
+    Worktrees = 1,
+    Verify = 2,
+    Findings = 3,
+    DoctorPr = 4,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 5] = [
+        Tab::Overview,
+        Tab::Worktrees,
+        Tab::Verify,
+        Tab::Findings,
+        Tab::DoctorPr,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Overview => "1 Overview",
+            Tab::Worktrees => "2 Worktrees & Git",
+            Tab::Verify => "3 Verify & Lint",
+            Tab::Findings => "4 Findings",
+            Tab::DoctorPr => "5 Doctor & PR",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = (self as usize + 1) % Self::ALL.len();
+        Self::ALL[idx]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = (self as usize + Self::ALL.len() - 1) % Self::ALL.len();
+        Self::ALL[idx]
+    }
+}
+
+/// Active modal dialog overlay, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalState {
+    None,
+    Help,
+    ConfirmCloseWorktree { task_id: String },
+    NewTask(NewTaskForm),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormField {
+    Title,
+    Tier,
+    Mode,
+    OwnedPaths,
+}
+
+/// Interactive form state for creating a new task inside the TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTaskForm {
+    pub field: FormField,
+    pub title: String,
+    pub tier_idx: usize,
+    pub mode_idx: usize,
+    pub owned_paths: String,
+}
+
+impl Default for NewTaskForm {
+    fn default() -> Self {
+        Self {
+            field: FormField::Title,
+            title: String::new(),
+            tier_idx: 0, // auto, quick, standard, arch
+            mode_idx: 0, // implement, read_only
+            owned_paths: String::new(),
+        }
+    }
+}
+
+impl NewTaskForm {
+    pub fn tier_label(&self) -> &'static str {
+        match self.tier_idx {
+            0 => "auto",
+            1 => "quick",
+            2 => "standard",
+            _ => "arch",
+        }
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.mode_idx == 0 {
+            "implement"
+        } else {
+            "read_only"
+        }
+    }
+}
+
+/// Per-worktree live status + lease audit state.
+#[derive(Debug, Clone)]
+pub struct WorktreeRow {
+    pub lease: WorktreeLease,
+    pub status: Option<GitStatusSnapshot>,
+    pub lease_violation: Option<String>,
+}
+
+/// Central command center application state.
+pub struct App {
+    pub workspace_root: PathBuf,
+    pub tab: Tab,
+    pub modal: ModalState,
+    pub should_quit: bool,
+
+    // Snapshot state
+    pub tasks: Vec<Task>,
+    pub selected_task: usize,
+    pub worktrees: Vec<WorktreeRow>,
+    pub selected_worktree: usize,
+    pub findings: Vec<Finding>,
+    pub selected_finding: usize,
+    pub findings_open_only: bool,
+
+    pub repo_git: Option<GitStatusSnapshot>,
+    pub active_override: Option<OverrideToken>,
+    pub verify_report: Option<VerifyReport>,
+    pub doctor_report: Option<DoctorReport>,
+    pub pr_preview: Option<PrBundle>,
+    pub stats: Option<AnvilStats>,
+    pub recent_events: Vec<IntentEvent>,
+
+    // Scrolling & UI feedback
+    pub detail_scroll: u16,
+    pub banner_message: String,
+    pub banner_is_error: bool,
+    pub tick_count: u64,
+
+    // Async verify runner
+    pub verifying: bool,
+    verify_tx: mpsc::UnboundedSender<std::result::Result<VerifyReport, String>>,
+    verify_rx: mpsc::UnboundedReceiver<std::result::Result<VerifyReport, String>>,
+}
+
+impl App {
+    pub fn new(workspace_root: PathBuf) -> Result<Self> {
+        let (verify_tx, verify_rx) = mpsc::unbounded_channel();
+        let mut app = Self {
+            workspace_root,
+            tab: Tab::Overview,
+            modal: ModalState::None,
+            should_quit: false,
+            tasks: Vec::new(),
+            selected_task: 0,
+            worktrees: Vec::new(),
+            selected_worktree: 0,
+            findings: Vec::new(),
+            selected_finding: 0,
+            findings_open_only: false,
+            repo_git: None,
+            active_override: None,
+            verify_report: None,
+            doctor_report: None,
+            pr_preview: None,
+            stats: None,
+            recent_events: Vec::new(),
+            detail_scroll: 0,
+            banner_message: "Ready. Press `?` for keybindings, `v` to verify, `q` to quit.".to_string(),
+            banner_is_error: false,
+            tick_count: 0,
+            verifying: false,
+            verify_tx,
+            verify_rx,
+        };
+        app.refresh()?;
+        Ok(app)
+    }
+
+    pub fn selected_task_ref(&self) -> Option<&Task> {
+        self.tasks.get(self.selected_task)
+    }
+
+    pub fn selected_task_route(&self) -> Option<ScaleRoute> {
+        self.selected_task_ref()
+            .map(|t| route_task(t.tier, t.mode))
+    }
+
+    pub fn selected_worktree_ref(&self) -> Option<&WorktreeRow> {
+        self.worktrees.get(self.selected_worktree)
+    }
+
+    pub fn selected_finding_ref(&self) -> Option<&Finding> {
+        self.findings.get(self.selected_finding)
+    }
+
+    /// Reloads all state from `.anvil/state.db`, `.anvil/events.jsonl`, `.anvil/leases/`, Git, and Doctor.
+    pub fn refresh(&mut self) -> Result<()> {
+        let store = IntentStore::open(&self.workspace_root)?;
+        self.tasks = store.list_tasks(ListTasksFilter::default())?;
+        if self.selected_task >= self.tasks.len() {
+            self.selected_task = self.tasks.len().saturating_sub(1);
+        }
+
+        self.stats = store.stats().ok();
+        let mut events = store.read_events().unwrap_or_default();
+        if events.len() > 25 {
+            events = events.split_off(events.len() - 25);
+        }
+        events.reverse();
+        self.recent_events = events;
+
+        let leases = worktree_list(&self.workspace_root).unwrap_or_default();
+        let mut rows = Vec::with_capacity(leases.len());
+        for lease in leases {
+            let status = if lease.worktree_path.exists() {
+                git_status_snapshot(&lease.worktree_path).ok()
+            } else {
+                None
+            };
+            let lease_violation = audit_worktree_leases(&self.workspace_root, &lease.task_id)
+                .err()
+                .map(|e| e.to_string());
+            rows.push(WorktreeRow {
+                lease,
+                status,
+                lease_violation,
+            });
+        }
+        self.worktrees = rows;
+        if self.selected_worktree >= self.worktrees.len() {
+            self.selected_worktree = self.worktrees.len().saturating_sub(1);
+        }
+
+        self.findings = finding_list(&self.workspace_root, None, self.findings_open_only)
+            .unwrap_or_default();
+        if self.selected_finding >= self.findings.len() {
+            self.selected_finding = self.findings.len().saturating_sub(1);
+        }
+
+        self.repo_git = git_status_snapshot(&self.workspace_root).ok();
+        self.active_override = load_active_override(&self.workspace_root);
+
+        let task_id_opt = self.selected_task_ref().map(|t| t.id.clone());
+        self.verify_report = verify_status(&self.workspace_root, task_id_opt.as_deref()).ok();
+        self.doctor_report = doctor_check(&self.workspace_root).ok();
+        self.pr_preview = pr_bundle(&self.workspace_root, task_id_opt.as_deref(), None).ok();
+        Ok(())
+    }
+
+    pub fn poll_background(&mut self) {
+        self.tick_count = self.tick_count.wrapping_add(1);
+        while let Ok(res) = self.verify_rx.try_recv() {
+            self.verifying = false;
+            match res {
+                Ok(report) => {
+                    if report.clean_stamp {
+                        self.set_info(format!(
+                            "Clean HEAD stamp emitted for {}",
+                            report.head_sha.chars().take(7).collect::<String>()
+                        ));
+                    } else {
+                        let reason = report
+                            .blocker
+                            .as_ref()
+                            .map(|b| format!("{}: {}", b.condition, b.evidence))
+                            .unwrap_or_else(|| "verification failed".to_string());
+                        self.set_error(format!("Verify failed — {reason}"));
+                    }
+                    let _ = self.refresh();
+                }
+                Err(err) => {
+                    self.set_error(format!("Verify error: {err}"));
+                }
+            }
+        }
+    }
+
+    pub fn move_selection_down(&mut self) {
+        match self.tab {
+            Tab::Overview => {
+                if !self.tasks.is_empty() && self.selected_task + 1 < self.tasks.len() {
+                    self.selected_task += 1;
+                    self.detail_scroll = 0;
+                    self.refresh_selected_task_context();
+                }
+            }
+            Tab::Worktrees => {
+                if !self.worktrees.is_empty() && self.selected_worktree + 1 < self.worktrees.len() {
+                    self.selected_worktree += 1;
+                    self.detail_scroll = 0;
+                }
+            }
+            Tab::Findings => {
+                if !self.findings.is_empty() && self.selected_finding + 1 < self.findings.len() {
+                    self.selected_finding += 1;
+                    self.detail_scroll = 0;
+                }
+            }
+            Tab::Verify | Tab::DoctorPr => {
+                self.detail_scroll = self.detail_scroll.saturating_add(2);
+            }
+        }
+    }
+
+    pub fn move_selection_up(&mut self) {
+        match self.tab {
+            Tab::Overview => {
+                if self.selected_task > 0 {
+                    self.selected_task -= 1;
+                    self.detail_scroll = 0;
+                    self.refresh_selected_task_context();
+                }
+            }
+            Tab::Worktrees => {
+                if self.selected_worktree > 0 {
+                    self.selected_worktree -= 1;
+                    self.detail_scroll = 0;
+                }
+            }
+            Tab::Findings => {
+                if self.selected_finding > 0 {
+                    self.selected_finding -= 1;
+                    self.detail_scroll = 0;
+                }
+            }
+            Tab::Verify | Tab::DoctorPr => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(2);
+            }
+        }
+    }
+
+    fn refresh_selected_task_context(&mut self) {
+        let tid = self.selected_task_ref().map(|t| t.id.clone());
+        self.verify_report = verify_status(&self.workspace_root, tid.as_deref()).ok();
+        self.pr_preview = pr_bundle(&self.workspace_root, tid.as_deref(), None).ok();
+    }
+
+    pub fn trigger_verify_async(&mut self) {
+        if self.verifying {
+            self.set_info("Verification is already running...");
+            return;
+        }
+        let ws = self.workspace_root.clone();
+        let task_id = self.selected_task_ref().map(|t| t.id.clone());
+        let tx = self.verify_tx.clone();
+        self.verifying = true;
+        self.set_info(match task_id.as_deref() {
+            Some(id) => format!("Running HEAD-stamped verification for `{id}`..."),
+            None => "Running workspace HEAD-stamped verification...".to_string(),
+        });
+
+        tokio::task::spawn_blocking(move || {
+            let res = verify_run(
+                &ws,
+                VerifyOptions {
+                    task_id,
+                    package: None,
+                    base_ref: None,
+                    scan_all_tests: false,
+                },
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn cycle_selected_task_status(&mut self) {
+        let Some(task) = self.selected_task_ref().cloned() else {
+            self.set_error("No task selected.");
+            return;
+        };
+        let next = match task.status {
+            TaskStatus::Open => TaskStatus::InProgress,
+            TaskStatus::InProgress => TaskStatus::InReview,
+            TaskStatus::InReview => TaskStatus::Done,
+            TaskStatus::Done => TaskStatus::Blocked,
+            TaskStatus::Blocked => TaskStatus::Open,
+            TaskStatus::Cancelled => TaskStatus::Open,
+        };
+        match IntentStore::open(&self.workspace_root).and_then(|s| {
+            s.update_task(UpdateTaskInput {
+                id: task.id.clone(),
+                status: Some(next),
+                ..Default::default()
+            })
+        }) {
+            Ok(_) => {
+                self.set_info(format!("Task `{}` status -> {next}", task.id));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Failed updating task status: {e}")),
+        }
+    }
+
+    pub fn toggle_selected_task_mode(&mut self) {
+        let Some(task) = self.selected_task_ref().cloned() else {
+            self.set_error("No task selected.");
+            return;
+        };
+        let next = match task.mode {
+            TaskMode::Implement => TaskMode::ReadOnly,
+            TaskMode::ReadOnly => TaskMode::Implement,
+        };
+        match IntentStore::open(&self.workspace_root).and_then(|s| {
+            s.update_task(UpdateTaskInput {
+                id: task.id.clone(),
+                mode: Some(next),
+                ..Default::default()
+            })
+        }) {
+            Ok(_) => {
+                self.set_info(format!("Task `{}` mode -> {next}", task.id));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Failed toggling task mode: {e}")),
+        }
+    }
+
+    pub fn open_worktree_for_selected_task(&mut self) {
+        let Some(task) = self.selected_task_ref().cloned() else {
+            self.set_error("Select a task in Overview first.");
+            return;
+        };
+        match worktree_open(
+            &self.workspace_root,
+            &task.id,
+            None,
+            task.owned_paths.clone(),
+            None,
+        ) {
+            Ok(lease) => {
+                self.set_info(format!(
+                    "Opened worktree `{}` on branch `{}`",
+                    lease.worktree_path.display(),
+                    lease.branch
+                ));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Cannot open worktree: {e}")),
+        }
+    }
+
+    pub fn prompt_close_selected_worktree(&mut self) {
+        let task_id = match self.tab {
+            Tab::Worktrees => self.selected_worktree_ref().map(|w| w.lease.task_id.clone()),
+            _ => self
+                .selected_task_ref()
+                .filter(|t| t.worktree_path.is_some())
+                .map(|t| t.id.clone()),
+        };
+        if let Some(tid) = task_id {
+            self.modal = ModalState::ConfirmCloseWorktree { task_id: tid };
+        } else {
+            self.set_error("No active worktree selected to close.");
+        }
+    }
+
+    pub fn confirm_close_worktree(&mut self, task_id: &str) {
+        match worktree_close(&self.workspace_root, task_id, false) {
+            Ok(()) => {
+                self.set_info(format!("Closed worktree for `{task_id}`"));
+                self.modal = ModalState::None;
+                let _ = self.refresh();
+            }
+            Err(e) => {
+                self.modal = ModalState::None;
+                self.set_error(format!("Failed closing worktree `{task_id}`: {e}"));
+            }
+        }
+    }
+
+    pub fn resolve_selected_finding(&mut self, status: FindingStatus) {
+        let Some(finding) = self.selected_finding_ref().cloned() else {
+            self.set_error("No finding selected.");
+            return;
+        };
+        match finding_resolve(
+            &self.workspace_root,
+            &finding.id,
+            status,
+            None,
+            Some("Resolved via anvil ui command center".to_string()),
+        ) {
+            Ok(updated) => {
+                let sha = updated
+                    .resolved_sha
+                    .as_deref()
+                    .map(|s| &s[..s.len().min(7)])
+                    .unwrap_or("none");
+                self.set_info(format!(
+                    "Finding `{}` marked {} (sha: {sha})",
+                    updated.id, updated.status
+                ));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Failed resolving finding: {e}")),
+        }
+    }
+
+    pub fn toggle_findings_filter(&mut self) {
+        self.findings_open_only = !self.findings_open_only;
+        let _ = self.refresh();
+        self.set_info(if self.findings_open_only {
+            "Findings filter: open only"
+        } else {
+            "Findings filter: all findings"
+        });
+    }
+
+    pub fn issue_git_override(&mut self) {
+        match issue_override_token(&self.workspace_root, 120) {
+            Ok(tok) => {
+                self.set_info(format!(
+                    "120s override token issued: export ANVIL_GIT_OVERRIDE_TOKEN={}",
+                    tok.token
+                ));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Failed issuing override token: {e}")),
+        }
+    }
+
+    pub fn submit_new_task_form(&mut self) {
+        let ModalState::NewTask(form) = &self.modal else {
+            return;
+        };
+        let title = form.title.trim().to_string();
+        if title.is_empty() {
+            self.set_error("Task title cannot be empty.");
+            return;
+        }
+        let tier = match form.tier_idx {
+            1 => Some(TaskTier::Quick),
+            2 => Some(TaskTier::Standard),
+            3 => Some(TaskTier::Arch),
+            _ => None,
+        };
+        let mode = if form.mode_idx == 0 {
+            Some(TaskMode::Implement)
+        } else {
+            Some(TaskMode::ReadOnly)
+        };
+        let owned_paths: Vec<String> = form
+            .owned_paths
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        match IntentStore::open(&self.workspace_root).and_then(|s| {
+            s.create_task(CreateTaskInput {
+                id: None,
+                title,
+                description: String::new(),
+                tier,
+                mode,
+                acceptance_criteria: Vec::new(),
+                owned_paths,
+            })
+        }) {
+            Ok(created) => {
+                self.modal = ModalState::None;
+                self.selected_task = 0;
+                self.set_info(format!(
+                    "Created task `{}` ({}, {})",
+                    created.id, created.tier, created.mode
+                ));
+                let _ = self.refresh();
+            }
+            Err(e) => {
+                self.set_error(format!("Failed creating task: {e}"));
+            }
+        }
+    }
+
+    pub fn set_info(&mut self, msg: impl Into<String>) {
+        self.banner_message = msg.into();
+        self.banner_is_error = false;
+    }
+
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.banner_message = msg.into();
+        self.banner_is_error = true;
+    }
+}
+
+fn load_active_override(workspace_root: &std::path::Path) -> Option<OverrideToken> {
+    let path = workspace_root.join(".anvil/override_token.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let tok: OverrideToken = serde_json::from_str(&raw).ok()?;
+    if Utc::now() <= tok.expires_at {
+        Some(tok)
+    } else {
+        None
+    }
+}

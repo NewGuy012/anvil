@@ -1,0 +1,180 @@
+pub mod app;
+pub mod ui;
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Result;
+use anvil_intent::FindingStatus;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use self::app::{App, FormField, ModalState, NewTaskForm, Tab};
+
+/// Launches the interactive `anvil ui` central human command center.
+pub fn run_tui(workspace_root: &Path) -> Result<()> {
+    let mut app = App::new(workspace_root.to_path_buf())?;
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, &mut app);
+    ratatui::restore();
+    result
+}
+
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
+    let mut last_refresh = std::time::Instant::now();
+    while !app.should_quit {
+        app.poll_background();
+        if last_refresh.elapsed() >= Duration::from_secs(2) {
+            let _ = app.refresh();
+            last_refresh = std::time::Instant::now();
+        }
+
+        terminal.draw(|frame| ui::render(frame, app))?;
+
+        if event::poll(Duration::from_millis(120))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            handle_key_event(app, key);
+        }
+    }
+    Ok(())
+}
+
+/// Processes a single key press against `App` state (also invoked directly by tests).
+pub fn handle_key_event(app: &mut App, key: KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.should_quit = true;
+        return;
+    }
+
+    match &mut app.modal {
+        ModalState::Help => {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+                app.modal = ModalState::None;
+            }
+            return;
+        }
+        ModalState::ConfirmCloseWorktree { task_id } => {
+            let tid = task_id.clone();
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_close_worktree(&tid),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    app.modal = ModalState::None;
+                    app.set_info("Cancelled worktree close.");
+                }
+                _ => {}
+            }
+            return;
+        }
+        ModalState::NewTask(form) => {
+            match key.code {
+                KeyCode::Esc => app.modal = ModalState::None,
+                KeyCode::Enter => app.submit_new_task_form(),
+                KeyCode::Tab | KeyCode::Down => {
+                    form.field = match form.field {
+                        FormField::Title => FormField::Tier,
+                        FormField::Tier => FormField::Mode,
+                        FormField::Mode => FormField::OwnedPaths,
+                        FormField::OwnedPaths => FormField::Title,
+                    };
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    form.field = match form.field {
+                        FormField::Title => FormField::OwnedPaths,
+                        FormField::Tier => FormField::Title,
+                        FormField::Mode => FormField::Tier,
+                        FormField::OwnedPaths => FormField::Mode,
+                    };
+                }
+                KeyCode::Left => match form.field {
+                    FormField::Tier => form.tier_idx = (form.tier_idx + 3) % 4,
+                    FormField::Mode => form.mode_idx = (form.mode_idx + 1) % 2,
+                    _ => {}
+                },
+                KeyCode::Right => match form.field {
+                    FormField::Tier => form.tier_idx = (form.tier_idx + 1) % 4,
+                    FormField::Mode => form.mode_idx = (form.mode_idx + 1) % 2,
+                    _ => {}
+                },
+                KeyCode::Backspace => match form.field {
+                    FormField::Title => {
+                        form.title.pop();
+                    }
+                    FormField::OwnedPaths => {
+                        form.owned_paths.pop();
+                    }
+                    _ => {}
+                },
+                KeyCode::Char(c) => match form.field {
+                    FormField::Title => form.title.push(c),
+                    FormField::OwnedPaths => form.owned_paths.push(c),
+                    FormField::Tier if c == ' ' => form.tier_idx = (form.tier_idx + 1) % 4,
+                    FormField::Mode if c == ' ' => form.mode_idx = (form.mode_idx + 1) % 2,
+                    _ => {}
+                },
+                _ => {}
+            }
+            return;
+        }
+        ModalState::None => {}
+    }
+
+    match key.code {
+        KeyCode::Char('q') => app.should_quit = true,
+        KeyCode::Char('?') => app.modal = ModalState::Help,
+        KeyCode::Char('1') => {
+            app.tab = Tab::Overview;
+            app.detail_scroll = 0;
+        }
+        KeyCode::Char('2') => {
+            app.tab = Tab::Worktrees;
+            app.detail_scroll = 0;
+        }
+        KeyCode::Char('3') => {
+            app.tab = Tab::Verify;
+            app.detail_scroll = 0;
+        }
+        KeyCode::Char('4') => {
+            app.tab = Tab::Findings;
+            app.detail_scroll = 0;
+        }
+        KeyCode::Char('5') => {
+            app.tab = Tab::DoctorPr;
+            app.detail_scroll = 0;
+        }
+        KeyCode::Tab => {
+            app.tab = app.tab.next();
+            app.detail_scroll = 0;
+        }
+        KeyCode::BackTab => {
+            app.tab = app.tab.prev();
+            app.detail_scroll = 0;
+        }
+        KeyCode::Char('j') | KeyCode::Down => app.move_selection_down(),
+        KeyCode::Char('k') | KeyCode::Up => app.move_selection_up(),
+        KeyCode::PageDown | KeyCode::Char('J') => {
+            app.detail_scroll = app.detail_scroll.saturating_add(5);
+        }
+        KeyCode::PageUp | KeyCode::Char('K') => {
+            app.detail_scroll = app.detail_scroll.saturating_sub(5);
+        }
+        KeyCode::Char('r') => {
+            if let Err(e) = app.refresh() {
+                app.set_error(format!("Refresh failed: {e}"));
+            } else {
+                app.set_info("Refreshed workspace state.");
+            }
+        }
+        KeyCode::Char('n') => app.modal = ModalState::NewTask(NewTaskForm::default()),
+        KeyCode::Char('s') => app.cycle_selected_task_status(),
+        KeyCode::Char('m') => app.toggle_selected_task_mode(),
+        KeyCode::Char('w') => app.open_worktree_for_selected_task(),
+        KeyCode::Char('X') => app.prompt_close_selected_worktree(),
+        KeyCode::Char('v') => app.trigger_verify_async(),
+        KeyCode::Char('f') => app.toggle_findings_filter(),
+        KeyCode::Char('x') => app.resolve_selected_finding(FindingStatus::Resolved),
+        KeyCode::Char('W') => app.resolve_selected_finding(FindingStatus::WontFix),
+        KeyCode::Char('o') => app.issue_git_override(),
+        _ => {}
+    }
+}

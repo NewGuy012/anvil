@@ -2,14 +2,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
-use anvil_git::{worktree_close, worktree_open};
+use anvil_git::{compute_lines_blake3, resolve_task_root, worktree_close, worktree_open};
 use anvil_intent::{
-    AttentionState, CreateTaskInput, FindingSeverity, FindingStatus, IntentStore,
-    ListTasksFilter, OpenFindingInput, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
-    route_task,
+    AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
+    FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
+    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, route_task,
 };
 use anvil_review::{
-    doctor_check, finding_list, finding_open, finding_resolve, pr_bundle, task_close,
+    IngestReviewInput, ReviewPackOptions, apply_finding_patch, build_review_packet,
+    compact_findings, doctor_check, finding_comment, finding_comment_list, finding_list,
+    finding_open, finding_resolve, generate_insights, ingest_review_output,
+    pr_bundle_with_walkthrough, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
 use rmcp::{
@@ -22,37 +25,67 @@ use serde::Serialize;
 
 use crate::error::{McpServerError, Result as McpResult};
 use crate::params::{
-    CtxFenceParams, CtxPackParams, FindingListParams, FindingOpenParams, FindingResolveParams,
-    IntentClaimParams, IntentCloseParams, IntentCreateParams, IntentGetCardParams,
-    IntentHandoffParams, IntentListParams, IntentUpdateParams, PrBundleParams, VerifyParams,
+    CtxFenceParams, CtxPackParams, FindingApplyParams, FindingCommentListParams,
+    FindingCommentParams, FindingCompactParams, FindingListParams, FindingOpenParams,
+    FindingResolveParams, IntentClaimParams, IntentCloseParams, IntentCreateParams,
+    IntentGetCardParams, IntentHandoffParams, IntentListParams, IntentUpdateParams,
+    LearningAddParams, LearningListParams, LearningRemoveParams, PrBundleParams,
+    ReviewIngestParams, ReviewInsightsParams, ReviewPackParams, ReviewStatusParams, VerifyParams,
     VerifyStatusParams, WorktreeCloseParams, WorktreeOpenParams,
 };
 
-/// Official `rmcp` MCP server exposing `anvil` tools with optional `--read-only` tool omission.
+/// Access profile governing which MCP tools are exposed to the connected agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpAccessMode {
+    /// Strict read-only inspection; omits all mutating and review-writing tools.
+    ReadOnly,
+    /// Reviewer mode: read-only on repo/tasks/worktrees, plus review ledger recording tools.
+    Reviewer,
+    /// Full read-write control plane.
+    ReadWrite,
+}
+
+/// Official `rmcp` MCP server exposing `anvil` tools with optional `--read-only` or `--reviewer` tool omission.
 #[derive(Debug, Clone)]
 pub struct AnvilMcpServer {
     workspace_root: Arc<PathBuf>,
-    read_only: bool,
+    access_mode: McpAccessMode,
     tool_router: ToolRouter<Self>,
 }
 
 impl AnvilMcpServer {
     /// Creates an `AnvilMcpServer` bound to `workspace_root`; `read_only` physically omits mutating tools.
     pub fn new(workspace_root: impl Into<PathBuf>, read_only: bool) -> Self {
-        let tool_router = if read_only {
-            Self::read_only_router()
+        let mode = if read_only {
+            McpAccessMode::ReadOnly
         } else {
-            Self::read_only_router() + Self::mutating_router()
+            McpAccessMode::ReadWrite
+        };
+        Self::with_mode(workspace_root, mode)
+    }
+
+    /// Creates an `AnvilMcpServer` configured with an explicit `McpAccessMode`.
+    pub fn with_mode(workspace_root: impl Into<PathBuf>, access_mode: McpAccessMode) -> Self {
+        let tool_router = match access_mode {
+            McpAccessMode::ReadOnly => Self::read_only_router(),
+            McpAccessMode::Reviewer => Self::read_only_router() + Self::reviewer_router(),
+            McpAccessMode::ReadWrite => {
+                Self::read_only_router() + Self::reviewer_router() + Self::mutating_router()
+            }
         };
         Self {
             workspace_root: Arc::new(workspace_root.into()),
-            read_only,
+            access_mode,
             tool_router,
         }
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.read_only
+        self.access_mode == McpAccessMode::ReadOnly
+    }
+
+    pub fn access_mode(&self) -> McpAccessMode {
+        self.access_mode
     }
 
     /// Runs the MCP server over stdio until the client disconnects.
@@ -190,8 +223,15 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<PrBundleParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| Ok(pr_bundle(root, params.task_id.as_deref(), params.base_ref.as_deref())?))
-            .await
+        self.run_json(move |root| {
+            Ok(pr_bundle_with_walkthrough(
+                root,
+                params.task_id.as_deref(),
+                params.base_ref.as_deref(),
+                params.with_walkthrough.unwrap_or(false),
+            )?)
+        })
+        .await
     }
 
     #[tool(
@@ -200,6 +240,214 @@ impl AnvilMcpServer {
     )]
     async fn doctor_check_tool(&self) -> std::result::Result<CallToolResult, ErrorData> {
         self.run_json(move |root| Ok(doctor_check(root)?)).await
+    }
+
+    #[tool(
+        name = "review_pack",
+        description = "Assemble a CodeRabbit-style AST-enriched review packet (git diff, enclosing AST, blast radius, verify status, REVIEW.md guidelines, and learnings)."
+    )]
+    async fn review_pack_tool(
+        &self,
+        Parameters(params): Parameters<ReviewPackParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(build_review_packet(
+                root,
+                ReviewPackOptions {
+                    task_id: params.task_id,
+                    commit_sha: params.commit_sha,
+                    base_ref: params.base_ref,
+                    review_type: params.review_type,
+                    include_workdir: params.include_workdir.unwrap_or(false),
+                    max_bytes: params.max_bytes,
+                },
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "review_status",
+        description = "List queued and completed code review jobs from .anvil/state.db."
+    )]
+    async fn review_status_tool(
+        &self,
+        Parameters(params): Parameters<ReviewStatusParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            let status = params
+                .status
+                .as_deref()
+                .map(str::parse::<ReviewJobStatus>)
+                .transpose()?;
+            Ok(IntentStore::open_readonly(root)?
+                .list_review_jobs(params.task_id.as_deref(), status)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "finding_comment_list",
+        description = "List chronological discussion/rebuttal comments attached to a finding."
+    )]
+    async fn finding_comment_list_tool(
+        &self,
+        Parameters(params): Parameters<FindingCommentListParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| Ok(finding_comment_list(root, &params.finding_id)?))
+            .await
+    }
+
+    #[tool(
+        name = "learning_list",
+        description = "List reviewer learning rules (false-positive suppressions and repo conventions) from .anvil/state.db."
+    )]
+    async fn learning_list_tool(
+        &self,
+        Parameters(params): Parameters<LearningListParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(IntentStore::open_readonly(root)?
+                .list_learnings(params.active_only.unwrap_or(true))?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "review_insights",
+        description = "Mine .anvil/state.db findings, rebuttals, and review history for hotspot files and candidate learnings."
+    )]
+    async fn review_insights_tool(
+        &self,
+        Parameters(params): Parameters<ReviewInsightsParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(generate_insights(
+                root,
+                params.min_occurrences.unwrap_or(1),
+            )?)
+        })
+        .await
+    }
+}
+
+#[tool_router(router = reviewer_router)]
+impl AnvilMcpServer {
+    #[tool(
+        name = "finding_open",
+        description = "Open an adversarial review finding in the SARIF-lite findings ledger with optional line_end, category, confidence, and suggested_patch."
+    )]
+    async fn finding_open_tool(
+        &self,
+        Parameters(params): Parameters<FindingOpenParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            let severity: FindingSeverity = params.severity.parse()?;
+            let category = params
+                .category
+                .as_deref()
+                .map(str::parse::<FindingCategory>)
+                .transpose()?;
+            let confidence = params
+                .confidence
+                .as_deref()
+                .map(str::parse::<FindingConfidence>)
+                .transpose()?;
+            let target_root = resolve_task_root(&root, params.task_id.as_deref());
+            let hunk_hash = match params.line {
+                Some(l) if l > 0 => {
+                    compute_lines_blake3(&target_root, &params.file, l, params.line_end)
+                        .ok()
+                        .flatten()
+                }
+                _ => None,
+            };
+            Ok(finding_open(
+                root,
+                OpenFindingInput {
+                    task_id: params.task_id,
+                    severity,
+                    file: params.file,
+                    line: params.line,
+                    line_end: params.line_end,
+                    category,
+                    confidence,
+                    mechanism: params.mechanism,
+                    repro_cmd: params.repro_cmd,
+                    reviewer_model: params.reviewer_model,
+                    hunk_hash,
+                    suggested_patch: params.suggested_patch,
+                    commit_sha: params.commit_sha,
+                    review_job_id: params.review_job_id,
+                },
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "finding_comment",
+        description = "Attach a discussion or false-positive rebuttal comment to an adversarial finding."
+    )]
+    async fn finding_comment_tool(
+        &self,
+        Parameters(params): Parameters<FindingCommentParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(finding_comment(
+                root,
+                &params.finding_id,
+                &params.author,
+                &params.body,
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "review_ingest",
+        description = "Synthesize single or multi-model panel review JSON outputs, deduplicate overlapping findings, suppress learnings, and store walkthrough + findings."
+    )]
+    async fn review_ingest_tool(
+        &self,
+        Parameters(params): Parameters<ReviewIngestParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(ingest_review_output(
+                root,
+                IngestReviewInput {
+                    job_id: params.job_id,
+                    task_id: params.task_id,
+                    commit_sha: params.commit_sha,
+                    base_ref: params.base_ref,
+                    review_type: params.review_type,
+                    agent_backend: params.agent_backend,
+                    prompt_hash: params.prompt_hash,
+                    duration_ms: None,
+                    panel_outputs: params.panel_outputs,
+                },
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "learning_add",
+        description = "Persist a reviewer learning rule to suppress recurring false positives or encode codebase conventions."
+    )]
+    async fn learning_add_tool(
+        &self,
+        Parameters(params): Parameters<LearningAddParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(IntentStore::open(root)?.add_learning(CreateLearningInput {
+                path_glob: params.path_glob,
+                pattern: params.pattern,
+                rationale: params.rationale,
+                source_finding_id: params.source_finding_id,
+            })?)
+        })
+        .await
     }
 }
 
@@ -376,33 +624,6 @@ impl AnvilMcpServer {
     }
 
     #[tool(
-        name = "finding_open",
-        description = "Open an adversarial review finding in the SARIF-lite findings ledger."
-    )]
-    async fn finding_open_tool(
-        &self,
-        Parameters(params): Parameters<FindingOpenParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            let severity: FindingSeverity = params.severity.parse()?;
-            Ok(finding_open(
-                root,
-                OpenFindingInput {
-                    task_id: params.task_id,
-                    severity,
-                    file: params.file,
-                    line: params.line,
-                    mechanism: params.mechanism,
-                    repro_cmd: params.repro_cmd,
-                    reviewer_model: params.reviewer_model,
-                    ..Default::default()
-                },
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
         name = "finding_resolve",
         description = "Resolve (or mark wont_fix) an adversarial finding, stamping resolved_sha."
     )]
@@ -427,15 +648,63 @@ impl AnvilMcpServer {
         })
         .await
     }
+
+    #[tool(
+        name = "finding_compact",
+        description = "Verify open findings against current HEAD/worktree, consolidate duplicates, resolve applied patches, and re-anchor shifted line numbers."
+    )]
+    async fn finding_compact_tool(
+        &self,
+        Parameters(params): Parameters<FindingCompactParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(compact_findings(
+                root,
+                params.task_id.as_deref(),
+                params.dry_run.unwrap_or(false),
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "finding_apply",
+        description = "Apply a finding's suggested_patch inside the task's owned_paths lease and resolve the finding."
+    )]
+    async fn finding_apply_tool(
+        &self,
+        Parameters(params): Parameters<FindingApplyParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(apply_finding_patch(
+                root,
+                &params.finding_id,
+                params.resolve_after.unwrap_or(true),
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "learning_remove",
+        description = "Deactivate a reviewer learning rule by ID."
+    )]
+    async fn learning_remove_tool(
+        &self,
+        Parameters(params): Parameters<LearningRemoveParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| Ok(IntentStore::open(root)?.deactivate_learning(&params.id)?))
+            .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AnvilMcpServer {
     fn get_info(&self) -> ServerConfig {
-        let mode_note = if self.read_only {
-            "read-only mode (mutating tools physically omitted)"
-        } else {
-            "read-write mode"
+        let mode_note = match self.access_mode {
+            McpAccessMode::ReadOnly => "read-only mode (mutating tools physically omitted)",
+            McpAccessMode::Reviewer => "reviewer mode (repo read-only + review ledger tools)",
+            McpAccessMode::ReadWrite => "read-write mode",
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(format!(

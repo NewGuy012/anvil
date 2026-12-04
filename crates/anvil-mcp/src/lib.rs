@@ -5,4 +5,4 @@ pub mod params;
 pub mod server;
 
 pub use error::{McpServerError, Result};
-pub use server::AnvilMcpServer;
+pub use server::{AnvilMcpServer, McpAccessMode};

@@ -136,9 +136,31 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
             mechanism: "Missing bounds check".to_string(),
             repro_cmd: Some("cargo test".to_string()),
             reviewer_model: Some("claude".to_string()),
+            suggested_patch: Some("pub fn ok() { let _checked = true; }".to_string()),
             ..Default::default()
         })
         .expect("open finding");
+    let _ = anvil_review::ingest_review_output(
+        root,
+        anvil_review::IngestReviewInput {
+            task_id: Some(task.id.clone()),
+            review_type: Some("standard".to_string()),
+            panel_outputs: vec![
+                serde_json::json!({
+                    "verdict": "pass_with_nitpicks",
+                    "effort_score": 2,
+                    "risk_level": "low",
+                    "summary_md": "Walkthrough summary for SUP-1",
+                    "walkthrough_layers": [{"path": "src/owned.rs", "layer": "Core", "summary": "Checked"}],
+                    "mermaid_diagram": "flowchart LR\nA-->B",
+                    "findings": []
+                })
+                .to_string(),
+            ],
+            ..Default::default()
+        },
+    )
+    .expect("ingest walkthrough");
 
     let mut app = App::new(root.to_path_buf()).expect("init app");
     let backend = TestBackend::new(140, 40);
@@ -175,13 +197,32 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     let verify_txt = buffer_text(&terminal);
     assert!(verify_txt.contains("HEAD-Stamped Reality Gate"));
 
-    // 5. Switch to Findings tab and resolve finding via `x`.
+    // 5. Switch to Findings tab: check code hunk + patch preview, comment (`c`), walkthrough toggle (`L`), and resolve (`x`).
     handle_key_event(&mut app, key(KeyCode::Char('4')));
     assert_eq!(app.tab, Tab::Findings);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let findings_txt = buffer_text(&terminal);
     assert!(findings_txt.contains(&finding.id));
     assert!(findings_txt.contains("Missing bounds check"));
+    assert!(findings_txt.contains("Source Hunk & Patch Preview"));
+    assert!(findings_txt.contains("+ pub fn ok() { let _checked = true; }"));
+
+    // Add comment via `c` modal.
+    handle_key_event(&mut app, key(KeyCode::Char('c')));
+    for ch in "Will patch".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert_eq!(store.list_finding_comments(&finding.id).unwrap().len(), 1);
+
+    // Toggle walkthrough view via `L` and verify diagram + layer walkthrough render.
+    handle_key_event(&mut app, key(KeyCode::Char('L')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let wt_view = buffer_text(&terminal);
+    assert!(wt_view.contains("Walkthrough summary for SUP-1"));
+    assert!(wt_view.contains("flowchart LR"));
+    handle_key_event(&mut app, key(KeyCode::Char('L')));
+
     handle_key_event(&mut app, key(KeyCode::Char('x')));
     let resolved = store.list_findings(Some("SUP-1"), true).unwrap();
     assert!(resolved.is_empty(), "finding should be resolved");

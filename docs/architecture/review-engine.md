@@ -1,0 +1,23 @@
+# Local AI Code Review Engine
+
+`anvil` incorporates continuous commit-triggered review queuing, multi-agent panel synthesis, stale-finding compaction, rebuttals, closed-loop refinement, and insights mining alongside AST-enriched walkthroughs, Mermaid interaction diagrams, patch suggestions, and persistent learnings — 100% locally with zero external dependencies beyond the existing workspace crates.
+
+## Architecture Flow
+
+```mermaid
+flowchart LR
+    Hook["git post-commit -> anvil review enqueue"] --> Queue["review_jobs (pending) in .anvil/state.db"]
+    Queue --> Pack["anvil review pack (diff + enclosing Rust AST + blast radius + verify + REVIEW.md + learnings)"]
+    Pack --> Reviewer["Antigravity Subagent (--reviewer MCP) or Local CLI Panel"]
+    Reviewer --> Ingest["anvil review ingest (panel dedup + learning suppression + min severity/confidence)"]
+    Ingest --> Ledger["findings + walkthrough + Mermaid stored in .anvil/state.db"]
+    Ledger --> TUI["anvil ui Tab 4 (Hunk + Patch Preview, [a]pply, [c]omment, [l]earn, [C]ompact, [L] Walkthrough)"]
+    Ledger --> Refine["anvil review refine (compact -> verify -> review -> fixer loop in worktree)"]
+    Ledger --> Insights["anvil review insights -> candidate learnings & REVIEW.md rules"]
+```
+
+## Key Contracts
+
+- **MCP `--reviewer` Profile**: Physically omits repo/worktree/task mutating tools (`worktree_open`, `intent_create`, `intent_close`, `verify_run`, `finding_resolve`, `finding_apply`, `finding_compact`) while permitting review ledger recording (`finding_open`, `finding_comment`, `review_ingest`, `learning_add`).
+- **Strictly Local & Zero New Dependencies**: Configuration lives in `.anvil/review.json` + optional `REVIEW.md`; AST context uses `tree-sitter-rust` behind an extensible `SourceLanguage` boundary ready for future Python and TypeScript adapters.
+- **Anti-Noise Guardrails**: Findings below `min_severity`/`min_confidence` or matching active `learnings` rules are routed to non-blocking `nitpicks`; `review_pack` explicitly informs reviewers when `anvil verify` is already clean on `HEAD` to avoid compiler/clippy duplicates.

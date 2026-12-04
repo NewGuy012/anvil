@@ -209,3 +209,230 @@ fn cli_doctor_passes_against_actual_workspace_root() {
         .expect("run anvil doctor on initialized dir");
     assert!(doc.status.success(), "{}", String::from_utf8_lossy(&doc.stdout));
 }
+
+#[test]
+fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end() {
+    let repo = init_git_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"e2e_rev\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn check_idx(i: usize, len: usize) -> bool {\n    i <= len\n}\n",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "add lib"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. Enqueue commit review and verify statusline surfaces pending count.
+    let enq = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "review",
+            "enqueue",
+            "--sha",
+            &sha,
+            "--branch",
+            "main",
+            "--subject",
+            "add lib",
+        ])
+        .output()
+        .unwrap();
+    assert!(enq.status.success(), "{}", String::from_utf8_lossy(&enq.stderr));
+    let enq_json: Value = serde_json::from_slice(&enq.stdout).unwrap();
+    let job_id = enq_json["id"].as_str().unwrap().to_string();
+
+    let sl = Command::new(anvil_bin())
+        .args(["--workspace", root.to_str().unwrap(), "statusline"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&sl.stdout).contains("rev: 1 pending"));
+
+    // 2. Pack AST review context via CLI.
+    let pack = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "review",
+            "pack",
+            "--commit",
+            &sha,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(pack.status.success(), "{}", String::from_utf8_lossy(&pack.stderr));
+    let pack_json: Value = serde_json::from_slice(&pack.stdout).unwrap();
+    assert!(pack_json["ast_context_xml"].as_str().unwrap().contains("check_idx"));
+
+    // 3. Ingest structured CodeRabbit-style JSON via stdin.
+    let rev_json = serde_json::json!({
+        "verdict": "fail",
+        "effort_score": 2,
+        "risk_level": "high",
+        "summary_md": "Off-by-one bounds check in check_idx",
+        "walkthrough_layers": [{"path": "src/lib.rs", "layer": "Core", "summary": "Bounds helper"}],
+        "mermaid_diagram": "flowchart LR\nCaller-->check_idx",
+        "findings": [{
+            "severity": "high",
+            "category": "bug",
+            "confidence": "high",
+            "file": "src/lib.rs",
+            "line_start": 2,
+            "line_end": 2,
+            "mechanism": "i <= len permits out-of-bounds index equal to len",
+            "suggested_patch": "    i < len"
+        }]
+    })
+    .to_string();
+
+    let mut ing = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "review",
+            "ingest",
+            "--job",
+            &job_id,
+            "--commit",
+            &sha,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ing.stdin.as_mut().unwrap().write_all(rev_json.as_bytes()).unwrap();
+    let ing_out = ing.wait_with_output().unwrap();
+    assert!(ing_out.status.success(), "{}", String::from_utf8_lossy(&ing_out.stderr));
+    let ing_val: Value = serde_json::from_slice(&ing_out.stdout).unwrap();
+    let fid = ing_val["opened_findings"][0]["id"].as_str().unwrap().to_string();
+
+    // 4. Comment, apply patch, add learning, verify insights, and verify pr-bundle --with-walkthrough.
+    let cmt = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "finding",
+            "comment",
+            &fid,
+            "--body",
+            "Confirmed off-by-one",
+        ])
+        .output()
+        .unwrap();
+    assert!(cmt.status.success());
+
+    let apply = Command::new(anvil_bin())
+        .args(["--workspace", root.to_str().unwrap(), "finding", "apply", &fid])
+        .output()
+        .unwrap();
+    assert!(apply.status.success(), "{}", String::from_utf8_lossy(&apply.stderr));
+    assert!(fs::read_to_string(root.join("src/lib.rs")).unwrap().contains("i < len"));
+
+    let pr = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "pr-bundle",
+            "--with-walkthrough",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(pr.status.success());
+    let pr_json: Value = serde_json::from_slice(&pr.stdout).unwrap();
+    assert!(pr_json["walkthrough"]["mermaid_diagram"].as_str().unwrap().contains("flowchart LR"));
+
+    let lrn = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "learning",
+            "add",
+            "--glob",
+            "src/**",
+            "--pattern",
+            "doc comment",
+            "--rationale",
+            "Internal helpers skip docs",
+        ])
+        .output()
+        .unwrap();
+    assert!(lrn.status.success());
+
+    let ins = Command::new(anvil_bin())
+        .args(["--workspace", root.to_str().unwrap(), "review", "insights", "--json"])
+        .output()
+        .unwrap();
+    assert!(ins.status.success());
+    let ins_json: Value = serde_json::from_slice(&ins.stdout).unwrap();
+    assert_eq!(ins_json["active_learnings"], 1);
+
+    // 5. Verify `anvil mcp --reviewer` stdio JSON-RPC exposes review tools without repo mutations.
+    let mut child = Command::new(anvil_bin())
+        .args(["mcp", "--workspace", root.to_str().unwrap(), "--reviewer"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "rev-e2e", "version": "0.1"}}
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    writeln!(stdin, "{}", serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+    writeln!(stdin, "{}", serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let list_resp: Value = serde_json::from_str(&line).unwrap();
+    let names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"review_pack"));
+    assert!(names.contains(&"review_ingest"));
+    assert!(names.contains(&"finding_open"));
+    assert!(!names.contains(&"worktree_open"));
+    assert!(!names.contains(&"intent_close"));
+    drop(stdin);
+    let _ = child.wait();
+}

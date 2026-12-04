@@ -7,6 +7,11 @@
         "RUST_LOG": "warn"
       }
     },
+    "anvil-reviewer": {
+      "command": "./target/release/anvil",
+      "args": ["mcp", "--workspace", ".", "--reviewer"],
+      "disabled": true
+    },
     "anvil-readonly": {
       "command": "./target/release/anvil",
       "args": ["mcp", "--workspace", ".", "--read-only"],

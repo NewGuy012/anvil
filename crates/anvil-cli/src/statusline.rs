@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use anvil_git::git_status_snapshot;
-use anvil_intent::{AttentionState, IntentStore};
+use anvil_intent::{AttentionState, IntentStore, ReviewJobStatus};
 use anvil_verify::{StampStatus, verify_status};
 use serde::Deserialize;
 
@@ -109,8 +109,27 @@ pub fn render_statusline_from_str(
         .map(|f| f.len())
         .unwrap_or(0);
 
+    let rev_badge = match store.list_review_jobs(task_id_opt.as_deref(), None) {
+        Ok(jobs) if !jobs.is_empty() => {
+            let pending = jobs
+                .iter()
+                .filter(|j| matches!(j.status, ReviewJobStatus::Pending | ReviewJobStatus::Running))
+                .count();
+            if pending > 0 {
+                format!(" | rev: {pending} pending")
+            } else if let Some(latest) = jobs.iter().find(|j| j.status == ReviewJobStatus::Completed)
+                && let Some(verdict) = latest.verdict
+            {
+                format!(" | rev: {verdict}")
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
+
     Ok(format!(
-        "[{task_label} | {tier_label} | {branch_or_wt} | HEAD: {head_state} | {open_findings} open findings{att_badge}]"
+        "[{task_label} | {tier_label} | {branch_or_wt} | HEAD: {head_state} | {open_findings} open findings{rev_badge}{att_badge}]"
     ))
 }
 

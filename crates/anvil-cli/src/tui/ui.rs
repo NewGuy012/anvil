@@ -44,6 +44,9 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         ModalState::Help => render_help_modal(frame),
         ModalState::ConfirmCloseWorktree { task_id } => render_confirm_close_modal(frame, task_id),
         ModalState::NewTask(form) => render_new_task_modal(frame, form),
+        ModalState::FindingComment { finding_id, body } => {
+            render_finding_comment_modal(frame, finding_id, body)
+        }
     }
 }
 
@@ -578,69 +581,179 @@ fn status_bool_line(label: &str, ok: bool) -> Line<'static> {
 fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
         .split(area);
 
-    let items: Vec<ListItem<'_>> = if app.findings.is_empty() {
-        vec![ListItem::new(Span::styled(
-            "Zero findings matching current filter.",
-            Style::default().fg(Color::Green),
-        ))]
+    if app.findings_walkthrough_view {
+        let mut wt_lines = Vec::new();
+        if let Some(job) = app.review_jobs.first() {
+            wt_lines.push(Line::from(Span::styled(
+                format!(
+                    "Review {} [{}] verdict={:?} effort={}/5 risk={:?}",
+                    job.id, job.status, job.verdict, job.effort_score.unwrap_or(0), job.risk_level
+                ),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            if let Some(ref sum) = job.summary_md {
+                wt_lines.push(Line::from(""));
+                wt_lines.push(Line::from(sum.clone()));
+            }
+            if !job.walkthrough_layers.is_empty() {
+                wt_lines.push(Line::from(""));
+                wt_lines.push(Line::from(Span::styled("Layer Walkthrough:", Style::default().fg(Color::Yellow))));
+                for wf in &job.walkthrough_layers {
+                    wt_lines.push(Line::from(format!("  [{}] {} — {}", wf.layer, wf.path, wf.summary)));
+                }
+            }
+            if let Some(ref diag) = job.mermaid_diagram {
+                wt_lines.push(Line::from(""));
+                wt_lines.push(Line::from(Span::styled("Mermaid Diagram:", Style::default().fg(Color::Green))));
+                for line in diag.lines() {
+                    wt_lines.push(Line::from(format!("  {line}")));
+                }
+            }
+            if !job.nitpicks.is_empty() {
+                wt_lines.push(Line::from(""));
+                wt_lines.push(Line::from(Span::styled("Nitpicks / Suppressed:", Style::default().fg(Color::DarkGray))));
+                for n in &job.nitpicks {
+                    wt_lines.push(Line::from(format!("  • {n}")));
+                }
+            }
+        } else {
+            wt_lines.push(Line::from("No review jobs recorded yet. Run `anvil review pack` + `ingest`."));
+        }
+        let wt_para = Paragraph::new(wt_lines)
+            .block(Block::default().borders(Borders::ALL).title(format!(
+                " Review Walkthrough ({} jobs, {} learnings) (`L` findings) ",
+                app.review_jobs.len(),
+                app.learnings.len()
+            )))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(wt_para, cols[0]);
     } else {
-        app.findings
-            .iter()
-            .map(|f| {
-                let sev_style = match f.severity {
-                    FindingSeverity::Critical | FindingSeverity::High => Style::default().fg(Color::Red),
-                    FindingSeverity::Medium => Style::default().fg(Color::Yellow),
-                    FindingSeverity::Low | FindingSeverity::Info => Style::default().fg(Color::Cyan),
-                };
-                let st_label = match f.status {
-                    FindingStatus::Open => "OPEN",
-                    FindingStatus::Resolved => "DONE",
-                    FindingStatus::WontFix => "SKIP",
-                };
-                let loc = match f.line {
-                    Some(l) => format!("{}:{l}", f.file),
-                    None => f.file.clone(),
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{:<6} ", f.id), Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("{:<8} ", f.severity.as_str()), sev_style),
-                    Span::raw(format!("[{st_label}] {loc}")),
-                ]))
-            })
-            .collect()
-    };
+        let items: Vec<ListItem<'_>> = if app.findings.is_empty() {
+            vec![ListItem::new(Span::styled(
+                "Zero findings matching current filter.",
+                Style::default().fg(Color::Green),
+            ))]
+        } else {
+            app.findings
+                .iter()
+                .map(|f| {
+                    let sev_style = match f.severity {
+                        FindingSeverity::Critical | FindingSeverity::High => Style::default().fg(Color::Red),
+                        FindingSeverity::Medium => Style::default().fg(Color::Yellow),
+                        FindingSeverity::Low | FindingSeverity::Info => Style::default().fg(Color::Cyan),
+                    };
+                    let st_label = match f.status {
+                        FindingStatus::Open => "OPEN",
+                        FindingStatus::Resolved => "DONE",
+                        FindingStatus::WontFix => "SKIP",
+                    };
+                    let loc = match (f.line, f.line_end) {
+                        (Some(s), Some(e)) if e > s => format!("{}:{s}-{e}", f.file),
+                        (Some(s), _) => format!("{}:{s}", f.file),
+                        _ => f.file.clone(),
+                    };
+                    let patch_mark = if f.suggested_patch.is_some() { " [P]" } else { "" };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("{:<5} ", f.id), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{:<8} ", f.severity.as_str()), sev_style),
+                        Span::raw(format!("[{st_label}] [{}/{}] {loc}{patch_mark}", f.category, f.confidence)),
+                    ]))
+                })
+                .collect()
+        };
 
-    let mut state = ListState::default();
-    if !app.findings.is_empty() {
-        state.select(Some(app.selected_finding));
+        let mut state = ListState::default();
+        if !app.findings.is_empty() {
+            state.select(Some(app.selected_finding));
+        }
+        let filter_label = if app.findings_open_only { "open-only" } else { "all" };
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(format!(
+                " Findings [{filter_label}] (`f` filter · `L` walkthrough · `C` compact) "
+            )))
+            .highlight_style(Style::default().bg(Color::Rgb(35, 42, 54)));
+        frame.render_stateful_widget(list, cols[0], &mut state);
     }
-    let filter_label = if app.findings_open_only { "open-only" } else { "all" };
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " Adversarial Findings [{filter_label}] (`f` filter · `x` resolve · `W` wont-fix) "
-        )))
-        .highlight_style(Style::default().bg(Color::Rgb(35, 42, 54)));
-    frame.render_stateful_widget(list, cols[0], &mut state);
 
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .split(cols[1]);
+
+    // Top-right: Source Hunk Context + Suggested Patch Preview
+    let mut code_lines = Vec::new();
+    if let Some(f) = app.selected_finding_ref() {
+        if let Some(ref snip) = app.selected_finding_snippet {
+            let hl_start = f.line.unwrap_or(0);
+            let hl_end = f.line_end.unwrap_or(hl_start).max(hl_start);
+            for (ln, text) in &snip.lines {
+                let in_range = *ln >= hl_start && *ln <= hl_end;
+                let style = if in_range {
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                let marker = if in_range { ">" } else { " " };
+                code_lines.push(Line::from(Span::styled(format!("{marker}{ln:>4} | {text}"), style)));
+            }
+        } else {
+            code_lines.push(Line::from(Span::styled(
+                "Source preview unavailable (no line anchor or file missing).",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+
+        if let Some(ref patch) = f.suggested_patch {
+            code_lines.push(Line::from(""));
+            code_lines.push(Line::from(Span::styled(
+                "Suggested Patch (`a` to apply):",
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            )));
+            for pline in patch.lines() {
+                code_lines.push(Line::from(Span::styled(
+                    format!("+ {pline}"),
+                    Style::default().fg(Color::Green),
+                )));
+            }
+        }
+    } else {
+        code_lines.push(Line::from("No finding selected."));
+    }
+    let code_pane = Paragraph::new(code_lines)
+        .block(Block::default().borders(Borders::ALL).title(" Source Hunk & Patch Preview "))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(code_pane, right_rows[0]);
+
+    // Bottom-right: Detail & Comments Thread
     let detail_lines = if let Some(f) = app.selected_finding_ref() {
         let mut lines = vec![
-            Line::from(format!("ID: {}   Severity: {}   Status: {}", f.id, f.severity, f.status)),
-            Line::from(format!("Task: {}", f.task_id.as_deref().unwrap_or("-"))),
-            Line::from(format!("Reviewer Model: {}", f.reviewer_model.as_deref().unwrap_or("-"))),
+            Line::from(format!(
+                "ID: {}   Severity: {}   Category: {}   Conf: {}   Status: {}",
+                f.id, f.severity, f.category, f.confidence, f.status
+            )),
+            Line::from(format!(
+                "Task: {}   Model: {}   Review Job: {}",
+                f.task_id.as_deref().unwrap_or("-"),
+                f.reviewer_model.as_deref().unwrap_or("-"),
+                f.review_job_id.as_deref().unwrap_or("-")
+            )),
             Line::from(format!(
                 "Location: {}{}",
                 f.file,
-                f.line.map(|l| format!(":{l}")).unwrap_or_default()
+                match (f.line, f.line_end) {
+                    (Some(s), Some(e)) if e > s => format!(":{s}-{e}"),
+                    (Some(s), _) => format!(":{s}"),
+                    _ => String::new(),
+                }
             )),
             Line::from(""),
             Line::from(Span::styled("Mechanism:", Style::default().fg(Color::Yellow))),
             Line::from(f.mechanism.clone()),
         ];
         if let Some(ref cmd) = f.repro_cmd {
-            lines.push(Line::from(""));
             lines.push(Line::from(format!("Repro: {cmd}")));
         }
         if let Some(ref sha) = f.resolved_sha {
@@ -649,15 +762,25 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
         if let Some(ref note) = f.resolution_note {
             lines.push(Line::from(format!("Resolution Note: {note}")));
         }
+        if !app.selected_finding_comments.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Discussion / Rebuttals:", Style::default().fg(Color::Cyan))));
+            for c in &app.selected_finding_comments {
+                lines.push(Line::from(format!("  [{}] {}", c.author, c.body)));
+            }
+        }
         lines
     } else {
         vec![Line::from("No finding selected.")]
     };
 
     let detail = Paragraph::new(detail_lines)
-        .block(Block::default().borders(Borders::ALL).title(" Finding Detail "))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(detail, cols[1]);
+        .block(Block::default().borders(Borders::ALL).title(
+            " Detail & Comments (`a` patch · `c` comment · `l` learn · `x` resolve · `W` wont-fix) ",
+        ))
+        .wrap(Wrap { trim: false })
+        .scroll((app.detail_scroll, 0));
+    frame.render_widget(detail, right_rows[1]);
 }
 
 fn render_doctor_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -747,6 +870,7 @@ fn render_help_modal(frame: &mut Frame<'_>) {
         Line::from("  w / X                  Open worktree for selected task / Close selected worktree"),
         Line::from("  v                      Run HEAD-stamped verify_run asynchronously"),
         Line::from("  f / x / W              Filter findings / Resolve with HEAD SHA / Mark wont_fix"),
+        Line::from("  a / c / l / C / L      Apply patch / Comment / Save learning / Compact / Walkthrough"),
         Line::from("  o                      Issue 120s ANVIL_GIT_OVERRIDE_TOKEN"),
         Line::from("  r                      Force refresh all SQLite, Git, and Doctor state"),
         Line::from("  Esc / ? / q            Close modal / Quit"),
@@ -798,6 +922,26 @@ fn render_new_task_modal(frame: &mut Frame<'_>, form: &super::app::NewTaskForm) 
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
                 .title(" Create New Task "),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, area);
+}
+
+fn render_finding_comment_modal(frame: &mut Frame<'_>, finding_id: &str, body: &str) {
+    let area = centered_rect(64, 30, frame.area());
+    frame.render_widget(Clear, area);
+    let lines = vec![
+        Line::from(format!("Add comment or false-positive rebuttal to `{finding_id}`:")),
+        Line::from("Enter submits · Esc cancels"),
+        Line::from(""),
+        Line::from(format!("> {body}")),
+    ];
+    let modal = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Finding Comment "),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, area);

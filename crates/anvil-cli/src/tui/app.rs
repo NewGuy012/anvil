@@ -3,15 +3,19 @@ use std::sync::mpsc;
 
 use anyhow::Result;
 use anvil_git::{
-    GitStatusSnapshot, OverrideToken, WorktreeLease, active_override_token,
-    audit_snapshot_against_lease, git_status_snapshot, issue_override_token, worktree_close,
-    worktree_list, worktree_open,
+    GitStatusSnapshot, LineSnippet, OverrideToken, WorktreeLease, active_override_token,
+    audit_snapshot_against_lease, git_status_snapshot, issue_override_token, read_lines_slice,
+    resolve_task_root, worktree_close, worktree_list, worktree_open,
 };
 use anvil_intent::{
-    AnvilStats, CreateTaskInput, Finding, FindingStatus, IntentEvent, IntentStore,
-    ListTasksFilter, Task, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
+    AnvilStats, CreateTaskInput, Finding, FindingComment, FindingStatus, IntentEvent, IntentStore,
+    LearningRule, ListTasksFilter, ReviewJob, Task, TaskMode, TaskStatus, TaskTier,
+    UpdateTaskInput,
 };
-use anvil_review::{DoctorReport, PrBundle, doctor_check, finding_resolve, pr_bundle};
+use anvil_review::{
+    DoctorReport, PrBundle, apply_finding_patch, compact_findings, doctor_check, finding_comment,
+    finding_resolve, pr_bundle, promote_wontfix_to_learning,
+};
 use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
 
 /// Active tab in the `anvil` command center TUI.
@@ -61,6 +65,7 @@ pub enum ModalState {
     Help,
     ConfirmCloseWorktree { task_id: String },
     NewTask(NewTaskForm),
+    FindingComment { finding_id: String, body: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +140,11 @@ pub struct App {
     pub findings: Vec<Finding>,
     pub selected_finding: usize,
     pub findings_open_only: bool,
+    pub findings_walkthrough_view: bool,
+    pub selected_finding_comments: Vec<FindingComment>,
+    pub selected_finding_snippet: Option<LineSnippet>,
+    pub review_jobs: Vec<ReviewJob>,
+    pub learnings: Vec<LearningRule>,
 
     pub repo_git: Option<GitStatusSnapshot>,
     pub active_override: Option<OverrideToken>,
@@ -171,6 +181,11 @@ impl App {
             findings: Vec::new(),
             selected_finding: 0,
             findings_open_only: false,
+            findings_walkthrough_view: false,
+            selected_finding_comments: Vec::new(),
+            selected_finding_snippet: None,
+            review_jobs: Vec::new(),
+            learnings: Vec::new(),
             repo_git: None,
             active_override: None,
             verify_report: None,
@@ -256,6 +271,9 @@ impl App {
         if self.selected_finding >= self.findings.len() {
             self.selected_finding = self.findings.len().saturating_sub(1);
         }
+        self.review_jobs = store.list_review_jobs(None, None).unwrap_or_default();
+        self.learnings = store.list_learnings(true).unwrap_or_default();
+        self.refresh_selected_finding_context(&store);
 
         self.repo_git = git_status_snapshot(&self.workspace_root).ok();
         self.active_override = active_override_token(&self.workspace_root);
@@ -320,6 +338,9 @@ impl App {
                 if !self.findings.is_empty() && self.selected_finding + 1 < self.findings.len() {
                     self.selected_finding += 1;
                     self.detail_scroll = 0;
+                    if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
+                        self.refresh_selected_finding_context(&store);
+                    }
                 }
             }
             Tab::Verify | Tab::DoctorPr => {
@@ -347,6 +368,9 @@ impl App {
                 if self.selected_finding > 0 {
                     self.selected_finding -= 1;
                     self.detail_scroll = 0;
+                    if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
+                        self.refresh_selected_finding_context(&store);
+                    }
                 }
             }
             Tab::Verify | Tab::DoctorPr => {
@@ -523,6 +547,21 @@ impl App {
         }
     }
 
+    fn refresh_selected_finding_context(&mut self, store: &IntentStore) {
+        let Some(f) = self.selected_finding_ref().cloned() else {
+            self.selected_finding_comments.clear();
+            self.selected_finding_snippet = None;
+            return;
+        };
+        self.selected_finding_comments = store.list_finding_comments(&f.id).unwrap_or_default();
+        self.selected_finding_snippet = f.line.and_then(|line| {
+            let root = resolve_task_root(&self.workspace_root, f.task_id.as_deref());
+            read_lines_slice(&root, &f.file, line, f.line_end, 4)
+                .ok()
+                .flatten()
+        });
+    }
+
     pub fn toggle_findings_filter(&mut self) {
         self.findings_open_only = !self.findings_open_only;
         let _ = self.refresh();
@@ -531,6 +570,94 @@ impl App {
         } else {
             "Findings filter: all findings"
         });
+    }
+
+    pub fn toggle_findings_walkthrough_view(&mut self) {
+        self.findings_walkthrough_view = !self.findings_walkthrough_view;
+        self.set_info(if self.findings_walkthrough_view {
+            "Showing latest Review Walkthrough & Mermaid diagram"
+        } else {
+            "Showing Findings list"
+        });
+    }
+
+    pub fn apply_selected_finding_patch(&mut self) {
+        let Some(finding) = self.selected_finding_ref().cloned() else {
+            self.set_error("No finding selected.");
+            return;
+        };
+        match apply_finding_patch(&self.workspace_root, &finding.id, true) {
+            Ok(updated) => {
+                self.set_info(format!(
+                    "Applied suggested_patch & resolved `{}` at `{}`",
+                    updated.id, updated.file
+                ));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Failed applying patch: {e}")),
+        }
+    }
+
+    pub fn open_comment_modal(&mut self) {
+        let Some(finding) = self.selected_finding_ref() else {
+            self.set_error("No finding selected.");
+            return;
+        };
+        self.modal = ModalState::FindingComment {
+            finding_id: finding.id.clone(),
+            body: String::new(),
+        };
+    }
+
+    pub fn submit_finding_comment(&mut self) {
+        let ModalState::FindingComment { finding_id, body } = &self.modal else {
+            return;
+        };
+        let fid = finding_id.clone();
+        let text = body.trim().to_string();
+        if text.is_empty() {
+            self.set_error("Comment body cannot be empty.");
+            return;
+        }
+        match finding_comment(&self.workspace_root, &fid, "operator", &text) {
+            Ok(_) => {
+                self.modal = ModalState::None;
+                self.set_info(format!("Added comment to `{fid}`"));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Failed adding comment: {e}")),
+        }
+    }
+
+    pub fn promote_selected_finding_to_learning(&mut self) {
+        let Some(finding) = self.selected_finding_ref().cloned() else {
+            self.set_error("No finding selected.");
+            return;
+        };
+        match promote_wontfix_to_learning(&self.workspace_root, &finding.id, None, None) {
+            Ok(rule) => {
+                self.set_info(format!(
+                    "Marked `{}` wont_fix & saved learning `{}`",
+                    finding.id, rule.id
+                ));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Failed promoting learning: {e}")),
+        }
+    }
+
+    pub fn compact_open_findings(&mut self) {
+        let tid = self.selected_task_ref().map(|t| t.id.clone());
+        match compact_findings(&self.workspace_root, tid.as_deref(), false) {
+            Ok(rep) => {
+                self.set_info(format!(
+                    "Compact: checked={}, resolved={}, reanchored={}, stale={}",
+                    rep.checked, rep.resolved, rep.reanchored, rep.stale_flagged
+                ));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Compact failed: {e}")),
+        }
     }
 
     pub fn issue_git_override(&mut self) {

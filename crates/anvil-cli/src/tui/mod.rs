@@ -116,6 +116,18 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
             }
             return;
         }
+        ModalState::FindingComment { body, .. } => {
+            match key.code {
+                KeyCode::Esc => app.modal = ModalState::None,
+                KeyCode::Enter => app.submit_finding_comment(),
+                KeyCode::Backspace => {
+                    body.pop();
+                }
+                KeyCode::Char(c) => body.push(c),
+                _ => {}
+            }
+            return;
+        }
         ModalState::None => {}
     }
 
@@ -151,6 +163,11 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
         KeyCode::Char('X') => app.prompt_close_selected_worktree(),
         KeyCode::Char('v') => app.trigger_verify_async(),
         KeyCode::Char('f') => app.toggle_findings_filter(),
+        KeyCode::Char('L') => app.toggle_findings_walkthrough_view(),
+        KeyCode::Char('a') => app.apply_selected_finding_patch(),
+        KeyCode::Char('c') => app.open_comment_modal(),
+        KeyCode::Char('l') => app.promote_selected_finding_to_learning(),
+        KeyCode::Char('C') => app.compact_open_findings(),
         KeyCode::Char('x') => app.resolve_selected_finding(FindingStatus::Resolved),
         KeyCode::Char('W') => app.resolve_selected_finding(FindingStatus::WontFix),
         KeyCode::Char('o') => app.issue_git_override(),

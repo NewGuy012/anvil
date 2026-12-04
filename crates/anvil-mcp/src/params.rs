@@ -143,12 +143,24 @@ pub struct FindingOpenParams {
     pub severity: String,
     /// Relative file path where the issue exists.
     pub file: String,
-    /// Optional 1-based line number.
+    /// Optional 1-based start line number.
     pub line: Option<u32>,
+    /// Optional 1-based inclusive end line number.
+    pub line_end: Option<u32>,
+    /// Category: bug, security, concurrency, error_handling, performance, test_gap, design, nitpick.
+    pub category: Option<String>,
+    /// Confidence: high, medium, low.
+    pub confidence: Option<String>,
     /// Failure mechanism / bug description.
     pub mechanism: String,
     /// Optional deterministic reproduction command.
     pub repro_cmd: Option<String>,
+    /// Optional replacement snippet for line..=line_end.
+    pub suggested_patch: Option<String>,
+    /// Optional commit SHA reviewed.
+    pub commit_sha: Option<String>,
+    /// Optional parent review job ID.
+    pub review_job_id: Option<String>,
     /// Reviewer model family that identified the issue (e.g. claude, gemini, gpt-oss).
     pub reviewer_model: Option<String>,
 }
@@ -169,8 +181,91 @@ pub struct FindingResolveParams {
     pub resolution_note: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct FindingCommentParams {
+    pub finding_id: String,
+    /// Author label (e.g. reviewer, developer, agent).
+    pub author: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct FindingCommentListParams {
+    pub finding_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
+pub struct FindingCompactParams {
+    pub task_id: Option<String>,
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct FindingApplyParams {
+    pub finding_id: String,
+    /// Resolve the finding immediately after applying its suggested_patch (default true).
+    pub resolve_after: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
+pub struct ReviewPackParams {
+    pub task_id: Option<String>,
+    pub commit_sha: Option<String>,
+    pub base_ref: Option<String>,
+    /// Review type or lens: standard, security, design, tests, duplication, complexity, exhaustive, panel, or custom type.
+    pub review_type: Option<String>,
+    pub include_workdir: Option<bool>,
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ReviewIngestParams {
+    pub job_id: Option<String>,
+    pub task_id: Option<String>,
+    pub commit_sha: Option<String>,
+    pub base_ref: Option<String>,
+    pub review_type: Option<String>,
+    pub agent_backend: Option<String>,
+    pub prompt_hash: Option<String>,
+    /// One or more JSON payloads emitted by single or panel reviewers.
+    pub panel_outputs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
+pub struct ReviewStatusParams {
+    pub task_id: Option<String>,
+    /// Filter by status: pending, running, completed, failed, superseded.
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
+pub struct ReviewInsightsParams {
+    pub min_occurrences: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
+pub struct LearningListParams {
+    pub active_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct LearningAddParams {
+    /// Glob pattern targeting files (e.g. `crates/anvil-cli/**`).
+    pub path_glob: String,
+    /// Substring or mechanism pattern to match/suppress.
+    pub pattern: String,
+    pub rationale: String,
+    pub source_finding_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct LearningRemoveParams {
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
 pub struct PrBundleParams {
     pub task_id: Option<String>,
     pub base_ref: Option<String>,
+    pub with_walkthrough: Option<bool>,
 }

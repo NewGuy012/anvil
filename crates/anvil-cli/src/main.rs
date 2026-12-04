@@ -6,17 +6,20 @@ use anvil_cli::{statusline::render_statusline, tui::run_tui};
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
     GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease,
-    execute_git_guard, hooks_install, hooks_uninstall, issue_override_token, worktree_close,
-    worktree_exec, worktree_list, worktree_open, worktree_prune,
+    compute_lines_blake3, execute_git_guard, hooks_install, hooks_uninstall, issue_override_token,
+    resolve_task_root, worktree_close, worktree_exec, worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{
-    AttentionState, CreateTaskInput, FindingSeverity, FindingStatus, IntentStore,
-    ListTasksFilter, OpenFindingInput, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
-    route_task,
+    AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
+    FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
+    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, route_task,
 };
-use anvil_mcp::AnvilMcpServer;
+use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
-    doctor_check, finding_list, finding_open, finding_resolve, init_workspace, pr_bundle,
+    IngestReviewInput, ReviewPackOptions, apply_finding_patch, build_review_packet,
+    compact_findings, doctor_check, enqueue_commit_review, finding_comment, finding_comment_list,
+    finding_list, finding_open, finding_resolve, generate_insights, ingest_review_output,
+    init_workspace, load_review_config, pr_bundle_with_walkthrough, refine_task, run_review_job,
     task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
@@ -40,6 +43,9 @@ enum Commands {
         /// Physically omit mutating tools from the MCP tool list.
         #[arg(long)]
         read_only: bool,
+        /// Expose read-only workspace inspection plus review ledger recording tools.
+        #[arg(long, conflicts_with = "read_only")]
+        reviewer: bool,
     },
 
     /// Manage local tasks and Task-Scale Router cards (.anvil/state.db + events.jsonl).
@@ -94,12 +100,26 @@ enum Commands {
         action: FindingCmd,
     },
 
+    /// AST-enriched AI code review queue, synthesis, compaction, insights, and refine loop.
+    Review {
+        #[command(subcommand)]
+        action: ReviewCmd,
+    },
+
+    /// Manage persistent reviewer learnings (false-positive suppressions & conventions).
+    Learning {
+        #[command(subcommand)]
+        action: LearningCmd,
+    },
+
     /// Build a transcript-free 3-section (Outcome, Verification, Risk) PR summary.
     PrBundle {
         #[arg(long)]
         task: Option<String>,
         #[arg(long)]
         base: Option<String>,
+        #[arg(long)]
+        with_walkthrough: bool,
         #[arg(long)]
         json: bool,
     },
@@ -305,9 +325,17 @@ enum FindingCmd {
         #[arg(long)]
         line: Option<u32>,
         #[arg(long)]
+        line_end: Option<u32>,
+        #[arg(long)]
+        category: Option<FindingCategory>,
+        #[arg(long)]
+        confidence: Option<FindingConfidence>,
+        #[arg(long)]
         mechanism: String,
         #[arg(long)]
         repro: Option<String>,
+        #[arg(long)]
+        patch: Option<String>,
         #[arg(long)]
         model: Option<String>,
     },
@@ -326,6 +354,128 @@ enum FindingCmd {
         #[arg(long)]
         note: Option<String>,
     },
+    Comment {
+        id: String,
+        #[arg(long, default_value = "operator")]
+        author: String,
+        #[arg(long)]
+        body: String,
+    },
+    Comments {
+        id: String,
+    },
+    Compact {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Apply {
+        id: String,
+        #[arg(long)]
+        keep_open: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReviewCmd {
+    Enqueue {
+        #[arg(long)]
+        sha: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, default_value = "")]
+        subject: String,
+        #[arg(long)]
+        run: bool,
+    },
+    Pack {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long = "type")]
+        review_type: Option<String>,
+        #[arg(long)]
+        workdir: bool,
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    Ingest {
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long = "type")]
+        review_type: Option<String>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long = "panel-file")]
+        panel_files: Vec<PathBuf>,
+    },
+    Run {
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        workdir: bool,
+    },
+    Status {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        status: Option<ReviewJobStatus>,
+    },
+    Show {
+        id: String,
+    },
+    Insights {
+        #[arg(long, default_value_t = 1)]
+        min_occurrences: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    Refine {
+        task: String,
+        #[arg(long, default_value_t = 3)]
+        max_iters: usize,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        fixer: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LearningCmd {
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    Add {
+        #[arg(long = "glob", default_value = "**/*")]
+        path_glob: String,
+        #[arg(long)]
+        pattern: String,
+        #[arg(long)]
+        rationale: String,
+        #[arg(long)]
+        finding: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
 }
 
 fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
@@ -338,12 +488,22 @@ fn main() -> Result<()> {
     let ws = &cli.workspace;
 
     match cli.command {
-        Commands::Mcp { read_only } => {
+        Commands::Mcp {
+            read_only,
+            reviewer,
+        } => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .context("failed to start tokio runtime")?;
-            let server = AnvilMcpServer::new(ws, read_only);
+            let mode = if read_only {
+                McpAccessMode::ReadOnly
+            } else if reviewer {
+                McpAccessMode::Reviewer
+            } else {
+                McpAccessMode::ReadWrite
+            };
+            let server = AnvilMcpServer::with_mode(ws, mode);
             rt.block_on(server.serve_stdio())?;
         }
         Commands::Intent { action } => match action {
@@ -581,10 +741,23 @@ fn main() -> Result<()> {
                 severity,
                 file,
                 line,
+                line_end,
+                category,
+                confidence,
                 mechanism,
                 repro,
+                patch,
                 model,
             } => {
+                let target_root = resolve_task_root(ws, task.as_deref());
+                let hunk_hash = match line {
+                    Some(l) if l > 0 => {
+                        compute_lines_blake3(&target_root, &file, l, line_end)
+                            .ok()
+                            .flatten()
+                    }
+                    _ => None,
+                };
                 let finding = finding_open(
                     ws,
                     OpenFindingInput {
@@ -592,9 +765,14 @@ fn main() -> Result<()> {
                         severity,
                         file,
                         line,
+                        line_end,
+                        category,
+                        confidence,
                         mechanism,
                         repro_cmd: repro,
                         reviewer_model: model,
+                        hunk_hash,
+                        suggested_patch: patch,
                         ..Default::default()
                     },
                 )?;
@@ -611,9 +789,204 @@ fn main() -> Result<()> {
             } => {
                 print_json(&finding_resolve(ws, &id, status, sha, note)?)?;
             }
+            FindingCmd::Comment { id, author, body } => {
+                print_json(&finding_comment(ws, &id, &author, &body)?)?;
+            }
+            FindingCmd::Comments { id } => {
+                print_json(&finding_comment_list(ws, &id)?)?;
+            }
+            FindingCmd::Compact { task, dry_run } => {
+                print_json(&compact_findings(ws, task.as_deref(), dry_run)?)?;
+            }
+            FindingCmd::Apply { id, keep_open } => {
+                print_json(&apply_finding_patch(ws, &id, !keep_open)?)?;
+            }
         },
-        Commands::PrBundle { task, base, json } => {
-            let bundle = pr_bundle(ws, task.as_deref(), base.as_deref())?;
+        Commands::Review { action } => match action {
+            ReviewCmd::Enqueue {
+                sha,
+                branch,
+                subject,
+                run,
+            } => {
+                let job = enqueue_commit_review(ws, &sha, branch.as_deref(), &subject)?;
+                if let Some(ref j) = job {
+                    let (cfg, _) = load_review_config(ws)?;
+                    if run || (cfg.auto_run_worker && !cfg.panel_agents.is_empty()) {
+                        if run {
+                            let res = run_review_job(ws, Some(&j.id), None, None, false)?;
+                            print_json(&res)?;
+                            return Ok(());
+                        }
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe)
+                                .args([
+                                    "--workspace",
+                                    &ws.display().to_string(),
+                                    "review",
+                                    "run",
+                                    "--job",
+                                    &j.id,
+                                ])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
+                        }
+                    }
+                }
+                print_json(&job)?;
+            }
+            ReviewCmd::Pack {
+                task,
+                commit,
+                base,
+                review_type,
+                workdir,
+                max_bytes,
+                json,
+            } => {
+                let packet = build_review_packet(
+                    ws,
+                    ReviewPackOptions {
+                        task_id: task,
+                        commit_sha: commit,
+                        base_ref: base,
+                        review_type,
+                        include_workdir: workdir,
+                        max_bytes,
+                    },
+                )?;
+                if json {
+                    print_json(&packet)?;
+                } else {
+                    println!("{}", packet.prompt);
+                }
+            }
+            ReviewCmd::Ingest {
+                job,
+                task,
+                commit,
+                base,
+                review_type,
+                backend,
+                panel_files,
+            } => {
+                let mut outputs = Vec::new();
+                if panel_files.is_empty() {
+                    let mut buf = String::new();
+                    io::Read::read_to_string(&mut io::stdin(), &mut buf)
+                        .context("failed reading reviewer JSON from stdin")?;
+                    outputs.push(buf);
+                } else {
+                    for pf in panel_files {
+                        outputs.push(
+                            std::fs::read_to_string(&pf)
+                                .with_context(|| format!("failed reading {}", pf.display()))?,
+                        );
+                    }
+                }
+                let report = ingest_review_output(
+                    ws,
+                    IngestReviewInput {
+                        job_id: job,
+                        task_id: task,
+                        commit_sha: commit,
+                        base_ref: base,
+                        review_type,
+                        agent_backend: backend,
+                        prompt_hash: None,
+                        duration_ms: None,
+                        panel_outputs: outputs,
+                    },
+                )?;
+                print_json(&report)?;
+            }
+            ReviewCmd::Run {
+                job,
+                task,
+                backend,
+                workdir,
+            } => {
+                let res =
+                    run_review_job(ws, job.as_deref(), task.as_deref(), backend.as_deref(), workdir)?;
+                print_json(&res)?;
+            }
+            ReviewCmd::Status { task, status } => {
+                let jobs = IntentStore::open_readonly(ws)?
+                    .list_review_jobs(task.as_deref(), status)?;
+                print_json(&jobs)?;
+            }
+            ReviewCmd::Show { id } => {
+                let job = IntentStore::open_readonly(ws)?.get_review_job(&id)?;
+                print_json(&job)?;
+            }
+            ReviewCmd::Insights {
+                min_occurrences,
+                json,
+            } => {
+                let report = generate_insights(ws, min_occurrences)?;
+                if json {
+                    print_json(&report)?;
+                } else {
+                    println!(
+                        "Reviews: {} | Findings: {} ({} open, {} wont_fix) | Active Learnings: {}",
+                        report.total_reviews,
+                        report.total_findings,
+                        report.open_findings,
+                        report.wont_fix_findings,
+                        report.active_learnings
+                    );
+                    for g in &report.suggested_guidelines {
+                        println!("  - {g}");
+                    }
+                }
+            }
+            ReviewCmd::Refine {
+                task,
+                max_iters,
+                backend,
+                fixer,
+            } => {
+                let rep = refine_task(ws, &task, max_iters, &fixer, backend.as_deref())?;
+                print_json(&rep)?;
+                if !rep.clean {
+                    std::process::exit(1);
+                }
+            }
+        },
+        Commands::Learning { action } => match action {
+            LearningCmd::List { all } => {
+                let rules = IntentStore::open_readonly(ws)?.list_learnings(!all)?;
+                print_json(&rules)?;
+            }
+            LearningCmd::Add {
+                path_glob,
+                pattern,
+                rationale,
+                finding,
+            } => {
+                let rule = IntentStore::open(ws)?.add_learning(CreateLearningInput {
+                    path_glob,
+                    pattern,
+                    rationale,
+                    source_finding_id: finding,
+                })?;
+                print_json(&rule)?;
+            }
+            LearningCmd::Remove { id } => {
+                let rule = IntentStore::open(ws)?.deactivate_learning(&id)?;
+                print_json(&rule)?;
+            }
+        },
+        Commands::PrBundle {
+            task,
+            base,
+            with_walkthrough,
+            json,
+        } => {
+            let bundle =
+                pr_bundle_with_walkthrough(ws, task.as_deref(), base.as_deref(), with_walkthrough)?;
             if json {
                 print_json(&bundle)?;
             } else {

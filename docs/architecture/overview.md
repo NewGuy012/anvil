@@ -10,14 +10,14 @@
 | `anvil-git` | `git` CLI wrapper, shared unified diff & hunk parsing, hunk `blake3` hashing, lease-checked line patching, `.anvil/worktrees/<task_id>` lifecycle (`exec`, `prune`, `audit`), `git-guard` proxy, `hooks` (`review enqueue`) | `thiserror` |
 | `anvil-ctx` | Tree-sitter Rust AST symbol map + bounded XML bundle (`ctx_pack`), enclosing AST & blast-radius extraction (`build_review_context`) with extensible `SourceLanguage` boundary, `<quoted_data>` XML escaping (`ctx_fence`) | `thiserror` |
 | `anvil-verify` | `HEAD`-stamped + `blake3`-fingerprinted Cargo check/clippy/test runner, AST anti-tautology test linter | `thiserror` |
-| `anvil-review` | Active CodeRabbit + RoboRev local review engine: `REVIEW.md`/`.anvil/review.json` config, `review_pack`, multi-model panel `review_ingest` synthesis, `finding_compact`, `finding_apply`, `review_insights`, `refine_task`, live-verified `task_close`, `pr_bundle`, `doctor`, and `init` | `thiserror` |
+| `anvil-review` | Active CodeRabbit + RoboRev local review engine: unified `REVIEW.md` config & guidelines, `review_pack`, multi-model panel `review_ingest` synthesis, `finding_compact`, `finding_apply`, `review_insights`, `refine_task`, live-verified `task_close`, `pr_bundle`, `doctor`, and `init` | `thiserror` |
 | `anvil-mcp` | Official `rmcp` stdio server supporting `--read-only`, `--reviewer` (review ledger writes only), and full read-write modes | `thiserror` -> `ErrorData` |
 | `anvil-cli` | Unified `anvil` binary, subcommands (`review`, `finding`, `learning`, etc.), `ratatui` command center (`ui` with Tab 4 diff hunk & patch preview), `statusline` stdin HUD, and `stats` | `anyhow` |
 
 ## Local Storage Layout (`.anvil/`)
 
 - `.anvil/state.db` — SQLite (WAL mode) storing `tasks`, `verify_runs`, `findings` (with `line_end`, `category`, `confidence`, `hunk_hash`, `suggested_patch`, `commit_sha`, `review_job_id`), `finding_comments`, `review_jobs` (verdicts, walkthrough layers, Mermaid diagrams), `learnings`, and `counters`.
-- `.anvil/review.json` — Optional repository review settings (`min_severity`, `min_confidence`, `default_lenses`, `panel_agents`, `custom_types`, `ignore_paths`), paired with optional root `REVIEW.md` guidelines.
+- `REVIEW.md` (repo root, tracked in Git) — Optional unified review guidelines and frontmatter settings (`min_severity`, `min_confidence`, `default_lenses`, `panel_agents`, `custom_types`, `ignore_paths`).
 - `.anvil/events.jsonl` — Append-only JSONL log written after SQLite transaction commits.
 - `.anvil/worktrees/<task_id>/` — Isolated Git worktrees managed by `anvil-git`.
 - `.anvil/leases/<task_id>.json` — `owned_paths` glob allowlists written atomically and enforced before/after edits.

@@ -4,13 +4,15 @@ use std::path::Path;
 
 use anvil_intent::{FindingConfidence, FindingSeverity, TaskTier};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::error::{Result, ReviewError};
 
 pub const MAX_REVIEW_MD_BYTES: usize = 24_000;
 
-/// External agent CLI runner specification configured in `.anvil/review.json`.
+/// External agent CLI runner specification configured in `REVIEW.md` frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentBackendSpec {
     pub name: String,
     pub command: String,
@@ -22,8 +24,9 @@ pub struct AgentBackendSpec {
     pub timeout_secs: Option<u64>,
 }
 
-/// Custom user-defined review type stored under `.anvil/review.json`.
+/// Custom user-defined review type stored under `REVIEW.md` frontmatter `custom_types`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomReviewType {
     pub description: String,
     pub instructions: String,
@@ -31,9 +34,9 @@ pub struct CustomReviewType {
     pub lenses: Vec<String>,
 }
 
-/// Repository review configuration persisted in `.anvil/review.json`.
+/// Repository review configuration parsed from optional `REVIEW.md` frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReviewConfig {
     pub auto_enqueue_on_commit: bool,
     pub auto_run_worker: bool,
@@ -44,8 +47,6 @@ pub struct ReviewConfig {
     pub panel_agents: Vec<AgentBackendSpec>,
     pub custom_types: BTreeMap<String, CustomReviewType>,
     pub ignore_paths: Vec<String>,
-    pub guidelines_supersede_review_md: bool,
-    pub review_guidelines: Option<String>,
 }
 
 impl Default for ReviewConfig {
@@ -60,47 +61,199 @@ impl Default for ReviewConfig {
             panel_agents: Vec::new(),
             custom_types: BTreeMap::new(),
             ignore_paths: Vec::new(),
-            guidelines_supersede_review_md: false,
-            review_guidelines: None,
         }
     }
 }
 
-/// Loads `.anvil/review.json` and optional `REVIEW.md` repository guidelines.
+/// Loads unified review settings and Markdown guidelines from root `REVIEW.md`.
 pub fn load_review_config(workspace_root: &Path) -> Result<(ReviewConfig, Option<String>)> {
-    let cfg_path = workspace_root.join(".anvil/review.json");
-    let config = if cfg_path.exists() {
-        let raw = fs::read_to_string(&cfg_path)?;
-        serde_json::from_str::<ReviewConfig>(&raw).map_err(|e| {
-            ReviewError::InvalidInput(format!("invalid .anvil/review.json: {e}"))
-        })?
-    } else {
-        ReviewConfig::default()
+    let review_md_path = workspace_root.join("REVIEW.md");
+    if !review_md_path.exists() {
+        return Ok((ReviewConfig::default(), None));
+    }
+
+    let content = fs::read_to_string(&review_md_path)?;
+    if content.len() > MAX_REVIEW_MD_BYTES {
+        return Err(ReviewError::InvalidInput(format!(
+            "REVIEW.md exceeds {MAX_REVIEW_MD_BYTES} byte limit ({} bytes)",
+            content.len()
+        )));
+    }
+
+    parse_review_md(&content)
+}
+
+/// Parses `REVIEW.md` with optional `---` frontmatter (JSON or YAML subset) and Markdown body.
+pub fn parse_review_md(content: &str) -> Result<(ReviewConfig, Option<String>)> {
+    let (config, body) = match split_frontmatter(content).map_err(ReviewError::InvalidInput)? {
+        Some((fm, body)) => (parse_frontmatter_config(fm)?, body),
+        None => (ReviewConfig::default(), content),
     };
 
-    let review_md_path = workspace_root.join("REVIEW.md");
-    let md_guidelines = if review_md_path.exists() {
-        let content = fs::read_to_string(&review_md_path)?;
-        if content.len() > MAX_REVIEW_MD_BYTES {
+    let trimmed_body = body.trim();
+    let guidelines = if trimmed_body.is_empty() {
+        None
+    } else {
+        Some(trimmed_body.to_string())
+    };
+    Ok((config, guidelines))
+}
+
+/// Splits optional leading `---` frontmatter from the remaining Markdown body.
+pub(crate) fn split_frontmatter(content: &str) -> std::result::Result<Option<(&str, &str)>, String> {
+    let mut offset = 0usize;
+    let mut lines = content.split_inclusive('\n');
+    let Some(first_raw) = lines.next() else {
+        return Ok(None);
+    };
+    if first_raw.trim_end_matches(['\r', '\n']) != "---" {
+        return Ok(None);
+    }
+    offset += first_raw.len();
+    let fm_start = offset;
+
+    for raw_line in lines {
+        let line_start = offset;
+        offset += raw_line.len();
+        let trimmed = raw_line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" || trimmed == "..." {
+            return Ok(Some((&content[fm_start..line_start], &content[offset..])));
+        }
+    }
+
+    Err("unclosed YAML frontmatter delimiter".to_string())
+}
+
+pub(crate) fn unquote_yaml_scalar(raw: &str) -> std::result::Result<String, String> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        let inner = rest
+            .strip_suffix('"')
+            .ok_or_else(|| "unclosed double quote in YAML frontmatter".to_string())?;
+        return Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let inner = rest
+            .strip_suffix('\'')
+            .ok_or_else(|| "unclosed single quote in YAML frontmatter".to_string())?;
+        return Ok(inner.replace("''", "'"));
+    }
+    Ok(raw.split(" #").next().unwrap_or(raw).trim().to_string())
+}
+
+fn parse_frontmatter_config(fm: &str) -> Result<ReviewConfig> {
+    let trimmed = fm.trim();
+    if trimmed.is_empty() {
+        return Ok(ReviewConfig::default());
+    }
+    if trimmed.starts_with('{') {
+        return serde_json::from_str::<ReviewConfig>(trimmed)
+            .map_err(|e| ReviewError::InvalidInput(format!("invalid REVIEW.md JSON config: {e}")));
+    }
+
+    let mut map = Map::new();
+    let mut active_list_key: Option<String> = None;
+
+    for raw_line in fm.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            let Some(ref key) = active_list_key else {
+                return Err(ReviewError::InvalidInput(
+                    "unexpected indented line in REVIEW.md frontmatter".to_string(),
+                ));
+            };
+            let Some(item_raw) = t.strip_prefix("- ") else {
+                return Err(ReviewError::InvalidInput(format!(
+                    "expected `- <item>` list entry under `{key}`, got `{t}`"
+                )));
+            };
+            let item_val = parse_frontmatter_value(item_raw.trim(), false)?;
+            if let Some(Value::Array(arr)) = map.get_mut(key) {
+                arr.push(item_val);
+            }
+            continue;
+        }
+
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
             return Err(ReviewError::InvalidInput(format!(
-                "REVIEW.md exceeds {MAX_REVIEW_MD_BYTES} byte limit ({} bytes)",
-                content.len()
+                "expected `key: value` in REVIEW.md frontmatter, got `{t}`"
+            )));
+        };
+        let key = raw_key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ReviewError::InvalidInput(format!(
+                "invalid frontmatter key `{key}` in REVIEW.md"
             )));
         }
-        Some(content)
-    } else {
-        None
-    };
 
-    let combined_guidelines = match (&config.review_guidelines, md_guidelines) {
-        (Some(inline), Some(_)) if config.guidelines_supersede_review_md => Some(inline.clone()),
-        (Some(inline), Some(md)) => Some(format!("{md}\n\n{inline}")),
-        (Some(inline), None) => Some(inline.clone()),
-        (None, Some(md)) => Some(md),
-        (None, None) => None,
-    };
+        let val_str = raw_val.trim();
+        if val_str.is_empty() || val_str.starts_with('#') {
+            active_list_key = Some(key.to_string());
+            map.insert(key.to_string(), Value::Array(Vec::new()));
+        } else {
+            active_list_key = None;
+            let val = parse_frontmatter_value(val_str, true)?;
+            map.insert(key.to_string(), val);
+        }
+    }
 
-    Ok((config, combined_guidelines))
+    serde_json::from_value::<ReviewConfig>(Value::Object(map))
+        .map_err(|e| ReviewError::InvalidInput(format!("invalid REVIEW.md config: {e}")))
+}
+
+fn parse_frontmatter_value(raw: &str, allow_inline_list: bool) -> Result<Value> {
+    if raw.starts_with(['"', '\'']) {
+        let s = unquote_yaml_scalar(raw).map_err(ReviewError::InvalidInput)?;
+        return Ok(Value::String(s));
+    }
+    if raw.starts_with('{') {
+        return serde_json::from_str::<Value>(raw).map_err(|e| {
+            ReviewError::InvalidInput(format!("invalid JSON object in REVIEW.md frontmatter: {e}"))
+        });
+    }
+    if allow_inline_list && raw.starts_with('[') {
+        if let Ok(val @ Value::Array(_)) = serde_json::from_str::<Value>(raw) {
+            return Ok(val);
+        }
+        let inner = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| {
+                ReviewError::InvalidInput(format!(
+                    "unclosed inline list in REVIEW.md frontmatter: `{raw}`"
+                ))
+            })?;
+        let mut items = Vec::new();
+        for part in inner.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                items.push(parse_frontmatter_value(trimmed, false)?);
+            }
+        }
+        return Ok(Value::Array(items));
+    }
+
+    let scalar = raw.split(" #").next().unwrap_or(raw).trim();
+    if scalar == "true" {
+        return Ok(Value::Bool(true));
+    }
+    if scalar == "false" {
+        return Ok(Value::Bool(false));
+    }
+    if !scalar.is_empty()
+        && scalar.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(num) = scalar.parse::<u64>()
+    {
+        return Ok(Value::Number(num.into()));
+    }
+    Ok(Value::String(scalar.to_string()))
 }
 
 /// Resolves active review lenses for a requested `review_type`, config, and optional task tier.

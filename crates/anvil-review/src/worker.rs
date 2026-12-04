@@ -34,7 +34,7 @@ pub struct RefineReport {
     pub history: Vec<String>,
 }
 
-/// Records a commit event and enqueues a pending `ReviewJob` when enabled in `.anvil/review.json`.
+/// Records a commit event and enqueues a pending `ReviewJob` when enabled in `REVIEW.md`.
 pub fn enqueue_commit_review(
     workspace_root: impl AsRef<Path>,
     sha: &str,
@@ -312,12 +312,12 @@ fn select_backends(
             return Ok(vec![builtin]);
         }
         return Err(ReviewError::InvalidInput(format!(
-            "unknown reviewer backend '{trimmed}'; configure it in .anvil/review.json `panel_agents`"
+            "unknown reviewer backend '{trimmed}'; configure it in REVIEW.md frontmatter `panel_agents`"
         )));
     }
     if configured.is_empty() {
         return Err(ReviewError::InvalidInput(
-            "no `panel_agents` configured in .anvil/review.json (use `anvil review pack` + `anvil review ingest` in Antigravity, or pass `--backend`)".to_string(),
+            "no `panel_agents` configured in REVIEW.md (use `anvil review pack` + `anvil review ingest` in Antigravity, or pass `--backend`)".to_string(),
         ));
     }
     Ok(configured.to_vec())

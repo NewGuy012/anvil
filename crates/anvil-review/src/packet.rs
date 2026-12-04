@@ -240,7 +240,7 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
         let _ = writeln!(out, "- **custom**: {custom}");
     }
     if let Some(guides) = s.guidelines {
-        let _ = writeln!(out, "\n## Project Review Guidelines (REVIEW.md / review.json)\n{guides}");
+        let _ = writeln!(out, "\n## Project Review Guidelines (REVIEW.md)\n{guides}");
     }
 
     if !s.matched_learnings.is_empty() {

@@ -12,8 +12,9 @@ use anvil_review::{
     CompactActionKind, IngestReviewInput, ReviewPackOptions, apply_finding_patch,
     build_review_packet, compact_findings, doctor_check, enqueue_commit_review, finding_comment,
     finding_comment_list, finding_list, finding_open, finding_resolve, generate_insights,
-    ingest_review_output, init_workspace, pr_bundle, pr_bundle_with_walkthrough,
-    promote_wontfix_to_learning, refine_task, run_review_job, task_close,
+    ingest_review_output, init_workspace, load_review_config, parse_review_md, pr_bundle,
+    pr_bundle_with_walkthrough, promote_wontfix_to_learning, refine_task, run_review_job,
+    task_close,
 };
 use tempfile::TempDir;
 
@@ -440,9 +441,21 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     let insights_after = generate_insights(root, 1).unwrap();
     assert!(insights_after.candidate_learnings.is_empty());
 
-    // Malformed .anvil/review.json is caught by doctor_check.
+    // Legacy .anvil/review.json triggers a deprecation warning in doctor_check,
+    // and malformed REVIEW.md frontmatter triggers a review_config error.
     fs::create_dir_all(root.join(".anvil")).unwrap();
-    fs::write(root.join(".anvil/review.json"), "{ invalid json").unwrap();
+    fs::write(root.join(".anvil/review.json"), "{}").unwrap();
+    let doc_warn = doctor_check(root).unwrap();
+    assert!(!doc_warn.ok);
+    assert!(
+        doc_warn
+            .warnings
+            .iter()
+            .any(|w| w.check == "legacy_review_config")
+    );
+    fs::remove_file(root.join(".anvil/review.json")).unwrap();
+
+    fs::write(root.join("REVIEW.md"), "---\nmin_severity: bogus\n---\n# Rules\n").unwrap();
     let doc_err = doctor_check(root).unwrap();
     assert!(!doc_err.ok);
     assert!(doc_err.errors.iter().any(|e| e.check == "review_config"));
@@ -494,7 +507,6 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
         fs::set_permissions(&fix_script, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fs::create_dir_all(root.join(".anvil")).unwrap();
     let cfg = serde_json::json!({
         "panel_agents": [{
             "name": "local-rev",
@@ -504,10 +516,17 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
             "timeout_secs": 30
         }]
     });
-    fs::write(root.join(".anvil/review.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    fs::write(
+        root.join("REVIEW.md"),
+        format!(
+            "---\n{}\n---\n- Require SAFE_GUARD marker on exported functions.\n",
+            serde_json::to_string_pretty(&cfg).unwrap()
+        ),
+    )
+    .unwrap();
 
     fs::write(root.join(".gitignore"), ".anvil/\n/target/\nCargo.lock\n").unwrap();
-    run_git(root, &["add", ".gitignore", "Cargo.toml", "src/lib.rs"]);
+    run_git(root, &["add", ".gitignore", "REVIEW.md", "Cargo.toml", "src/lib.rs"]);
     run_git(root, &["commit", "-m", "add rust crate"]);
 
     let store = IntentStore::open(root).unwrap();
@@ -552,4 +571,61 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
     assert_eq!(rep.iterations, 2);
     assert_eq!(rep.final_verdict, Some(ReviewVerdict::Pass));
     assert_eq!(rep.remaining_open_findings, 0);
+}
+
+#[test]
+fn unified_review_md_supports_yaml_json_frontmatter_and_rejects_bad_config() {
+    let dir = setup_healthy_repo();
+    let root = dir.path();
+
+    // 1. Plain Markdown REVIEW.md uses default config and returns body guidelines.
+    fs::write(root.join("REVIEW.md"), "# Guidelines\n- Keep functions cohesive.\n").unwrap();
+    let (cfg_plain, guides_plain) = load_review_config(root).unwrap();
+    assert_eq!(cfg_plain.min_severity, FindingSeverity::Low);
+    assert_eq!(cfg_plain.min_confidence, FindingConfidence::Medium);
+    assert!(guides_plain.unwrap().contains("Keep functions cohesive."));
+
+    // 2. YAML-subset frontmatter with inline lists, block lists, comments, and inline JSON objects.
+    let yaml_review = "\
+---
+# Unified repository review configuration
+min_severity: medium
+min_confidence: high
+auto_enqueue_on_commit: false
+max_diff_bytes: 90000
+default_lenses: [correctness, security]
+ignore_paths:
+  - docs/assets/**
+  - Cargo.lock
+panel_agents:
+  - {\"name\": \"local\", \"command\": \"echo\", \"args\": [\"ok\"]}
+---
+# Repository Rules
+- Use `thiserror` in library crates.
+";
+    fs::write(root.join("REVIEW.md"), yaml_review).unwrap();
+    let (cfg_yaml, guides_yaml) = load_review_config(root).unwrap();
+    assert_eq!(cfg_yaml.min_severity, FindingSeverity::Medium);
+    assert_eq!(cfg_yaml.min_confidence, FindingConfidence::High);
+    assert!(!cfg_yaml.auto_enqueue_on_commit);
+    assert_eq!(cfg_yaml.max_diff_bytes, 90_000);
+    assert_eq!(
+        cfg_yaml.default_lenses,
+        vec!["correctness".to_string(), "security".to_string()]
+    );
+    assert_eq!(
+        cfg_yaml.ignore_paths,
+        vec!["docs/assets/**".to_string(), "Cargo.lock".to_string()]
+    );
+    assert_eq!(cfg_yaml.panel_agents.len(), 1);
+    assert_eq!(cfg_yaml.panel_agents[0].name, "local");
+    assert_eq!(
+        guides_yaml.as_deref(),
+        Some("# Repository Rules\n- Use `thiserror` in library crates.")
+    );
+    assert!(doctor_check(root).unwrap().ok);
+
+    // 3. Unknown frontmatter keys and unclosed delimiters fail cleanly.
+    assert!(parse_review_md("---\nunknown_option: true\n---\n").is_err());
+    assert!(parse_review_md("---\nmin_severity: high\n# missing close").is_err());
 }

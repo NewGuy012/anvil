@@ -369,22 +369,27 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
         }
     }
 
-    // 9. Optional .anvil/review.json & REVIEW.md validation
-    if root.join(".anvil/review.json").exists() || root.join("REVIEW.md").exists() {
+    // 9. Optional unified REVIEW.md validation + deprecation check for legacy .anvil/review.json
+    if root.join("REVIEW.md").exists() {
         match crate::config::load_review_config(root) {
             Ok(_) => checks_passed += 1,
             Err(e) => push_issue(
                 &mut errors,
                 IssueLevel::Error,
                 "review_config",
-                if root.join(".anvil/review.json").exists() {
-                    ".anvil/review.json"
-                } else {
-                    "REVIEW.md"
-                },
-                format!("Invalid review configuration: {e}"),
+                "REVIEW.md",
+                format!("Invalid REVIEW.md configuration: {e}"),
             ),
         }
+    }
+    if root.join(".anvil/review.json").exists() {
+        push_issue(
+            &mut warnings,
+            IssueLevel::Warning,
+            "legacy_review_config",
+            ".anvil/review.json",
+            "Legacy .anvil/review.json is deprecated and ignored; move settings into REVIEW.md frontmatter and delete .anvil/review.json",
+        );
     }
 
     Ok(DoctorReport {
@@ -458,16 +463,13 @@ fn contains_env_placeholder(s: &str) -> bool {
 fn parse_frontmatter(
     content: &str,
 ) -> std::result::Result<Option<BTreeMap<String, String>>, String> {
-    let mut lines = content.lines().map(|l| l.strip_suffix('\r').unwrap_or(l));
-    if lines.next() != Some("---") {
+    let Some((fm, _)) = crate::config::split_frontmatter(content)? else {
         return Ok(None);
-    }
-    let mut map = BTreeMap::new();
+    };
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
     let mut last_key: Option<String> = None;
-    for line in lines {
-        if line == "---" || line == "..." {
-            return Ok(Some(map));
-        }
+    for raw_line in fm.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -494,24 +496,11 @@ fn parse_frontmatter(
         {
             return Err(format!("invalid frontmatter key `{key}`"));
         }
-        map.insert(key.to_string(), unquote_yaml_scalar(raw_val.trim())?);
+        map.insert(
+            key.to_string(),
+            crate::config::unquote_yaml_scalar(raw_val.trim())?,
+        );
         last_key = Some(key.to_string());
     }
-    Err("unclosed YAML frontmatter delimiter".to_string())
-}
-
-fn unquote_yaml_scalar(raw: &str) -> std::result::Result<String, String> {
-    if let Some(rest) = raw.strip_prefix('"') {
-        let inner = rest
-            .strip_suffix('"')
-            .ok_or_else(|| "unclosed double quote in YAML frontmatter".to_string())?;
-        return Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
-    }
-    if let Some(rest) = raw.strip_prefix('\'') {
-        let inner = rest
-            .strip_suffix('\'')
-            .ok_or_else(|| "unclosed single quote in YAML frontmatter".to_string())?;
-        return Ok(inner.replace("''", "'"));
-    }
-    Ok(raw.split(" #").next().unwrap_or(raw).trim().to_string())
+    Ok(Some(map))
 }

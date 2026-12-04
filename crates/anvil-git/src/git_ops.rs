@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -340,5 +340,165 @@ pub fn compute_diff(
         insertions,
         deletions,
         unified_diff,
+    })
+}
+
+/// Outcome and churn telemetry computed over recent Git history.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GitHealthMetrics {
+    pub window_days: u64,
+    pub commits_analyzed: usize,
+    pub reverts: usize,
+    pub revert_rate_pct: f64,
+    pub fix_forward_48h: usize,
+    pub fix_forward_rate_pct: f64,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub net_loc: isize,
+}
+
+struct CommitHealthRow {
+    ts: i64,
+    subject: String,
+    insertions: usize,
+    deletions: usize,
+    files: Vec<String>,
+}
+
+/// Computes revert rate, 48h fix-forward churn, and net LOC over the last `window_days` of `HEAD`.
+pub fn git_health_metrics(
+    repo_path: impl AsRef<Path>,
+    window_days: u64,
+) -> Result<GitHealthMetrics> {
+    let repo = repo_path.as_ref();
+    if try_head_sha(repo)?.is_none() {
+        return Ok(GitHealthMetrics {
+            window_days,
+            ..Default::default()
+        });
+    }
+
+    let log_out = run_git_raw(
+        repo,
+        &[
+            "log",
+            "--first-parent",
+            "-n",
+            "500",
+            "--format=@@ANVIL@@%H%x09%ct%x09%s",
+            "--numstat",
+        ],
+    )?;
+    if !log_out.status.success() {
+        return Err(GitError::GitCommand(
+            String::from_utf8_lossy(&log_out.stderr).trim().to_string(),
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&log_out.stdout);
+    let mut rows = Vec::new();
+    let mut current: Option<CommitHealthRow> = None;
+
+    for raw_line in stdout.lines() {
+        if let Some(header) = raw_line.strip_prefix("@@ANVIL@@") {
+            if let Some(prev) = current.take() {
+                rows.push(prev);
+            }
+            let mut parts = header.splitn(3, '\t');
+            let _sha = parts.next();
+            let ts = parts
+                .next()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let subject = parts.next().unwrap_or("").to_string();
+            current = Some(CommitHealthRow {
+                ts,
+                subject,
+                insertions: 0,
+                deletions: 0,
+                files: Vec::new(),
+            });
+        } else if let Some(ref mut cur) = current {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cols = raw_line.splitn(3, '\t');
+            let (Some(ins_s), Some(del_s), Some(path_s)) = (cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            cur.insertions += ins_s.parse::<usize>().unwrap_or(0);
+            cur.deletions += del_s.parse::<usize>().unwrap_or(0);
+            if !path_s.is_empty() {
+                cur.files.push(path_s.to_string());
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        rows.push(last);
+    }
+
+    if rows.is_empty() {
+        return Ok(GitHealthMetrics {
+            window_days,
+            ..Default::default()
+        });
+    }
+
+    let cutoff_ts = if window_days == 0 {
+        i64::MIN
+    } else {
+        rows[0].ts.saturating_sub((window_days as i64) * 86_400)
+    };
+    rows.retain(|r| r.ts >= cutoff_ts);
+
+    let commits_analyzed = rows.len();
+    let mut reverts = 0usize;
+    let mut insertions = 0usize;
+    let mut deletions = 0usize;
+    let mut fix_forward_48h = 0usize;
+    let mut last_file_ts: HashMap<String, i64> = HashMap::new();
+
+    for row in rows.iter().rev() {
+        insertions += row.insertions;
+        deletions += row.deletions;
+
+        let lower = row.subject.to_ascii_lowercase();
+        let is_revert = lower.starts_with("revert \"")
+            || lower.starts_with("revert:")
+            || lower.contains("this reverts commit");
+        if is_revert {
+            reverts += 1;
+        }
+
+        let is_fix_msg = lower.starts_with("fix")
+            || lower.starts_with("hotfix")
+            || lower.starts_with("fixup!")
+            || lower.starts_with("bugfix");
+        let touched_recently = row.files.iter().any(|f| {
+            last_file_ts
+                .get(f)
+                .is_some_and(|prev| row.ts >= *prev && (row.ts - *prev) <= 172_800)
+        });
+        if is_fix_msg && touched_recently {
+            fix_forward_48h += 1;
+        }
+        for f in &row.files {
+            last_file_ts.insert(f.clone(), row.ts);
+        }
+    }
+
+    let denom = commits_analyzed.max(1) as f64;
+    Ok(GitHealthMetrics {
+        window_days,
+        commits_analyzed,
+        reverts,
+        revert_rate_pct: (reverts as f64 / denom) * 100.0,
+        fix_forward_48h,
+        fix_forward_rate_pct: (fix_forward_48h as f64 / denom) * 100.0,
+        insertions,
+        deletions,
+        net_loc: insertions as isize - deletions as isize,
     })
 }

@@ -129,6 +129,13 @@ fn cli_intent_git_guard_statusline_and_stats_end_to_end() {
     assert!(stats.status.success());
     let stats_json: Value = serde_json::from_slice(&stats.stdout).unwrap();
     assert_eq!(stats_json["total_tasks"], 1);
+    assert!(stats_json["verify_clean_rate_pct"].is_f64());
+    assert!(
+        stats_json["git_health"]["commits_analyzed"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
 }
 
 #[test]

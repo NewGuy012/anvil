@@ -32,8 +32,8 @@ pub use ingest::{
 };
 pub use init::{InitOptions, InitReport, init_workspace, init_workspace_with_options};
 pub use insights::{
-    CandidateLearning, CategoryStat, HotspotStat, InsightsReport, generate_insights,
-    promote_wontfix_to_learning,
+    CandidateLearning, CategoryStat, GraduationCandidate, GraduationKind, HotspotStat,
+    InsightsReport, generate_insights, promote_wontfix_to_learning,
 };
 pub use packet::{ReviewPackOptions, ReviewPacket, build_review_packet};
 pub use pr::{PrBundle, ReviewWalkthroughSummary, pr_bundle, pr_bundle_with_walkthrough};

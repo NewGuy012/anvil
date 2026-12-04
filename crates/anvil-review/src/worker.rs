@@ -4,7 +4,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anvil_git::{audit_worktree_leases, resolve_task_root, try_head_sha};
-use anvil_intent::{EnqueueReviewJobInput, IntentStore, ReviewJob, ReviewJobStatus, ReviewVerdict};
+use anvil_intent::{
+    AttentionState, EnqueueReviewJobInput, IntentStore, ReviewJob, ReviewJobStatus, ReviewVerdict,
+};
 use anvil_verify::{VerifyOptions, verify_run};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +32,10 @@ pub struct RefineReport {
     pub final_verdict: Option<ReviewVerdict>,
     pub remaining_open_findings: usize,
     pub history: Vec<String>,
+    #[serde(default)]
+    pub circuit_breaker_tripped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker_reason: Option<String>,
 }
 
 fn review_job_defaults(
@@ -221,9 +227,17 @@ pub fn refine_task(
     let _task = store.get_task(task_id)?;
     let target_root = resolve_task_root(root, Some(task_id));
 
+    #[derive(PartialEq, Eq)]
+    struct RefineFailureSig {
+        verify_clean: bool,
+        blocker: Option<String>,
+        findings: Vec<(String, String)>,
+    }
+
     let iterations_cap = max_iters.clamp(1, 10);
     let mut history = Vec::new();
     let mut final_verdict = None;
+    let mut prev_failure_sig: Option<RefineFailureSig> = None;
 
     for iter in 1..=iterations_cap {
         let comp = compact_findings(root, Some(task_id), false)?;
@@ -261,8 +275,46 @@ pub fn refine_task(
                 final_verdict,
                 remaining_open_findings: 0,
                 history,
+                circuit_breaker_tripped: false,
+                breaker_reason: None,
             });
         }
+
+        let mut finding_sig: Vec<(String, String)> = open
+            .iter()
+            .map(|f| (f.file.clone(), f.mechanism.clone()))
+            .collect();
+        finding_sig.sort();
+        let failure_sig = RefineFailureSig {
+            verify_clean: verify.clean_stamp,
+            blocker: verify.blocker.as_ref().map(|b| b.condition.clone()),
+            findings: finding_sig,
+        };
+        if prev_failure_sig.as_ref() == Some(&failure_sig) {
+            let reason = format!(
+                "Circuit breaker tripped at iteration {iter}: identical failure signature repeated without progress ({} open finding(s), verify_clean={}). Attack the premise before retrying.",
+                open.len(),
+                verify.clean_stamp
+            );
+            history.push(format!("iter {iter}: {reason}"));
+            let _ = store.handoff_task(
+                task_id,
+                &reason,
+                AttentionState::NeedsHuman,
+                Some(reason.clone()),
+            );
+            return Ok(RefineReport {
+                task_id: task_id.to_string(),
+                iterations: iter,
+                clean: false,
+                final_verdict,
+                remaining_open_findings: open.len(),
+                history,
+                circuit_breaker_tripped: true,
+                breaker_reason: Some(reason),
+            });
+        }
+        prev_failure_sig = Some(failure_sig);
 
         if iter == iterations_cap || fixer_cmd.is_empty() {
             return Ok(RefineReport {
@@ -272,6 +324,8 @@ pub fn refine_task(
                 final_verdict,
                 remaining_open_findings: open.len(),
                 history,
+                circuit_breaker_tripped: false,
+                breaker_reason: None,
             });
         }
 
@@ -298,6 +352,8 @@ pub fn refine_task(
         final_verdict,
         remaining_open_findings: remaining,
         history,
+        circuit_breaker_tripped: false,
+        breaker_reason: None,
     })
 }
 

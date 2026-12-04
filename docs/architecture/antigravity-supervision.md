@@ -100,12 +100,13 @@ Launch `anvil` (or `anvil ui` / `anvil tui`) in a terminal split alongside your 
 
 - **Destructive-Git block & override (`anvil git-guard` / `anvil git-override`):** Blocks `reset`, `stash`, `clean`, `commit --amend`, force/delete `push`, and `-c`/`--config-env`/`--exec-path` overrides unless an operator mints a short-lived `0600` token in `.anvil/override_token.json` (`o` in `anvil ui`, or `anvil git-override --ttl-secs 120`) and exports `ANVIL_GIT_OVERRIDE_TOKEN`.
 - **Non-destructive Git hooks (`anvil init` / `anvil hooks install`):**
-  - `pre-commit`: installed automatically by `anvil init` in Git repos (`--no-hooks` skips); runs `worktree audit` inside `.anvil/worktrees/<task_id>` to catch `owned_paths` violations before committing.
+  - `pre-commit`: installed automatically by `anvil init` in Git repos (`--no-hooks` skips); runs `worktree audit` inside `.anvil/worktrees/<task_id>` to catch `owned_paths` violations and enforce `anvil.json` `markdown_guard` / `governance_paths` before committing.
   - `post-commit`: logs commits into `.anvil/events.jsonl`.
   - `--pre-push` (optional): blocks `git push` unless `anvil verify --status-only` is clean on `HEAD`.
+- **Declarative Policy, Feature Maps & Trust Zones (`anvil.json`):** `anvil.json` enforces `structural_rules`, `comment_guard`, `markdown_guard`, Feature Maps (`features`), declarative `verify_steps` (`quick`/`standard`/`release`), and `trust_zones` risk elevation (`critical_paths` / `guarded_paths`) while rejecting any executable keys. Audit repo health and codebase gardening with `anvil doctor --garden`.
 - **Read-only MCP (`--read-only` / `--reviewer`):** `anvil mcp --workspace . --read-only` physically omits all 16 mutating/review-writing tools (exposing 13 read-only inspection tools) and never writes `.anvil/` on disk, while `--reviewer` exposes 17 tools including review ledger writes.
-- **Evidence-gated closing:** `anvil intent close` (and MCP `intent_close`) refuses to close a task unless `HEAD` verification is `clean` and open findings equal `0` (unless `--force` is passed).
-- **Session HUD & metrics:** Pipe Antigravity session JSON into `anvil statusline` for `[task_id | tier | worktree | HEAD: verified/dirty | N open findings | !HUMAN]`, or run `anvil stats` for per-task verify and finding-resolution totals.
+- **Evidence-gated closing:** `anvil intent close` (and MCP `intent_close`) refuses to close a task unless `HEAD` verification is `clean`, open findings equal `0`, and (`arch` tier) matching `formal`/`runtime` `verify_steps` passed cleanly (unless `--force` is passed).
+- **Session HUD & telemetry:** Pipe Antigravity session JSON into `anvil statusline` for `[task_id | tier | worktree | HEAD: verified/dirty | N open findings | !HUMAN]`, or run `anvil stats` for per-task verify totals plus 30-day Git revert rate, 48h fix-forward churn, and net LOC metrics.
 
 ---
 

@@ -13,7 +13,8 @@ use crate::model::{
     FindingStatus, IntentEvent, ListTasksFilter, OpenFindingInput, RecordVerifyRunInput, Task,
     TaskCard, TaskMode, TaskStats, TaskStatus, UpdateTaskInput, VerifyRunRecord,
 };
-use crate::router::{route_task, suggest_tier};
+use crate::policy::load_repo_policy;
+use crate::router::{route_task_with_policy, suggest_tier};
 use crate::time::Timestamp;
 
 const SCHEMA_SQL: &str = r#"
@@ -739,7 +740,13 @@ impl IntentStore {
             params![id],
             |r| r.get(0),
         )?;
-        let scale_route = route_task(task.tier, task.mode);
+        let policy = self
+            .db_path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|ws| load_repo_policy(ws).ok().flatten());
+        let scale_route =
+            route_task_with_policy(task.tier, task.mode, &task.owned_paths, policy.as_ref());
 
         Ok(TaskCard {
             id: task.id,

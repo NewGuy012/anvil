@@ -757,6 +757,29 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
             Style::default().fg(INFO_FG),
         ));
     }
+    if let Some(ref gh) = app.git_health {
+        lines.push(kv_line(
+            "Git 30d",
+            format!(
+                "{} commits · {:.1}% revert · {:.1}% 48h-fix · {:+} net LOC",
+                gh.commits_analyzed, gh.revert_rate_pct, gh.fix_forward_rate_pct, gh.net_loc
+            ),
+            Style::default().fg(TEXT_SOFT),
+        ));
+    }
+    if let Some(ref st) = app.anvil_stats
+        && st.total_verify_runs > 0
+    {
+        let rate = (st.clean_verify_runs as f64 / st.total_verify_runs as f64) * 100.0;
+        lines.push(kv_line(
+            "Clean Verify",
+            format!(
+                "{}/{} ({rate:.1}%)",
+                st.clean_verify_runs, st.total_verify_runs
+            ),
+            Style::default().fg(OK_FG),
+        ));
+    }
 
     if let Some(ref note) = t.handoff_note {
         lines.push(Line::from(""));
@@ -1757,6 +1780,17 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
             },
         ),
     ];
+    if let Some(ref gh) = app.git_health {
+        health_items.push(check_list_item(
+            "Git 30d",
+            &format!("{:.1}% revert · {:+} LOC", gh.revert_rate_pct, gh.net_loc),
+            if gh.revert_rate_pct <= 5.0 {
+                CheckState::Pass
+            } else {
+                CheckState::Stale
+            },
+        ));
+    }
 
     if let Some(ref d) = app.doctor_report
         && (!d.errors.is_empty() || !d.warnings.is_empty())

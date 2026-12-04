@@ -24,7 +24,29 @@ pub struct CategoryStat {
     pub count: usize,
 }
 
-/// Aggregated cross-session review insights and candidate learnings/guidelines.
+/// Inverse Trust Pyramid promotion target for recurring defects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraduationKind {
+    StructuralRule,
+    CommentGuard,
+    VerifyStep,
+    BehavioralTest,
+    FalsePositiveSuppression,
+}
+
+/// Deterministic codebase/static-analysis/verification promotion replacing prose guidelines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraduationCandidate {
+    pub pyramid_layer: String,
+    pub kind: GraduationKind,
+    pub target: String,
+    pub count: usize,
+    pub summary: String,
+    pub action: String,
+}
+
+/// Aggregated cross-session review insights and deterministic graduation candidates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InsightsReport {
     pub total_findings: usize,
@@ -36,6 +58,8 @@ pub struct InsightsReport {
     pub categories: Vec<CategoryStat>,
     pub candidate_learnings: Vec<CandidateLearning>,
     pub suggested_guidelines: Vec<String>,
+    #[serde(default)]
+    pub graduation_candidates: Vec<GraduationCandidate>,
 }
 
 /// Candidate learning extracted from `wont_fix` findings not yet recorded in `learnings`.
@@ -125,21 +149,96 @@ pub fn generate_insights(
     categories.sort_by_key(|a| std::cmp::Reverse(a.count));
 
     let mut suggested_guidelines = Vec::new();
+    let mut graduation_candidates = Vec::new();
+
     for h in hotspots.iter().take(5) {
         if h.total_findings >= 2 {
+            let action = format!(
+                "Add a targeted `structural_rules` constraint or behavioral regression test covering `{}`.",
+                h.file
+            );
             suggested_guidelines.push(format!(
-                "Hotspot `{}` accumulated {} finding(s) ({} open, {} wont_fix); consider documenting invariants in REVIEW.md.",
+                "Hotspot `{}` accumulated {} finding(s) ({} open, {} wont_fix); graduate invariant into `anvil.json#structural_rules` or a behavioral test.",
                 h.file, h.total_findings, h.open_findings, h.wont_fix_findings
             ));
+            graduation_candidates.push(GraduationCandidate {
+                pyramid_layer: "Codebase Design / Static Analysis".to_string(),
+                kind: GraduationKind::StructuralRule,
+                target: h.file.clone(),
+                count: h.total_findings,
+                summary: format!(
+                    "{} total findings ({} open, {} wont_fix)",
+                    h.total_findings, h.open_findings, h.wont_fix_findings
+                ),
+                action,
+            });
         }
     }
     for c in categories.iter().take(3) {
         if c.count >= 2 {
+            let (layer, kind, target, action) = match c.category {
+                FindingCategory::Design => (
+                    "Codebase Design / Structural Wall",
+                    GraduationKind::StructuralRule,
+                    "anvil.json#structural_rules",
+                    format!(
+                        "Eliminate recurring `{}` pattern via API boundaries or `anvil.json#structural_rules`.",
+                        c.category
+                    ),
+                ),
+                FindingCategory::Security | FindingCategory::Concurrency => (
+                    "Runtime & Formal Verification",
+                    GraduationKind::VerifyStep,
+                    "anvil.json#verify_steps",
+                    format!(
+                        "Add a release-profile runtime or formal `verify_steps` check targeting recurring `{}` risks.",
+                        c.category
+                    ),
+                ),
+                FindingCategory::Nitpick => (
+                    "Static Analysis / Linting",
+                    GraduationKind::CommentGuard,
+                    "anvil.json#comment_guard",
+                    "Enforce deterministic lint/comment guards in `anvil.json#comment_guard`."
+                        .to_string(),
+                ),
+                FindingCategory::Bug
+                | FindingCategory::ErrorHandling
+                | FindingCategory::Performance
+                | FindingCategory::TestGap => (
+                    "Automated Tests / Assertions",
+                    GraduationKind::BehavioralTest,
+                    "anvil verify",
+                    format!(
+                        "Add behavioral tests or `verify_steps` benchmarks to catch recurring `{}` defects deterministically.",
+                        c.category
+                    ),
+                ),
+            };
             suggested_guidelines.push(format!(
-                "Recurring `{}` findings ({}x): add explicit checklist item in REVIEW.md.",
+                "Recurring `{}` findings ({}x): {action}",
                 c.category, c.count
             ));
+            graduation_candidates.push(GraduationCandidate {
+                pyramid_layer: layer.to_string(),
+                kind,
+                target: target.to_string(),
+                count: c.count,
+                summary: format!("{} finding(s) categorized as `{}`", c.count, c.category),
+                action,
+            });
         }
+    }
+    for cl in &candidate_learnings {
+        graduation_candidates.push(GraduationCandidate {
+            pyramid_layer: "Prose Suppression (False Positive Only)".to_string(),
+            kind: GraduationKind::FalsePositiveSuppression,
+            target: cl.path_glob.clone(),
+            count: 1,
+            summary: format!("WontFix `{}`: {}", cl.source_finding_id, cl.pattern),
+            action: "Promote only if genuinely non-actionable (`anvil review insights --promote`)."
+                .to_string(),
+        });
     }
 
     Ok(InsightsReport {
@@ -152,6 +251,7 @@ pub fn generate_insights(
         categories,
         candidate_learnings,
         suggested_guidelines,
+        graduation_candidates,
     })
 }
 

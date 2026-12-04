@@ -738,3 +738,87 @@ fn feature_map_validates_schema_globs_verify_refs_and_resolves() {
     let err = resolve_feature(ws.path(), "billing").unwrap_err();
     assert!(err.to_string().contains("auth"));
 }
+
+#[test]
+fn trust_zones_elevate_critical_quick_tasks_and_gate_auto_merge() {
+    use anvil_intent::{CreateTaskInput, IntentStore, TaskMode, TaskTier};
+
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("anvil.json"),
+        r#"{
+            "trust_zones": {
+                "critical_paths": ["src/auth/**"],
+                "guarded_paths": ["src/ui/**"],
+                "allow_auto_approve_guarded": false
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let store = IntentStore::open(dir.path()).unwrap();
+    store
+        .create_task(CreateTaskInput {
+            id: Some("CRIT-1".to_string()),
+            title: "Tiny auth tweak".to_string(),
+            tier: Some(TaskTier::Quick),
+            mode: Some(TaskMode::Implement),
+            owned_paths: vec!["src/auth/token.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    let crit_card = store.get_card("CRIT-1").unwrap();
+    assert_eq!(crit_card.scale_route.tier, TaskTier::Standard);
+    assert_eq!(
+        crit_card.scale_route.trust_zone.as_deref(),
+        Some("critical")
+    );
+    assert!(!crit_card.scale_route.auto_merge_allowed);
+    assert!(crit_card.scale_route.requires_adversarial_review);
+    assert!(
+        crit_card
+            .scale_route
+            .review_lenses
+            .iter()
+            .any(|l| l == "security")
+    );
+    assert!(
+        store
+            .get_card_yaml("CRIT-1")
+            .unwrap()
+            .contains("trust_zone: critical")
+    );
+
+    store
+        .create_task(CreateTaskInput {
+            id: Some("GUARD-1".to_string()),
+            title: "UI spacing tweak".to_string(),
+            tier: Some(TaskTier::Quick),
+            mode: Some(TaskMode::Implement),
+            owned_paths: vec!["src/ui/card.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    let guard_card = store.get_card("GUARD-1").unwrap();
+    assert_eq!(
+        guard_card.scale_route.trust_zone.as_deref(),
+        Some("guarded")
+    );
+    assert!(!guard_card.scale_route.auto_merge_allowed);
+    assert!(guard_card.scale_route.requires_adversarial_review);
+
+    store
+        .create_task(CreateTaskInput {
+            id: Some("LEAF-1".to_string()),
+            title: "Safe helper tweak".to_string(),
+            tier: Some(TaskTier::Quick),
+            mode: Some(TaskMode::Implement),
+            owned_paths: vec!["src/util.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    let leaf_card = store.get_card("LEAF-1").unwrap();
+    assert_eq!(leaf_card.scale_route.tier, TaskTier::Quick);
+    assert!(leaf_card.scale_route.trust_zone.is_none());
+    assert!(leaf_card.scale_route.auto_merge_allowed);
+}

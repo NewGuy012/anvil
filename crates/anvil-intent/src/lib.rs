@@ -22,11 +22,11 @@ pub use model::{
 pub use policy::{
     AgentBackendSpec, BenchmarkSpec, CommentGuardConfig, CustomVerifyStep, FeatureSpec,
     MAX_POLICY_BYTES, MAX_WORKER_CONFIG_BYTES, MarkdownGuardConfig, RepoPolicy, StructuralRule,
-    VerifyCommandSpec, VerifyProfile, WorkerConfig, load_repo_policy, load_worker_config,
-    parse_repo_policy_str, read_bounded_file, reject_if_symlink, resolve_feature,
-    validate_repo_policy,
+    TrustZonesConfig, VerifyCommandSpec, VerifyProfile, WorkerConfig, load_repo_policy,
+    load_worker_config, parse_repo_policy_str, read_bounded_file, reject_if_symlink,
+    resolve_feature, validate_repo_policy,
 };
-pub use router::{route_task, suggest_tier};
+pub use router::{route_task, route_task_with_policy, suggest_tier};
 pub use store::{
     IntentStore, lexical_clean, safe_rel_path, validate_rel_path_syntax, validate_task_id,
     write_atomic,

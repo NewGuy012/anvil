@@ -566,3 +566,43 @@ fn markdown_guard_blocks_unsolicited_md_and_governance_edit_flags_needs_human() 
             .contains("AGENTS.md")
     );
 }
+
+#[test]
+fn git_health_metrics_computes_reverts_fix_forward_and_net_loc() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "user.name", "Anvil Telemetry"]);
+    run_git(root, &["config", "user.email", "telemetry@example.com"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "line1\nline2\nline3\n").unwrap();
+    run_git(root, &["add", "src/a.rs"]);
+    run_git(root, &["commit", "-m", "feat: initial a"]);
+
+    fs::write(root.join("src/a.rs"), "line1\nfixed\nline3\nextra\n").unwrap();
+    run_git(root, &["add", "src/a.rs"]);
+    run_git(root, &["commit", "-m", "fix: edge case in a"]);
+
+    fs::write(root.join("src/a.rs"), "line1\nline2\nline3\n").unwrap();
+    run_git(root, &["add", "src/a.rs"]);
+    run_git(root, &["commit", "-m", "Revert \"fix: edge case in a\""]);
+
+    fs::write(root.join("src/b.rs"), "b1\nb2\nb3\nb4\n").unwrap();
+    run_git(root, &["add", "src/b.rs"]);
+    run_git(root, &["commit", "-m", "feat: add b"]);
+
+    let metrics = anvil_git::git_health_metrics(root, 30).unwrap();
+    assert_eq!(metrics.window_days, 30);
+    assert_eq!(metrics.commits_analyzed, 4);
+    assert_eq!(metrics.reverts, 1);
+    assert!((metrics.revert_rate_pct - 25.0).abs() < 0.1);
+    assert_eq!(metrics.fix_forward_48h, 1);
+    assert!((metrics.fix_forward_rate_pct - 25.0).abs() < 0.1);
+    assert_eq!(
+        metrics.net_loc,
+        metrics.insertions as isize - metrics.deletions as isize
+    );
+    assert_eq!(metrics.net_loc, 7);
+}

@@ -168,6 +168,30 @@ pub struct FeatureSpec {
     pub runtime_evidence: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Path-based risk elevation rules for automatic routing and auto-merge gating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrustZonesConfig {
+    pub critical_paths: Vec<String>,
+    pub guarded_paths: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_auto_approve_guarded: bool,
+}
+
+impl Default for TrustZonesConfig {
+    fn default() -> Self {
+        Self {
+            critical_paths: Vec::new(),
+            guarded_paths: Vec::new(),
+            allow_auto_approve_guarded: true,
+        }
+    }
+}
+
 /// Declarative repository policy loaded from optional root `anvil.json`.
 /// Executable commands belong strictly in untracked `.anvil/worker.json` or `~/.config/anvil/worker.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -178,6 +202,7 @@ pub struct RepoPolicy {
     pub structural_rules: Vec<StructuralRule>,
     pub verify_steps: Vec<CustomVerifyStep>,
     pub features: BTreeMap<String, FeatureSpec>,
+    pub trust_zones: TrustZonesConfig,
 }
 
 /// External agent CLI runner specification configured in untracked `worker.json`.
@@ -320,6 +345,8 @@ pub fn validate_repo_policy(policy: &RepoPolicy) -> Result<()> {
     GlobMatcher::compile(&policy.markdown_guard.allow_new_globs)?;
     GlobMatcher::compile(&policy.markdown_guard.governance_paths)?;
     GlobMatcher::compile(&policy.comment_guard.allow_suppression_globs)?;
+    GlobMatcher::compile(&policy.trust_zones.critical_paths)?;
+    GlobMatcher::compile(&policy.trust_zones.guarded_paths)?;
 
     let mut seen_rule_ids = BTreeSet::new();
     for rule in &policy.structural_rules {

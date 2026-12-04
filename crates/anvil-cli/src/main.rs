@@ -6,14 +6,14 @@ use anvil_cli::statusline::render_statusline;
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
     GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease, execute_git_guard,
-    hooks_install, hooks_uninstall, issue_override_token, worktree_close, worktree_exec,
-    worktree_list, worktree_open, worktree_prune,
+    git_health_metrics, hooks_install, hooks_uninstall, issue_override_token, worktree_close,
+    worktree_exec, worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{
-    AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
-    FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
-    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, VerifyProfile,
-    resolve_feature, route_task,
+    AnvilStats, AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory,
+    FindingConfidence, FindingSeverity, FindingStatus, IntentStore, ListTasksFilter,
+    OpenFindingInput, ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
+    VerifyProfile, resolve_feature, route_task,
 };
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
@@ -1070,19 +1070,48 @@ fn run() -> Result<ExitCode> {
             println!("{line}");
         }
         Commands::Stats { json } => {
+            #[derive(serde::Serialize)]
+            struct StatsPayload {
+                #[serde(flatten)]
+                intent: AnvilStats,
+                verify_clean_rate_pct: f64,
+                git_health: anvil_git::GitHealthMetrics,
+            }
+
             let store = IntentStore::open_readonly(ws)?;
             let stats = store.stats()?;
+            let git_health = git_health_metrics(ws, 30).unwrap_or_default();
+            let verify_clean_rate_pct = if stats.total_verify_runs > 0 {
+                (stats.clean_verify_runs as f64 / stats.total_verify_runs as f64) * 100.0
+            } else {
+                0.0
+            };
             if json {
-                print_json(&stats)?;
+                print_json(&StatsPayload {
+                    intent: stats,
+                    verify_clean_rate_pct,
+                    git_health,
+                })?;
             } else {
                 println!(
-                    "Tasks: {} total ({} done) | Verify runs: {}/{} clean | Findings: {} open, {} resolved",
+                    "Tasks: {} total ({} done) | Verify runs: {}/{} clean ({verify_clean_rate_pct:.1}%) | Findings: {} open, {} resolved",
                     stats.total_tasks,
                     stats.tasks_done,
                     stats.clean_verify_runs,
                     stats.total_verify_runs,
                     stats.open_findings,
                     stats.resolved_findings
+                );
+                println!(
+                    "Git Health (30d): commits={} | reverts={} ({:.1}%) | 48h_fix_forward={} ({:.1}%) | net_loc={:+} (+{}/-{})",
+                    git_health.commits_analyzed,
+                    git_health.reverts,
+                    git_health.revert_rate_pct,
+                    git_health.fix_forward_48h,
+                    git_health.fix_forward_rate_pct,
+                    git_health.net_loc,
+                    git_health.insertions,
+                    git_health.deletions,
                 );
                 for t in &stats.tasks {
                     println!(

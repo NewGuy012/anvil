@@ -2,13 +2,15 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use anvil_git::{
-    GitStatusSnapshot, LineSnippet, OverrideToken, WorktreeLease, active_override_token,
-    audit_snapshot_against_lease, git_status_snapshot, issue_override_token, read_lines_slice,
-    resolve_task_root, worktree_close, worktree_list, worktree_open,
+    GitHealthMetrics, GitStatusSnapshot, LineSnippet, OverrideToken, WorktreeLease,
+    active_override_token, audit_snapshot_against_lease, git_health_metrics, git_status_snapshot,
+    issue_override_token, read_lines_slice, resolve_task_root, worktree_close, worktree_list,
+    worktree_open,
 };
 use anvil_intent::{
-    AttentionState, CreateTaskInput, Finding, FindingComment, FindingStatus, IntentEvent,
-    IntentStore, ListTasksFilter, ReviewJob, Task, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
+    AnvilStats, AttentionState, CreateTaskInput, Finding, FindingComment, FindingStatus,
+    IntentEvent, IntentStore, ListTasksFilter, ReviewJob, Task, TaskMode, TaskStatus, TaskTier,
+    UpdateTaskInput,
 };
 use anvil_review::{
     DoctorReport, InitOptions, PrBundle, apply_finding_patch, compact_findings, doctor_check,
@@ -152,6 +154,8 @@ pub struct App {
     pub verify_report: Option<VerifyReport>,
     pub doctor_report: Option<DoctorReport>,
     pub pr_preview: Option<PrBundle>,
+    pub git_health: Option<GitHealthMetrics>,
+    pub anvil_stats: Option<AnvilStats>,
     pub recent_events: Vec<IntentEvent>,
 
     // Scrolling & UI feedback
@@ -191,6 +195,8 @@ impl App {
             verify_report: None,
             doctor_report: None,
             pr_preview: None,
+            git_health: None,
+            anvil_stats: None,
             recent_events: Vec::new(),
             detail_scroll: 0,
             banner_message: "Ready · 1-5 switch views · A approve · R request changes · ? help"
@@ -297,6 +303,10 @@ impl App {
     pub fn refresh_heavy(&mut self, task_id: Option<&str>) {
         self.doctor_report = doctor_check(&self.workspace_root).ok();
         self.pr_preview = pr_bundle(&self.workspace_root, task_id, None).ok();
+        self.git_health = git_health_metrics(&self.workspace_root, 30).ok();
+        self.anvil_stats = IntentStore::open_readonly(&self.workspace_root)
+            .ok()
+            .and_then(|s| s.stats().ok());
     }
 
     pub fn poll_background(&mut self) {

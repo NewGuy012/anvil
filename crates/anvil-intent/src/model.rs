@@ -99,6 +99,10 @@ define_str_enum! {
     err: "attention state"
 }
 
+fn default_auto_merge_allowed() -> bool {
+    false
+}
+
 /// Routing policy produced by the Task-Scale Router.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaleRoute {
@@ -113,6 +117,10 @@ pub struct ScaleRoute {
     pub recommended_skills: Vec<String>,
     pub review_lenses: Vec<String>,
     pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_zone: Option<String>,
+    #[serde(default = "default_auto_merge_allowed")]
+    pub auto_merge_allowed: bool,
 }
 
 /// Primary task entity persisted in `.anvil/state.db`.
@@ -249,6 +257,16 @@ impl TaskCard {
             out,
             "  rationale: {}",
             yaml_scalar(&self.scale_route.rationale)
+        );
+        let _ = writeln!(
+            out,
+            "  trust_zone: {}",
+            yaml_opt_str(self.scale_route.trust_zone.as_deref())
+        );
+        let _ = writeln!(
+            out,
+            "  auto_merge_allowed: {}",
+            self.scale_route.auto_merge_allowed
         );
         let _ = writeln!(out, "description: {}", yaml_scalar(&self.description));
         write_yaml_list(

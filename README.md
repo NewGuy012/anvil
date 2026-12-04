@@ -34,11 +34,11 @@ Relying on prompt instructions alone when letting AI agents edit a repository le
 
 ## Features
 
-- **Isolated Worktrees & Path Leases:** Runs each task in its own Git worktree (`.anvil/worktrees/<task_id>`) with `owned_paths` allowlists so agents stay in scope.
-- **Destructive Git Guardrails:** Blocks `reset`, `stash`, `clean`, `--amend`, and force-pushes via `anvil git-guard`, with short-lived override tokens (`anvil git-override` or **`o`** in the TUI) when needed.
-- **`HEAD`-Stamped Verification:** Auto-formats first (scoped to leased paths when active) and runs typechecks, lints, tests, and AST anti-tautology checks across **Rust** (`cargo`), **Python** (`uv`, `ruff`, `ty`), and **TypeScript** (`bun`).
-- **Local AI Code Review:** Uses [`REVIEW.md`](REVIEW.md) to build AST-aware review packets, run Antigravity subagents or CLI panels (`anvil review run`), and manage patches, replies, and learnings locally.
-- **Live Supervision TUI (`anvil`):** Monitors tasks, initializes repos (**`I`**), verifies `HEAD`, applies or resolves findings, approves tasks, and builds clean PR summaries (`anvil pr-bundle`) across 5 tabs.
+- **Isolated Worktrees & Path Leases:** Runs each task in its own Git worktree (`.anvil/worktrees/<task_id>`) with `owned_paths` allowlists (`--feature` can derive ownership from `anvil.json`) so agents stay in scope.
+- **Declarative Policy & Trust Zones (`anvil.json`):** Enforces import/pattern walls (`structural_rules`), anti-suppression & inline-comment discipline (`comment_guard`), unsolicited Markdown & governance-edit gates (`markdown_guard`), Feature Maps (`features`), and automatic risk elevation (`trust_zones`) without allowing repo-tracked command execution.
+- **`HEAD`-Stamped Tiered Verification:** Auto-formats first (scoped to leased paths when active), runs typechecks, lints, tests, and AST anti-tautology checks across **Rust** (`cargo`), **Python** (`uv`, `ruff`, `ty`), and **TypeScript** (`bun`), plus profile-gated (`quick`/`standard`/`release`) custom runtime/property/benchmark/formal steps bound strictly in untracked `.anvil/worker.json`.
+- **Local AI Code Review & Circuit Breaker:** Uses [`REVIEW.md`](REVIEW.md) to build AST-aware review packets, ingest multi-model walkthroughs + `statechart_mermaid` diagrams, graduate recurring defects to `anvil.json` checks (`insights`), and halt stuck `refine` loops cleanly (`!HUMAN` circuit breaker).
+- **Live Supervision TUI (`anvil`) & Telemetry:** Monitors tasks, Git 30-day revert/48h fix-forward/net-LOC health (`anvil stats`), initializes repos (**`I`**), audits codebases (`anvil doctor --garden`), verifies `HEAD`, applies or resolves findings, and builds clean PR summaries (`anvil pr-bundle`) across 5 tabs.
 
 ## Quickstart
 

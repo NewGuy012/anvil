@@ -1097,3 +1097,143 @@ fn doctor_validates_anvil_json_feature_globs_and_garden_audit() {
     assert_eq!(audit.unwired_verify_steps, vec!["unwired-step"]);
     assert_eq!(audit.stale_worktrees, vec!["STALE-1"]);
 }
+
+#[test]
+fn inverse_pyramid_insights_and_refine_circuit_breaker() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "user.name", "Anvil Reviewer"]);
+    run_git(root, &["config", "user.email", "review@example.com"]);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join(".gitignore"), "/target/\n.anvil/\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"breaker_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        root.join("tests/basic.rs"),
+        "#[test]\nfn ok_test() {\n    assert_eq!(breaker_fixture::ok(), 1);\n}\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "initial clean fixture"]);
+
+    let store = IntentStore::open(root).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("BRK-1".to_string()),
+            title: "Test breaker and graduation".to_string(),
+            tier: Some(TaskTier::Standard),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Seed findings to test Inverse-Pyramid graduation candidates.
+    for _ in 0..2 {
+        finding_open(
+            root,
+            anvil_intent::OpenFindingInput {
+                task_id: Some(task.id.clone()),
+                severity: FindingSeverity::High,
+                category: Some(FindingCategory::Design),
+                file: "src/lib.rs".to_string(),
+                line: Some(1),
+                mechanism: "Recurring coupling defect".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let wf = finding_open(
+        root,
+        anvil_intent::OpenFindingInput {
+            task_id: Some(task.id.clone()),
+            severity: FindingSeverity::Low,
+            category: Some(FindingCategory::Security),
+            file: "src/lib.rs".to_string(),
+            line: Some(1),
+            mechanism: "False positive warning".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    finding_resolve(
+        root,
+        &wf.id,
+        FindingStatus::WontFix,
+        None,
+        Some("Intentional".to_string()),
+    )
+    .unwrap();
+
+    let insights = generate_insights(root, 1).unwrap();
+    assert!(
+        insights
+            .graduation_candidates
+            .iter()
+            .any(|g| g.kind == anvil_review::GraduationKind::StructuralRule)
+    );
+    assert!(
+        insights
+            .graduation_candidates
+            .iter()
+            .any(|g| g.kind == anvil_review::GraduationKind::FalsePositiveSuppression)
+    );
+    assert!(
+        insights
+            .suggested_guidelines
+            .iter()
+            .all(|s| !s.contains("add explicit checklist item in REVIEW.md"))
+    );
+
+    // Run refine_task with a stub reviewer that emits the same blocking finding on every iteration.
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    fs::write(
+        root.join(".anvil/worker.json"),
+        r#"{
+            "panel_agents": [
+                {
+                    "name": "stub",
+                    "command": "/bin/sh",
+                    "args": ["-c", "cat >/dev/null; printf '{\"verdict\":\"fail\",\"effort_score\":2,\"risk_level\":\"high\",\"summary_md\":\"Unfixed\",\"findings\":[{\"severity\":\"high\",\"category\":\"bug\",\"file\":\"src/lib.rs\",\"line\":1,\"mechanism\":\"Unchanged persistent bug\"}],\"nitpicks\":[]}'"],
+                    "timeout_secs": 15
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let report = refine_task(
+        root,
+        &task.id,
+        5,
+        &[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "cat >/dev/null".to_string(),
+        ],
+        Some("stub"),
+    )
+    .unwrap();
+
+    assert!(!report.clean);
+    assert!(report.circuit_breaker_tripped);
+    assert_eq!(report.iterations, 2);
+    assert!(
+        report
+            .breaker_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Circuit breaker tripped")
+    );
+    let handed_off = store.get_task(&task.id).unwrap();
+    assert_eq!(
+        handed_off.attention,
+        anvil_intent::AttentionState::NeedsHuman
+    );
+}

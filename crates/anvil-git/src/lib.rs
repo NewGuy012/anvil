@@ -14,8 +14,8 @@ pub use diff::{
 };
 pub use error::{GitError, Result};
 pub use git_ops::{
-    DiffSummary, GitStatusSnapshot, compute_diff, current_head_sha, default_base_ref, git_ls_files,
-    git_status_snapshot, try_head_sha,
+    DiffSummary, GitHealthMetrics, GitStatusSnapshot, compute_diff, current_head_sha,
+    default_base_ref, git_health_metrics, git_ls_files, git_status_snapshot, try_head_sha,
 };
 pub use guard::{
     GuardBlockedReport, GuardDecision, GuardExecOutcome, OVERRIDE_ENV_VAR, OverrideToken,

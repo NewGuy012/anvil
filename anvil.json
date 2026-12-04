@@ -122,5 +122,18 @@
       "entry_points": ["main", "render_statusline"],
       "user_flows": ["Run CLI subcommands -> inspect TUI supervision tabs -> trigger review & verify"]
     }
+  },
+  "trust_zones": {
+    "critical_paths": [
+      "crates/anvil-intent/src/store.rs",
+      "crates/anvil-intent/src/policy.rs",
+      "crates/anvil-git/src/git_ops.rs",
+      "crates/anvil-verify/src/policy_lint.rs",
+      "crates/anvil-mcp/src/server.rs"
+    ],
+    "guarded_paths": [
+      "crates/anvil-review/src/**"
+    ],
+    "allow_auto_approve_guarded": true
   }
 }

@@ -63,7 +63,10 @@ cargo build --release -p anvil-cli
 ./target/release/anvil mcp --workspace . --read-only  # Omits mutating tools & never writes .anvil/
 ```
 
-See [`docs/architecture/overview.md`](docs/architecture/overview.md) for crate boundaries and `.anvil/` storage details.
+## Documentation
+
+- [`docs/architecture/antigravity-supervision.md`](docs/architecture/antigravity-supervision.md) — High-level diagrams, Antigravity integration channels, `anvil ui` human supervision workflow, and adopting `anvil` in existing repositories.
+- [`docs/architecture/overview.md`](docs/architecture/overview.md) — Crate boundaries, `.anvil/` storage layout, and Antigravity global permissions baseline.
 
 ## License
 

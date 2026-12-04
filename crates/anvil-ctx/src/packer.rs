@@ -165,7 +165,7 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet> {
     Ok(builder.build()?)
 }
 
-fn collect_rust_files(
+pub(crate) fn collect_rust_files(
     root: &Path,
     scope_globs: &GlobSet,
     raw_scopes: &[String],
@@ -235,7 +235,7 @@ fn walk_rust_dir(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> R
     Ok(())
 }
 
-fn extract_file_symbols(parser: &mut Parser, source: &str, include_private: bool) -> Vec<String> {
+pub(crate) fn extract_file_symbols(parser: &mut Parser, source: &str, include_private: bool) -> Vec<String> {
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };

@@ -3,7 +3,12 @@
 pub mod error;
 pub mod fence;
 pub mod packer;
+pub mod review_ctx;
 
 pub use error::{CtxError, Result};
 pub use fence::{FencedData, ctx_fence};
 pub use packer::{PackOptions, PackResult, ctx_pack};
+pub use review_ctx::{
+    BlastRadiusFile, EnclosingItem, ReviewContext, ReviewContextOptions, SourceLanguage,
+    build_review_context,
+};

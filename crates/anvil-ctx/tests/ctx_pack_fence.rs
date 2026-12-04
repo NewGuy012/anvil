@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 
-use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
+use anvil_ctx::{
+    PackOptions, ReviewContextOptions, SourceLanguage, build_review_context, ctx_fence, ctx_pack,
+};
 use tempfile::TempDir;
 
 #[test]
@@ -80,4 +83,65 @@ fn ctx_fence_escapes_xml_breakout_attempts() {
     assert!(fenced.xml.contains("&lt;/quoted_data&gt;"));
     assert!(fenced.xml.contains("&lt;tool_call&gt;"));
     assert_eq!(fenced.blake3_hex.len(), 64);
+}
+
+#[test]
+fn review_context_extracts_enclosing_ast_blast_radius_and_neighbor_tests() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join("src/engine.rs"),
+        "pub fn compute_score(n: i32) -> i32 {\n    let base = n * 2;\n    base + 1\n}\n\npub fn untouched() -> i32 {\n    99\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/caller.rs"),
+        "use crate::engine::compute_score;\n\npub fn run_pipeline(x: i32) -> i32 {\n    compute_score(x)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/engine_integration.rs"),
+        "#[test]\nfn score_works() {\n    assert_eq!(compute_score(2), 5);\n}\n",
+    )
+    .unwrap();
+
+    let mut changed = BTreeMap::new();
+    // Only line 2 inside compute_score changed!
+    changed.insert("src/engine.rs".to_string(), vec![(2, 2)]);
+
+    let ctx = build_review_context(root, &changed, ReviewContextOptions::default())
+        .expect("build review context");
+
+    assert_eq!(SourceLanguage::from_path("src/engine.rs"), Some(SourceLanguage::Rust));
+    assert_eq!(SourceLanguage::from_path("src/app.py"), None);
+    assert_eq!(ctx.enclosing_items.len(), 1);
+    assert_eq!(ctx.enclosing_items[0].name, "compute_score");
+    assert_eq!(ctx.enclosing_items[0].start_line, 1);
+    assert_eq!(ctx.enclosing_items[0].end_line, 4);
+    assert!(!ctx.xml.contains("untouched"), "unchanged functions should not clutter enclosing AST");
+    assert!(
+        ctx.blast_radius_files
+            .iter()
+            .any(|b| b.file == "src/caller.rs" && b.relation.contains("caller"))
+    );
+    assert!(
+        ctx.neighbor_test_files
+            .contains(&"tests/engine_integration.rs".to_string())
+    );
+    assert!(ctx.xml.contains("</anvil_review_context>"));
+
+    // Budget cap preserves well-formed outer XML closing tags.
+    let tight = build_review_context(
+        root,
+        &changed,
+        ReviewContextOptions {
+            max_bytes: Some(80),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(tight.xml.ends_with("</anvil_review_context>\n"));
 }

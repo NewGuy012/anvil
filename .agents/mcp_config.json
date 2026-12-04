@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "anvil": {
+      "command": "./target/release/anvil",
+      "args": ["mcp", "--workspace", "."],
+      "env": {
+        "RUST_LOG": "warn"
+      }
+    },
+    "anvil-readonly": {
+      "command": "./target/release/anvil",
+      "args": ["mcp", "--workspace", ".", "--read-only"],
+      "disabled": true
+    }
+  }
+}

@@ -62,9 +62,16 @@ fn verify_emits_head_stamp_and_invalidates_on_subsequent_edit() {
     let root = dir.path();
 
     let report = verify_run(root, VerifyOptions::default()).expect("verify clean crate");
-    assert!(report.clean_stamp, "expected clean stamp, got blocker: {:?}", report.blocker);
+    assert!(
+        report.clean_stamp,
+        "expected clean stamp, got blocker: {:?}",
+        report.blocker
+    );
     assert_eq!(report.stamp_status, StampStatus::Clean);
-    assert_eq!(report.stamped_head.as_deref(), Some(report.head_sha.as_str()));
+    assert_eq!(
+        report.stamped_head.as_deref(),
+        Some(report.head_sha.as_str())
+    );
     assert!(report.checks.check_ok);
     assert!(report.checks.clippy_ok);
     assert!(report.checks.test_ok);
@@ -163,16 +170,65 @@ fn verify_catches_broken_and_tautology_tests_on_branch_and_refuses_stamp() {
         .iter()
         .map(|v| v.kind)
         .collect();
-    assert!(kinds.contains(&LintViolationKind::SourceFileRead), "expected SourceFileRead, got {:?}", report.checks.lint_violations);
-    assert!(kinds.contains(&LintViolationKind::ZeroAssertions), "expected ZeroAssertions, got {:?}", report.checks.lint_violations);
-    assert!(kinds.contains(&LintViolationKind::MocksSymbolUnderTest), "expected MocksSymbolUnderTest, got {:?}", report.checks.lint_violations);
+    assert!(
+        kinds.contains(&LintViolationKind::SourceFileRead),
+        "expected SourceFileRead, got {:?}",
+        report.checks.lint_violations
+    );
+    assert!(
+        kinds.contains(&LintViolationKind::ZeroAssertions),
+        "expected ZeroAssertions, got {:?}",
+        report.checks.lint_violations
+    );
+    assert!(
+        kinds.contains(&LintViolationKind::MocksSymbolUnderTest),
+        "expected MocksSymbolUnderTest, got {:?}",
+        report.checks.lint_violations
+    );
     assert!(report.blocker.is_some());
 
     // Flag/path injection via options must fail before running commands.
-    assert!(verify_run(root, VerifyOptions { package: Some("--version".into()), ..Default::default() }).is_err());
-    assert!(verify_run(root, VerifyOptions { base_ref: Some("--output=/tmp/x".into()), ..Default::default() }).is_err());
-    assert!(verify_run(root, VerifyOptions { lang: Some("cobol".into()), ..Default::default() }).is_err());
-    assert!(verify_run(root, VerifyOptions { lang: Some("python".into()), package: Some("pkg".into()), ..Default::default() }).is_err());
+    assert!(
+        verify_run(
+            root,
+            VerifyOptions {
+                package: Some("--version".into()),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        verify_run(
+            root,
+            VerifyOptions {
+                base_ref: Some("--output=/tmp/x".into()),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        verify_run(
+            root,
+            VerifyOptions {
+                lang: Some("cobol".into()),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        verify_run(
+            root,
+            VerifyOptions {
+                lang: Some("python".into()),
+                package: Some("pkg".into()),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
     assert!(verify_status(root, Some("../escape")).is_err());
 }
 
@@ -218,7 +274,11 @@ fn verify_typescript_auto_formats_checks_lints_tests_and_catches_type_errors() {
     run_git(root, &["commit", "-m", "initial ts project"]);
 
     let report = verify_run(root, VerifyOptions::default()).expect("verify clean ts project");
-    assert!(report.clean_stamp, "expected clean ts stamp, blocker={:?}", report.blocker);
+    assert!(
+        report.clean_stamp,
+        "expected clean ts stamp, blocker={:?}",
+        report.blocker
+    );
     assert_eq!(report.stamp_status, StampStatus::Clean);
     assert_eq!(report.checks.languages, vec![VerifyLanguage::Typescript]);
     assert!(report.checks.check_ok);
@@ -249,7 +309,11 @@ fn verify_typescript_auto_formats_checks_lints_tests_and_catches_type_errors() {
         Some("typescript_typecheck_failed")
     );
     assert!(
-        failed.checks.diagnostics.iter().any(|d| d.contains("TS2322")),
+        failed
+            .checks
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("TS2322")),
         "expected TS2322 diagnostic, got {:?}",
         failed.checks.diagnostics
     );
@@ -314,7 +378,11 @@ fn verify_python_runs_uv_ruff_ty_unittest_and_respects_lease_formatting() {
     let uv_bin = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .chain(["/opt/homebrew/bin", "/usr/local/bin"].iter().map(PathBuf::from))
+        .chain(
+            ["/opt/homebrew/bin", "/usr/local/bin"]
+                .iter()
+                .map(PathBuf::from),
+        )
         .map(|d| d.join("uv"))
         .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("uv"));
@@ -323,7 +391,11 @@ fn verify_python_runs_uv_ruff_ty_unittest_and_respects_lease_formatting() {
         .current_dir(wt)
         .output()
         .expect("create uv .venv");
-    assert!(venv_out.status.success(), "uv venv failed: {}", String::from_utf8_lossy(&venv_out.stderr));
+    assert!(
+        venv_out.status.success(),
+        "uv venv failed: {}",
+        String::from_utf8_lossy(&venv_out.stderr)
+    );
 
     let ruff_script = r##"#!/usr/bin/env python3
 import pathlib, sys
@@ -377,7 +449,11 @@ sys.exit(0)
         },
     )
     .expect("verify clean python worktree");
-    assert!(report.clean_stamp, "expected clean python stamp, blocker={:?}", report.blocker);
+    assert!(
+        report.clean_stamp,
+        "expected clean python stamp, blocker={:?}",
+        report.blocker
+    );
     assert_eq!(report.stamp_status, StampStatus::Clean);
     assert_eq!(report.checks.languages, vec![VerifyLanguage::Python]);
     assert_eq!(report.checks.tests_passed, 1);
@@ -385,8 +461,16 @@ sys.exit(0)
     assert_eq!(report.checks.steps.len(), 4);
 
     // Leased `pkg/app.py` was auto-formatted; unleased `pkg/outside.py` was untouched.
-    assert!(fs::read_to_string(wt.join("pkg/app.py")).unwrap().contains("a: int, b: int"));
-    assert!(fs::read_to_string(wt.join("pkg/outside.py")).unwrap().contains("x:int"));
+    assert!(
+        fs::read_to_string(wt.join("pkg/app.py"))
+            .unwrap()
+            .contains("a: int, b: int")
+    );
+    assert!(
+        fs::read_to_string(wt.join("pkg/outside.py"))
+            .unwrap()
+            .contains("x:int")
+    );
     assert_eq!(
         verify_status(root, Some("PY-1")).unwrap().stamp_status,
         StampStatus::Clean
@@ -493,8 +577,20 @@ fn verify_rust_respects_lease_formatting_for_unowned_files() {
         },
     )
     .expect("verify leased rust worktree");
-    assert!(report.clean_stamp, "expected clean stamp, blocker={:?}", report.blocker);
+    assert!(
+        report.clean_stamp,
+        "expected clean stamp, blocker={:?}",
+        report.blocker
+    );
 
-    assert!(fs::read_to_string(wt.join("crates/owned/lib_a.rs")).unwrap().contains("x: i32"));
-    assert!(fs::read_to_string(wt.join("crates/owned/lib_b.rs")).unwrap().contains("y:i32"));
+    assert!(
+        fs::read_to_string(wt.join("crates/owned/lib_a.rs"))
+            .unwrap()
+            .contains("x: i32")
+    );
+    assert!(
+        fs::read_to_string(wt.join("crates/owned/lib_b.rs"))
+            .unwrap()
+            .contains("y:i32")
+    );
 }

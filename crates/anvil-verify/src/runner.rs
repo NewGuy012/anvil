@@ -328,7 +328,11 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
 
     // Persist report JSON atomically.
     let report_json = serde_json::to_string_pretty(&report)?;
-    write_atomic(&report_path_for(workspace_root, None), report_json.as_bytes(), false)?;
+    write_atomic(
+        &report_path_for(workspace_root, None),
+        report_json.as_bytes(),
+        false,
+    )?;
     if let Some(ref tid) = opts.task_id {
         write_atomic(
             &report_path_for(workspace_root, Some(tid)),
@@ -469,7 +473,11 @@ fn run_auto_format(
     if needs_rs {
         let (fmt_ok, fmt_diags, cmd_label) = if leased_tid.is_some() {
             if rs_files.is_empty() {
-                (true, Vec::new(), "rustfmt (no leased Rust files)".to_string())
+                (
+                    true,
+                    Vec::new(),
+                    "rustfmt (no leased Rust files)".to_string(),
+                )
             } else {
                 let edition = detect_rust_edition(target_root);
                 let (ok, diags) =
@@ -502,7 +510,11 @@ fn run_auto_format(
 
     if needs_py {
         let (fmt_ok, fmt_diags, cmd_label) = if py_files.is_empty() {
-            (true, Vec::new(), "uv run ruff format (no Python files)".to_string())
+            (
+                true,
+                Vec::new(),
+                "uv run ruff format (no Python files)".to_string(),
+            )
         } else {
             let (ok, diags) =
                 run_chunked_tool(target_root, "uv", &["run", "ruff", "format"], &py_files)?;
@@ -524,7 +536,11 @@ fn run_auto_format(
 
     if needs_ts {
         let (fmt_ok, fmt_diags, cmd_label) = if ts_files.is_empty() {
-            (true, Vec::new(), "bun fmt --no-script (no JS/TS files)".to_string())
+            (
+                true,
+                Vec::new(),
+                "bun fmt --no-script (no JS/TS files)".to_string(),
+            )
         } else {
             let (ok, diags) =
                 run_chunked_tool(target_root, "bun", &["fmt", "--no-script"], &ts_files)?;
@@ -596,7 +612,9 @@ fn run_rust_checks(
             passed: anti_tautology_ok,
         },
         Vec::new(),
-        format!("AST anti-tautology lint clean: {anti_tautology_ok} ({violation_count} violation(s))"),
+        format!(
+            "AST anti-tautology lint clean: {anti_tautology_ok} ({violation_count} violation(s))"
+        ),
     );
 
     let test_args = cargo_args("test", opts.package.as_deref(), false);
@@ -702,7 +720,9 @@ fn run_python_checks(target_root: &Path, state: &mut RunState) -> Result<()> {
             passed: test_ok,
         },
         test_diag,
-        format!("{test_cmd} passed: {test_ok} ({passed} passed, {failed} failed, {ignored} skipped)"),
+        format!(
+            "{test_cmd} passed: {test_ok} ({passed} passed, {failed} failed, {ignored} skipped)"
+        ),
     );
 
     Ok(())
@@ -1247,7 +1267,10 @@ fn parse_python_test_output(output: &str) -> (i64, i64, i64, Vec<String>) {
         // Unittest final status line: `OK`, `OK (skipped=1)`, `FAILED (failures=1, errors=1, skipped=1)`
         if trimmed == "OK" || trimmed.starts_with("OK (") || trimmed.starts_with("FAILED (") {
             unittest_status_seen = true;
-            if let Some(paren) = trimmed.split_once('(').map(|(_, r)| r.trim_end_matches(')')) {
+            if let Some(paren) = trimmed
+                .split_once('(')
+                .map(|(_, r)| r.trim_end_matches(')'))
+            {
                 for kv in paren.split(',') {
                     if let Some((k, v)) = kv.trim().split_once('=')
                         && let Ok(n) = v.trim().parse::<i64>()

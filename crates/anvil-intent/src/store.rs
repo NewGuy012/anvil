@@ -358,51 +358,17 @@ impl IntentStore {
             .or_else(|| tasks.into_iter().next()))
     }
 
-    /// Updates mutable task attributes (enforcing optional `expected_revision`) and appends `task_updated`.
-    pub fn update_task(&self, input: UpdateTaskInput) -> Result<Task> {
+    fn with_task_tx(
+        &self,
+        id: &str,
+        event_kind: &str,
+        mutate: impl FnOnce(&rusqlite::Transaction<'_>, &mut Task) -> Result<()>,
+    ) -> Result<Task> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-
-        let mut task = get_task_with_conn(&tx, &input.id)?;
-        if let Some(exp) = input.expected_revision
-            && task.revision != exp
-        {
-            return Err(IntentError::InvalidInput(format!(
-                "revision mismatch for '{}': expected {}, found {}",
-                task.id, exp, task.revision
-            )));
-        }
-        if let Some(title) = input.title {
-            if title.trim().is_empty() {
-                return Err(IntentError::InvalidInput("task title cannot be empty".to_string()));
-            }
-            task.title = title;
-        }
-        if let Some(desc) = input.description {
-            task.description = desc;
-        }
-        if let Some(tier) = input.tier {
-            task.tier = tier;
-        }
-        if let Some(mode) = input.mode {
-            task.mode = mode;
-        }
-        if let Some(status) = input.status {
-            task.status = status;
-        }
-        if let Some(criteria) = input.acceptance_criteria {
-            task.acceptance_criteria = criteria;
-        }
-        if let Some(worktree) = input.worktree_path {
-            task.worktree_path = worktree;
-        }
-        if let Some(branch) = input.branch {
-            task.branch = branch;
-        }
-        if let Some(owned) = input.owned_paths {
-            task.owned_paths = owned;
-        }
+        let mut task = get_task_with_conn(&tx, id)?;
+        mutate(&tx, &mut task)?;
         task.revision += 1;
         task.updated_at = Utc::now();
 
@@ -410,7 +376,9 @@ impl IntentStore {
             "UPDATE tasks SET
                 title = ?2, description = ?3, tier = ?4, mode = ?5, status = ?6,
                 acceptance_criteria_json = ?7, worktree_path = ?8, branch = ?9,
-                owned_paths_json = ?10, revision = ?11, updated_at = ?12
+                owned_paths_json = ?10, revision = ?11, claimed_by = ?12,
+                claim_expires_at = ?13, attention = ?14, attention_msg = ?15,
+                handoff_note = ?16, closed_sha = ?17, close_evidence = ?18, updated_at = ?19
              WHERE id = ?1",
             params![
                 &task.id,
@@ -424,17 +392,69 @@ impl IntentStore {
                 &task.branch,
                 serde_json::to_string(&task.owned_paths)?,
                 task.revision,
+                &task.claimed_by,
+                task.claim_expires_at.map(|t| t.to_rfc3339()),
+                task.attention.as_str(),
+                &task.attention_msg,
+                &task.handoff_note,
+                &task.closed_sha,
+                &task.close_evidence,
                 task.updated_at.to_rfc3339(),
             ],
         )?;
 
-        let event = Self::prepare_event(&tx, "task_updated", Some(&task.id), serde_json::to_value(&task)?)?;
+        let event = Self::prepare_event(&tx, event_kind, Some(&task.id), serde_json::to_value(&task)?)?;
         tx.commit()?;
         self.write_event(&event)?;
         Ok(task)
     }
 
-    /// Acquires or renews a timed claim lease on a task (`kata`-style multi-agent coordination).
+    /// Updates mutable task attributes (enforcing optional `expected_revision`).
+    pub fn update_task(&self, input: UpdateTaskInput) -> Result<Task> {
+        self.with_task_tx(&input.id, "task_updated", |_, task| {
+            if let Some(exp) = input.expected_revision
+                && task.revision != exp
+            {
+                return Err(IntentError::InvalidInput(format!(
+                    "revision mismatch for '{}': expected {}, found {}",
+                    task.id, exp, task.revision
+                )));
+            }
+            if let Some(title) = input.title {
+                if title.trim().is_empty() {
+                    return Err(IntentError::InvalidInput("task title cannot be empty".into()));
+                }
+                task.title = title;
+            }
+            if let Some(desc) = input.description {
+                task.description = desc;
+            }
+            if let Some(tier) = input.tier {
+                task.tier = tier;
+            }
+            if let Some(mode) = input.mode {
+                task.mode = mode;
+            }
+            if let Some(status) = input.status {
+                task.status = status;
+            }
+            if let Some(criteria) = input.acceptance_criteria {
+                task.acceptance_criteria = criteria;
+            }
+            if let Some(worktree) = input.worktree_path {
+                task.worktree_path = worktree;
+            }
+            if let Some(branch) = input.branch {
+                task.branch = branch;
+            }
+            if let Some(owned) = input.owned_paths {
+                task.owned_paths = owned;
+            }
+            Ok(())
+        })
+    }
+
+    /// Acquires or renews a timed claim lease on a task.
     pub fn claim_task(
         &self,
         id: &str,
@@ -443,61 +463,35 @@ impl IntentStore {
         if_unowned: bool,
         force: bool,
     ) -> Result<Task> {
-        self.ensure_writable()?;
-        if actor.trim().is_empty() {
-            return Err(IntentError::InvalidInput("claim actor cannot be empty".to_string()));
+        let actor = actor.trim();
+        if actor.is_empty() {
+            return Err(IntentError::InvalidInput("claim actor cannot be empty".into()));
         }
-
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        let mut task = get_task_with_conn(&tx, id)?;
-        let now = Utc::now();
-
-        let active_holder = task
-            .claimed_by
-            .as_deref()
-            .filter(|_| task.claim_expires_at.is_none_or(|exp| exp > now));
-        if let Some(holder) = active_holder
-            && holder != actor
-            && (if_unowned || !force)
-        {
-            return Err(IntentError::InvalidInput(format!(
-                "task '{}' is currently claimed by '{holder}'",
-                task.id
-            )));
-        }
-
-        task.claimed_by = Some(actor.trim().to_string());
-        task.claim_expires_at = Some(now + Duration::seconds(ttl_secs.clamp(30, 86_400) as i64));
-        if task.status == TaskStatus::Open {
-            task.status = TaskStatus::InProgress;
-        }
-        task.attention = AttentionState::None;
-        task.attention_msg = None;
-        task.revision += 1;
-        task.updated_at = now;
-
-        tx.execute(
-            "UPDATE tasks SET
-                status = ?2, claimed_by = ?3, claim_expires_at = ?4,
-                attention = ?5, attention_msg = ?6, revision = ?7, updated_at = ?8
-             WHERE id = ?1",
-            params![
-                &task.id,
-                task.status.as_str(),
-                &task.claimed_by,
-                task.claim_expires_at.map(|t| t.to_rfc3339()),
-                task.attention.as_str(),
-                &task.attention_msg,
-                task.revision,
-                now.to_rfc3339(),
-            ],
-        )?;
-
-        let event = Self::prepare_event(&tx, "task_claimed", Some(&task.id), serde_json::to_value(&task)?)?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(task)
+        self.with_task_tx(id, "task_claimed", |_, task| {
+            let now = Utc::now();
+            let active_holder = task
+                .claimed_by
+                .as_deref()
+                .filter(|_| task.claim_expires_at.is_none_or(|exp| exp > now));
+            if let Some(holder) = active_holder
+                && holder != actor
+                && (if_unowned || !force)
+            {
+                return Err(IntentError::InvalidInput(format!(
+                    "task '{}' is currently claimed by '{holder}'",
+                    task.id
+                )));
+            }
+            task.claimed_by = Some(actor.to_string());
+            task.claim_expires_at =
+                Some(now + Duration::seconds(ttl_secs.clamp(30, 86_400) as i64));
+            if task.status == TaskStatus::Open {
+                task.status = TaskStatus::InProgress;
+            }
+            task.attention = AttentionState::None;
+            task.attention_msg = None;
+            Ok(())
+        })
     }
 
     /// Expires stale claims across all tasks and flags `attention = needs_human`.
@@ -520,8 +514,7 @@ impl IntentStore {
                 task.revision += 1;
                 task.updated_at = now;
                 tx.execute(
-                    "UPDATE tasks SET
-                        claimed_by = NULL, claim_expires_at = NULL,
+                    "UPDATE tasks SET claimed_by = NULL, claim_expires_at = NULL,
                         attention = ?2, attention_msg = ?3, revision = ?4, updated_at = ?5
                      WHERE id = ?1",
                     params![
@@ -548,7 +541,7 @@ impl IntentStore {
         Ok(swept)
     }
 
-    /// Releases any active claim, records structured handoff context, and sets attention state.
+    /// Releases any active claim, records handoff context, and sets attention state.
     pub fn handoff_task(
         &self,
         id: &str,
@@ -556,44 +549,18 @@ impl IntentStore {
         attention: AttentionState,
         attention_msg: Option<String>,
     ) -> Result<Task> {
-        self.ensure_writable()?;
-        if note.trim().is_empty() {
-            return Err(IntentError::InvalidInput("handoff note cannot be empty".to_string()));
+        let note = note.trim();
+        if note.is_empty() {
+            return Err(IntentError::InvalidInput("handoff note cannot be empty".into()));
         }
-
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        let mut task = get_task_with_conn(&tx, id)?;
-        let now = Utc::now();
-
-        task.claimed_by = None;
-        task.claim_expires_at = None;
-        task.handoff_note = Some(note.trim().to_string());
-        task.attention = attention;
-        task.attention_msg = attention_msg;
-        task.revision += 1;
-        task.updated_at = now;
-
-        tx.execute(
-            "UPDATE tasks SET
-                claimed_by = NULL, claim_expires_at = NULL,
-                handoff_note = ?2, attention = ?3, attention_msg = ?4,
-                revision = ?5, updated_at = ?6
-             WHERE id = ?1",
-            params![
-                &task.id,
-                &task.handoff_note,
-                task.attention.as_str(),
-                &task.attention_msg,
-                task.revision,
-                now.to_rfc3339(),
-            ],
-        )?;
-
-        let event = Self::prepare_event(&tx, "task_handoff", Some(&task.id), serde_json::to_value(&task)?)?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(task)
+        self.with_task_tx(id, "task_handoff", |_, task| {
+            task.claimed_by = None;
+            task.claim_expires_at = None;
+            task.handoff_note = Some(note.to_string());
+            task.attention = attention;
+            task.attention_msg = attention_msg;
+            Ok(())
+        })
     }
 
     /// Closes a task with explicit verification proof (`closed_sha` + `evidence`).
@@ -604,72 +571,45 @@ impl IntentStore {
         evidence: &str,
         force: bool,
     ) -> Result<Task> {
-        self.ensure_writable()?;
-        if evidence.trim().is_empty() {
+        let evidence = evidence.trim();
+        if evidence.is_empty() {
             return Err(IntentError::InvalidInput(
-                "close_task requires non-empty verification evidence".to_string(),
+                "close_task requires non-empty verification evidence".into(),
             ));
         }
-
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        let mut task = get_task_with_conn(&tx, id)?;
-
-        if !force {
-            let open_findings: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM findings WHERE task_id = ?1 AND status = 'open'",
-                params![id],
-                |r| r.get(0),
-            )?;
-            if open_findings > 0 {
-                return Err(IntentError::InvalidInput(format!(
-                    "cannot close '{}': {open_findings} open finding(s) remain",
-                    task.id
-                )));
+        self.with_task_tx(id, "task_closed", |tx, task| {
+            if !force {
+                let open_findings: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM findings WHERE task_id = ?1 AND status = 'open'",
+                    params![&task.id],
+                    |r| r.get(0),
+                )?;
+                if open_findings > 0 {
+                    return Err(IntentError::InvalidInput(format!(
+                        "cannot close '{}': {open_findings} open finding(s) remain",
+                        task.id
+                    )));
+                }
+                let verified_clean = task.last_verify_passed == Some(true)
+                    && closed_sha
+                        .as_deref()
+                        .is_none_or(|sha| task.last_verified_sha.as_deref() == Some(sha));
+                if !verified_clean {
+                    return Err(IntentError::InvalidInput(format!(
+                        "cannot close '{}': clean HEAD verification is required (or pass --force)",
+                        task.id
+                    )));
+                }
             }
-            let verified_clean = task.last_verify_passed == Some(true)
-                && closed_sha
-                    .as_deref()
-                    .is_none_or(|sha| task.last_verified_sha.as_deref() == Some(sha));
-            if !verified_clean {
-                return Err(IntentError::InvalidInput(format!(
-                    "cannot close '{}': clean HEAD-stamped verification is required (or pass --force)",
-                    task.id
-                )));
-            }
-        }
-
-        let now = Utc::now();
-        task.status = TaskStatus::Done;
-        task.claimed_by = None;
-        task.claim_expires_at = None;
-        task.attention = AttentionState::None;
-        task.attention_msg = None;
-        task.closed_sha = closed_sha.or_else(|| task.last_verified_sha.clone());
-        task.close_evidence = Some(evidence.trim().to_string());
-        task.revision += 1;
-        task.updated_at = now;
-
-        tx.execute(
-            "UPDATE tasks SET
-                status = ?2, claimed_by = NULL, claim_expires_at = NULL,
-                attention = 'none', attention_msg = NULL,
-                closed_sha = ?3, close_evidence = ?4, revision = ?5, updated_at = ?6
-             WHERE id = ?1",
-            params![
-                &task.id,
-                task.status.as_str(),
-                &task.closed_sha,
-                &task.close_evidence,
-                task.revision,
-                now.to_rfc3339(),
-            ],
-        )?;
-
-        let event = Self::prepare_event(&tx, "task_closed", Some(&task.id), serde_json::to_value(&task)?)?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(task)
+            task.status = TaskStatus::Done;
+            task.claimed_by = None;
+            task.claim_expires_at = None;
+            task.attention = AttentionState::None;
+            task.attention_msg = None;
+            task.closed_sha = closed_sha.or_else(|| task.last_verified_sha.clone());
+            task.close_evidence = Some(evidence.to_string());
+            Ok(())
+        })
     }
 
     /// Builds a structured `TaskCard` containing live findings counts and scale routing.

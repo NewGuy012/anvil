@@ -17,6 +17,10 @@
 
 `anvil` is a single-binary CLI, terminal dashboard, and MCP server (built for Google Antigravity) that keeps AI agents organized, isolated, and verifiable.
 
+<p align="center">
+  <img src="docs/assets/anvil-ui.png" alt="anvil ui supervision dashboard" width="840" />
+</p>
+
 ## What it does
 
 - **Isolates edits:** Runs tasks in separate Git worktrees (`.anvil/worktrees/<task_id>`) with file-path allowlists (`owned_paths`).

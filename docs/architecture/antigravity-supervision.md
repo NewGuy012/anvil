@@ -86,15 +86,15 @@ sequenceDiagram
 
 ### How You Supervise in `anvil ui`
 
-Launch `anvil ui` (or `anvil tui`) in a terminal split alongside your Antigravity session. It polls `.anvil/` and Git every 2 seconds across five tabs (`1`–`5` or `Tab`):
+Launch `anvil ui` (or `anvil tui`) in a terminal split alongside your Antigravity session. It polls `.anvil/` and Git every 2 seconds across five tabs (`1`–`5` or `Tab`), each using a consistent flex layout (left queue/checklist, top-right Decision Card, bottom-right details):
 
 | Tab | What You Supervise | Operator Actions |
 | --- | --- | --- |
-| **`1 Overview`** | Task list, Scale Router tier (`Q`/`S`/`A`), `RO`/`RW` mode, verify dot (`✓`/`✗`), `!HUMAN` / `!AGENT` badges, and live `.anvil/events.jsonl` stream. | `n` new task · `s` cycle status · `m` flip `implement` (`RW`) ↔ `read_only` (`RO`) · `w` open worktree |
-| **`2 Worktrees & Git`** | Isolated `.anvil/worktrees/<task_id>` checkouts, dirty file counts, live **`LEASE VIOLATION`** alerts when dirty paths fall outside `owned_paths`, and active override tokens. | `X` close/prune worktree · `o` issue 120s `ANVIL_GIT_OVERRIDE_TOKEN` |
-| **`3 Verify & Lint`** | `HEAD` stamp badge (`VERIFIED`, `FAILED`, `STALE (EDITED)`, `STALE (MOVED)`, `UNVERIFIED`), `tree_blake3`, and separated `Verified Facts`, `Inferences`, and `Unverified Assumptions`. | `v` trigger async `verify_run` · `j`/`k` scroll diagnostics & AST lint violations |
-| **`4 Findings`** | SARIF-lite review findings (`severity`, `file:line`, `mechanism`, `repro`, `reviewer_model`). | `f` toggle open-only · `x` resolve stamped with `HEAD` SHA · `W` mark `wont_fix` |
-| **`5 Doctor & PR`** | `anvil doctor` hygiene errors/warnings and live preview of `anvil pr-bundle`. | `j`/`k` scroll transcript-free PR summary |
+| **`1 Overview`** | Task queue (`REVIEW` / `AGENT` attention flags), top-right approval verdict (`READY TO APPROVE`, `NEEDS REVIEW`, `BLOCKED`, `APPROVED`), handoff note, and recent activity. | `A` approve & close · `R` request changes · `n` new task · `s` cycle status · `m` toggle `RO`/`RW` · `w` open worktree |
+| **`2 Worktrees`** | Isolated `.anvil/worktrees/<task_id>` checkouts, dirty file list, live **`LEASE VIOLATION`** alerts for edits outside `owned_paths`, and Git override token status. | `X` close/prune worktree · `o` issue 120s `ANVIL_GIT_OVERRIDE_TOKEN` |
+| **`3 Verify`** | Structured check suite (`Compile`, `Linter`, `Tests`, `Test quality`), `HEAD` verdict (`VERIFIED ON HEAD`, `CHECKS FAILED`, `STALE`, `UNVERIFIED`), and diagnostics / verified facts. | `v` trigger async `verify_run` · `A` approve task · `j`/`k` scroll diagnostics |
+| **`4 Findings`** | Code-review findings queue, severity verdict, suggested fix diff, source context, discussion comments, and walkthrough/Mermaid view. | `a` apply patch · `x` resolve · `W` skip · `c` comment · `l` save rule · `f` filter · `L` walkthrough |
+| **`5 Summary & PR`** | Release readiness checklist (`Repo hygiene`, `HEAD verify`, `Findings`, `Worktrees`) and styled `anvil pr-bundle` preview. | `A` approve task · `v` run verify · `r` refresh · `j`/`k` scroll PR summary |
 
 ### Mechanical Guardrails (Enforced Beyond Prompts)
 

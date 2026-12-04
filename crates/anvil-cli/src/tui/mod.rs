@@ -128,6 +128,18 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
             }
             return;
         }
+        ModalState::RequestChanges { note, .. } => {
+            match key.code {
+                KeyCode::Esc => app.modal = ModalState::None,
+                KeyCode::Enter => app.submit_request_changes(),
+                KeyCode::Backspace => {
+                    note.pop();
+                }
+                KeyCode::Char(c) => note.push(c),
+                _ => {}
+            }
+            return;
+        }
         ModalState::None => {}
     }
 
@@ -157,6 +169,8 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
             }
         }
         KeyCode::Char('n') => app.modal = ModalState::NewTask(NewTaskForm::default()),
+        KeyCode::Char('A') => app.approve_selected_task(),
+        KeyCode::Char('R') => app.open_request_changes_modal(),
         KeyCode::Char('s') => app.cycle_selected_task_status(),
         KeyCode::Char('m') => app.toggle_selected_task_mode(),
         KeyCode::Char('w') => app.open_worktree_for_selected_task(),

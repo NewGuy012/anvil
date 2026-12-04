@@ -9,9 +9,10 @@ use anvil_cli::tui::{
 };
 use anvil_git::worktree_open;
 use anvil_intent::{
-    CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, OpenFindingInput,
+    AttentionState, CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, OpenFindingInput,
     RecordVerifyRunInput, TaskMode, TaskStatus, TaskTier,
 };
+use anvil_verify::{CheckSummary, StampStatus, VerifyReport};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use tempfile::TempDir;
@@ -80,6 +81,19 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
         out.push('\n');
     }
     out
+}
+
+fn rounded_card_origins(terminal: &Terminal<TestBackend>) -> Vec<(u16, u16)> {
+    let buf = terminal.backend().buffer();
+    let mut corners = Vec::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            if buf[(x, y)].symbol() == "╭" {
+                corners.push((x, y));
+            }
+        }
+    }
+    corners
 }
 
 #[test]
@@ -166,10 +180,14 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     let backend = TestBackend::new(140, 40);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
 
-    // 1. Overview tab renders tasks, scale route, and live events.
+    // 1. Overview tab renders tasks, approval decision card, and live events.
     terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let overview_corners = rounded_card_origins(&terminal);
+    assert_eq!(overview_corners.len(), 3, "expected sidebar + decision + detail cards");
     let overview_txt = buffer_text(&terminal);
-    assert!(overview_txt.contains("ANVIL COMMAND CENTER"));
+    assert!(overview_txt.contains("anvil"));
+    assert!(overview_txt.contains("Approval Decision"));
+    assert!(overview_txt.contains("BLOCKED — OUT OF SCOPE"));
     assert!(overview_txt.contains("SUP-1"));
     assert!(overview_txt.contains("Supervise worktree and findings"));
     assert!(overview_txt.contains("task_created"));
@@ -180,13 +198,15 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Char('s')));
     assert_eq!(store.get_task("SUP-1").unwrap().status, TaskStatus::InReview);
 
-    // 3. Switch to Worktrees tab and verify lease violation alert + issue override token.
+    // 3. Switch to Worktrees tab and verify lease violation alert + issue override token + consistent flex layout.
     handle_key_event(&mut app, key(KeyCode::Char('2')));
     assert_eq!(app.tab, Tab::Worktrees);
     handle_key_event(&mut app, key(KeyCode::Char('o')));
     assert!(app.active_override.is_some());
     terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let wt_txt = buffer_text(&terminal);
+    assert!(wt_txt.contains("Scope & Git Guard"));
     assert!(wt_txt.contains("LEASE VIOLATION"));
     assert!(wt_txt.contains("Active Git Override Token"));
 
@@ -194,17 +214,22 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Char('3')));
     assert_eq!(app.tab, Tab::Verify);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let verify_txt = buffer_text(&terminal);
-    assert!(verify_txt.contains("HEAD-Stamped Reality Gate"));
+    assert!(verify_txt.contains("Verification Verdict"));
+    assert!(verify_txt.contains("Compile"));
+    assert!(verify_txt.contains("Verified Facts"));
 
     // 5. Switch to Findings tab: check code hunk + patch preview, comment (`c`), walkthrough toggle (`L`), and resolve (`x`).
     handle_key_event(&mut app, key(KeyCode::Char('4')));
     assert_eq!(app.tab, Tab::Findings);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let findings_txt = buffer_text(&terminal);
     assert!(findings_txt.contains(&finding.id));
+    assert!(findings_txt.contains("Review Decision"));
     assert!(findings_txt.contains("Missing bounds check"));
-    assert!(findings_txt.contains("Source Hunk & Patch Preview"));
+    assert!(findings_txt.contains("Code Context & Discussion"));
     assert!(findings_txt.contains("+ pub fn ok() { let _checked = true; }"));
 
     // Add comment via `c` modal.
@@ -215,9 +240,10 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Enter));
     assert_eq!(store.list_finding_comments(&finding.id).unwrap().len(), 1);
 
-    // Toggle walkthrough view via `L` and verify diagram + layer walkthrough render.
+    // Toggle walkthrough view via `L` and verify diagram + layer walkthrough render with consistent layout.
     handle_key_event(&mut app, key(KeyCode::Char('L')));
     terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let wt_view = buffer_text(&terminal);
     assert!(wt_view.contains("Walkthrough summary for SUP-1"));
     assert!(wt_view.contains("flowchart LR"));
@@ -229,12 +255,14 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     let all_f = store.list_findings(Some("SUP-1"), false).unwrap();
     assert_eq!(all_f[0].status, FindingStatus::Resolved);
 
-    // 6. Switch to Doctor & PR tab.
+    // 6. Switch to Summary & PR tab.
     handle_key_event(&mut app, key(KeyCode::Char('5')));
     assert_eq!(app.tab, Tab::DoctorPr);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let doc_txt = buffer_text(&terminal);
     assert!(doc_txt.contains("HEALTHY"));
+    assert!(doc_txt.contains("PR Readiness"));
     assert!(doc_txt.contains("## Outcome"));
 
     // 7. Create a new task through the interactive New Task modal (`n`).
@@ -251,8 +279,123 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     // 8. Help overlay and quit (`?`, `Esc`, `q`).
     handle_key_event(&mut app, key(KeyCode::Char('?')));
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    assert!(buffer_text(&terminal).contains("Anvil Command Center Keybindings"));
+    assert!(buffer_text(&terminal).contains("Keyboard Shortcuts"));
     handle_key_event(&mut app, key(KeyCode::Esc));
     handle_key_event(&mut app, key(KeyCode::Char('q')));
     assert!(app.should_quit);
+}
+
+#[test]
+fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
+    let repo = init_supervised_repo();
+    let root = repo.path();
+    let store = IntentStore::open(root).expect("open store");
+
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("APR-1".to_string()),
+            title: "Ready for human review".to_string(),
+            description: "Check approval and change request gates".to_string(),
+            tier: Some(TaskTier::Standard),
+            mode: Some(TaskMode::Implement),
+            acceptance_criteria: vec!["Clean HEAD stamp".to_string()],
+            owned_paths: vec!["src/owned.rs".to_string()],
+        })
+        .expect("create task");
+    store
+        .update_task(anvil_intent::UpdateTaskInput {
+            id: task.id.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut app = App::new(root.to_path_buf()).expect("init app");
+    let mut compact = Terminal::new(TestBackend::new(90, 26)).expect("compact terminal");
+
+    // Attempting to approve while unverified must fail cleanly and leave task unclosed.
+    handle_key_event(&mut app, key(KeyCode::Char('A')));
+    assert!(app.banner_is_error);
+    assert_ne!(store.get_task("APR-1").unwrap().status, TaskStatus::Done);
+
+    // Request changes (`R`) hands task back to agent with NeedsAgent attention.
+    handle_key_event(&mut app, key(KeyCode::Char('R')));
+    for ch in "Add edge test".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    let after_reject = store.get_task("APR-1").unwrap();
+    assert_eq!(after_reject.status, TaskStatus::InProgress);
+    assert_eq!(after_reject.attention, AttentionState::NeedsAgent);
+    assert_eq!(after_reject.handoff_note.as_deref(), Some("Add edge test"));
+
+    // Emit a real clean HEAD verification report matching current HEAD + tree blake3.
+    let head = anvil_git::current_head_sha(root).unwrap();
+    let tree_hash = anvil_verify::compute_tree_blake3(root, &head).unwrap();
+    store
+        .record_verify_run(RecordVerifyRunInput {
+            task_id: Some("APR-1".to_string()),
+            head_sha: head.clone(),
+            tree_blake3: tree_hash.clone(),
+            clean_stamp: true,
+            check_ok: true,
+            clippy_ok: true,
+            test_ok: true,
+            anti_tautology_ok: true,
+            tests_passed: 3,
+            tests_failed: 0,
+        })
+        .unwrap();
+    let verify_dir = root.join(".anvil/verify");
+    fs::create_dir_all(&verify_dir).unwrap();
+    let report = VerifyReport {
+        task_id: Some("APR-1".to_string()),
+        target_root: root.display().to_string(),
+        head_sha: head,
+        stamped_head: Some("HEAD".to_string()),
+        tree_blake3: tree_hash,
+        clean_stamp: true,
+        stamp_status: StampStatus::Clean,
+        timestamp: task.created_at,
+        checks: CheckSummary {
+            scope: "workspace".to_string(),
+            check_ok: true,
+            clippy_ok: true,
+            test_ok: true,
+            anti_tautology_ok: true,
+            tests_passed: 3,
+            tests_failed: 0,
+            tests_ignored: 0,
+            failing_tests: vec![],
+            diagnostics: vec![],
+            lint_violations: vec![],
+        },
+        verified_facts: vec!["All checks passed".to_string()],
+        inferences: vec![],
+        unverified_assumptions: vec![],
+        blocker: None,
+    };
+    fs::write(
+        verify_dir.join("APR-1.json"),
+        serde_json::to_string_pretty(&report).unwrap(),
+    )
+    .unwrap();
+    app.refresh().unwrap();
+
+    // Compact terminal renders all 5 tabs with identical 3-card layout coordinates.
+    compact.draw(|f| ui::render(f, &app)).unwrap();
+    let compact_corners = rounded_card_origins(&compact);
+    assert_eq!(compact_corners.len(), 3);
+    for tab_key in ['2', '3', '4', '5', '1'] {
+        handle_key_event(&mut app, key(KeyCode::Char(tab_key)));
+        compact.draw(|f| ui::render(f, &app)).unwrap();
+        assert_eq!(rounded_card_origins(&compact), compact_corners);
+    }
+
+    // Now approving via `A` closes the task cleanly and shows APPROVED on Overview.
+    handle_key_event(&mut app, key(KeyCode::Char('A')));
+    assert!(!app.banner_is_error, "unexpected error: {}", app.banner_message);
+    assert_eq!(store.get_task("APR-1").unwrap().status, TaskStatus::Done);
+    compact.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&compact).contains("APPROVED"));
 }

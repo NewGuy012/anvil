@@ -8,17 +8,17 @@ use anvil_git::{
     resolve_task_root, worktree_close, worktree_list, worktree_open,
 };
 use anvil_intent::{
-    AnvilStats, CreateTaskInput, Finding, FindingComment, FindingStatus, IntentEvent, IntentStore,
-    LearningRule, ListTasksFilter, ReviewJob, Task, TaskMode, TaskStatus, TaskTier,
-    UpdateTaskInput,
+    AnvilStats, AttentionState, CreateTaskInput, Finding, FindingComment, FindingStatus,
+    IntentEvent, IntentStore, LearningRule, ListTasksFilter, ReviewJob, Task, TaskMode,
+    TaskStatus, TaskTier, UpdateTaskInput,
 };
 use anvil_review::{
     DoctorReport, PrBundle, apply_finding_patch, compact_findings, doctor_check, finding_comment,
-    finding_resolve, pr_bundle, promote_wontfix_to_learning,
+    finding_resolve, pr_bundle, promote_wontfix_to_learning, task_close,
 };
 use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
 
-/// Active tab in the `anvil` command center TUI.
+/// Active tab in the `anvil` supervision TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Overview = 0,
@@ -40,10 +40,10 @@ impl Tab {
     pub fn title(self) -> &'static str {
         match self {
             Tab::Overview => "1 Overview",
-            Tab::Worktrees => "2 Worktrees & Git",
-            Tab::Verify => "3 Verify & Lint",
+            Tab::Worktrees => "2 Worktrees",
+            Tab::Verify => "3 Verify",
             Tab::Findings => "4 Findings",
-            Tab::DoctorPr => "5 Doctor & PR",
+            Tab::DoctorPr => "5 Summary & PR",
         }
     }
 
@@ -66,6 +66,7 @@ pub enum ModalState {
     ConfirmCloseWorktree { task_id: String },
     NewTask(NewTaskForm),
     FindingComment { finding_id: String, body: String },
+    RequestChanges { task_id: String, note: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +195,8 @@ impl App {
             stats: None,
             recent_events: Vec::new(),
             detail_scroll: 0,
-            banner_message: "Ready. Press `?` for keybindings, `v` to verify, `q` to quit.".to_string(),
+            banner_message: "Ready · 1-5 switch views · A approve · R request changes · ? help"
+                .to_string(),
             banner_is_error: false,
             tick_count: 0,
             verifying: false,
@@ -215,6 +217,20 @@ impl App {
 
     pub fn selected_finding_ref(&self) -> Option<&Finding> {
         self.findings.get(self.selected_finding)
+    }
+
+    pub fn open_findings_count(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.status == FindingStatus::Open)
+            .count()
+    }
+
+    pub fn open_findings_for_task(&self, task_id: &str) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.status == FindingStatus::Open && f.task_id.as_deref() == Some(task_id))
+            .count()
     }
 
     /// Reloads all state including Doctor and PR preview.
@@ -724,6 +740,69 @@ impl App {
             Err(e) => {
                 self.set_error(format!("Failed creating task: {e}"));
             }
+        }
+    }
+
+    /// Approves and closes the selected task if HEAD verification is clean and no findings remain open.
+    pub fn approve_selected_task(&mut self) {
+        let Some(task) = self.selected_task_ref().cloned() else {
+            self.set_error("No task selected.");
+            return;
+        };
+        if task.status == TaskStatus::Done {
+            self.set_info(format!("Task `{}` is already approved.", task.id));
+            return;
+        }
+        match task_close(&self.workspace_root, &task.id, "Approved via anvil ui", false) {
+            Ok(updated) => {
+                self.set_info(format!("Approved and closed `{}`.", updated.id));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Cannot approve `{}`: {e}", task.id)),
+        }
+    }
+
+    /// Opens the request-changes modal for the selected task.
+    pub fn open_request_changes_modal(&mut self) {
+        let Some(task) = self.selected_task_ref() else {
+            self.set_error("No task selected.");
+            return;
+        };
+        self.modal = ModalState::RequestChanges {
+            task_id: task.id.clone(),
+            note: String::new(),
+        };
+    }
+
+    /// Submits human feedback and hands the task back to the agent (`NeedsAgent`).
+    pub fn submit_request_changes(&mut self) {
+        let ModalState::RequestChanges { task_id, note } = &self.modal else {
+            return;
+        };
+        let tid = task_id.clone();
+        let text = note.trim().to_string();
+        if text.is_empty() {
+            self.set_error("Feedback note cannot be empty.");
+            return;
+        }
+        let res = IntentStore::open(&self.workspace_root).and_then(|store| {
+            let current = store.get_task(&tid)?;
+            if current.status != TaskStatus::InProgress {
+                store.update_task(UpdateTaskInput {
+                    id: tid.clone(),
+                    status: Some(TaskStatus::InProgress),
+                    ..Default::default()
+                })?;
+            }
+            store.handoff_task(&tid, &text, AttentionState::NeedsAgent, Some(text.clone()))
+        });
+        match res {
+            Ok(_) => {
+                self.modal = ModalState::None;
+                self.set_info(format!("Requested changes on `{tid}` (handed back to agent)."));
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Failed requesting changes: {e}")),
         }
     }
 

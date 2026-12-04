@@ -102,7 +102,7 @@ Safe local guardrails work out of the box—nothing calls an external LLM or blo
 
 **Opt-in (off by default)**
 - **`pre-push` verification gate:** Pass `anvil init --pre-push` (or `anvil hooks install --pre-push`) to block pushes until `HEAD` is verified clean.
-- **Background AI review worker:** Off (`auto_run_worker: false`, `panel_agents: []`) until you add agents in [`REVIEW.md`](REVIEW.md) or run `anvil review run`.
+- **Background AI review worker:** Off (`auto_run_worker: false`, `panel_agents: []`) until you configure untracked `.anvil/worker.json` (or `~/.config/anvil/worker.json`) or run `anvil review run`.
 - **Restricted MCP & shell Git guard:** `anvil-reviewer` and `anvil-readonly` start disabled in [`.agents/mcp_config.json`](.agents/mcp_config.json), and `anvil git-guard` only intercepts shells/rules routed through it.
 
 ## Compatibility

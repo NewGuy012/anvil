@@ -690,15 +690,16 @@ impl App {
                 owned_paths,
             })
         });
-        if self.run_action(res, "Failed creating task", |created| {
+        if res.is_ok() {
+            self.modal = ModalState::None;
+            self.selected_task = 0;
+        }
+        self.run_action(res, "Failed creating task", |created| {
             format!(
                 "Created task `{}` ({}, {})",
                 created.id, created.tier, created.mode
             )
-        }) {
-            self.modal = ModalState::None;
-            self.selected_task = 0;
-        }
+        });
     }
 
     /// Approves and closes the selected task if HEAD verification is clean and no findings remain open.

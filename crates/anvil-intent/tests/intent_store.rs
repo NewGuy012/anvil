@@ -71,6 +71,19 @@ fn task_lifecycle_persists_sqlite_and_jsonl_across_reopen() {
     assert_eq!(events[0].kind, "task_created");
     assert_eq!(events[1].kind, "task_created");
     assert_eq!(events[2].kind, "task_updated");
+
+    // Verify `read_recent_events` on logs > 64 KiB both in the tail window and on large-event fallback.
+    let big_pad = "x".repeat(5_000);
+    for idx in 0..18 {
+        reopened
+            .record_commit_event(&format!("sha-{idx}"), Some("main"), &big_pad)
+            .unwrap();
+    }
+    let recent_tail = reopened.read_recent_events(3).unwrap();
+    assert_eq!(recent_tail.len(), 3);
+    assert_eq!(recent_tail[0].payload["sha"], "sha-17");
+    let recent_all = reopened.read_recent_events(20).unwrap();
+    assert_eq!(recent_all.len(), 20);
 }
 
 #[test]

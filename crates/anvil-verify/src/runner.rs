@@ -1420,7 +1420,13 @@ fn build_blocker(checks: &CheckSummary, mid_run_mutated: bool) -> Blocker {
             action_needed: "Wait for edits to stop and re-run `anvil verify`.".to_string(),
         };
     }
-    if !checks.anti_tautology_ok {
+    let failed_kind = if first_failed_step(checks, "format").is_some() {
+        "format"
+    } else if !checks.check_ok {
+        "typecheck"
+    } else if !checks.clippy_ok {
+        "lint"
+    } else if !checks.anti_tautology_ok {
         let first = checks
             .lint_violations
             .first()
@@ -1433,14 +1439,6 @@ fn build_blocker(checks: &CheckSummary, mid_run_mutated: bool) -> Blocker {
                 "Replace source-reading, assertionless, or self-mocking tests with real behavioral tests."
                     .to_string(),
         };
-    }
-
-    let failed_kind = if first_failed_step(checks, "format").is_some() {
-        "format"
-    } else if !checks.check_ok {
-        "typecheck"
-    } else if !checks.clippy_ok {
-        "lint"
     } else {
         "test"
     };

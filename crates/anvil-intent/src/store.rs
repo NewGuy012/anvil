@@ -1144,6 +1144,9 @@ impl IntentStore {
                 events.push(serde_json::from_str::<IntentEvent>(&line)?);
             }
         }
+        if events.len() < limit && offset > 0 {
+            events = self.read_events()?;
+        }
         if events.len() > limit {
             events = events.split_off(events.len() - limit);
         }

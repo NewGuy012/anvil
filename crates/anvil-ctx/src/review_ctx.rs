@@ -148,7 +148,7 @@ pub fn build_review_context(
             modified_names: Vec::new(),
             referenced: BTreeSet::new(),
         };
-        collector.visit_dir_children(tree.root_node());
+        collector.visit_children(tree.root_node());
         enclosing_items.extend(collector.items);
         modified_names_set.extend(collector.modified_names);
         referenced_set.extend(collector.referenced);
@@ -325,7 +325,7 @@ struct EnclosingCollector<'a> {
 }
 
 impl EnclosingCollector<'_> {
-    fn visit_dir_children(&mut self, parent: Node<'_>) {
+    fn visit_children(&mut self, parent: Node<'_>) {
         let mut cursor = parent.walk();
         for node in parent.children(&mut cursor) {
             let kind = node.kind();
@@ -362,7 +362,7 @@ impl EnclosingCollector<'_> {
                 "impl_item" => {
                     let before = self.items.len();
                     if let Some(body) = node.child_by_field_name("body") {
-                        self.visit_dir_children(body);
+                        self.visit_children(body);
                     }
                     if self.items.len() == before && self.seen_spans.insert((start_line, end_line))
                     {
@@ -380,7 +380,7 @@ impl EnclosingCollector<'_> {
                 }
                 "mod_item" => {
                     if let Some(body) = node.child_by_field_name("body") {
-                        self.visit_dir_children(body);
+                        self.visit_children(body);
                     }
                 }
                 _ => {}

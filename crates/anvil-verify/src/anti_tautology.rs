@@ -28,6 +28,12 @@ pub fn lint_tests_in_diff(
 
     let mut violations = Vec::new();
     for (rel_path, ranges) in changed_ranges {
+        let is_rust = rel_path.ends_with(".rs");
+        let is_py = is_python_test_path(&rel_path);
+        let is_ts = is_ts_js_test_path(&rel_path);
+        if !is_rust && !is_py && !is_ts {
+            continue;
+        }
         let Ok(safe_rel) = safe_rel_path(repo_root, Path::new(&rel_path)) else {
             continue;
         };
@@ -38,7 +44,7 @@ pub fn lint_tests_in_diff(
             continue;
         }
         let source = fs::read_to_string(&abs_path)?;
-        if rel_path.ends_with(".rs") {
+        if is_rust {
             let Some(tree) = parser.parse(&source, None) else {
                 continue;
             };
@@ -50,9 +56,9 @@ pub fn lint_tests_in_diff(
                 scan_all,
                 &mut violations,
             );
-        } else if is_python_test_path(&rel_path) {
+        } else if is_py {
             lint_python_tests(&rel_path, &source, &ranges, scan_all, &mut violations);
-        } else if is_ts_js_test_path(&rel_path) {
+        } else if is_ts {
             lint_ts_js_tests(&rel_path, &source, &ranges, scan_all, &mut violations);
         }
     }

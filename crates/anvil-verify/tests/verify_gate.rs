@@ -1041,4 +1041,26 @@ fn cargo_subtable_dependencies_and_artifact_status_symlinks_are_rejected() {
         .unwrap();
         assert!(verify_status(status_ws.path(), None).is_err());
     }
+
+    // Binary assets alongside valid code do not break --scan-all-tests or --scan-all-policy.
+    let asset_dir = init_cargo_git_project();
+    let asset_root = asset_dir.path();
+    fs::create_dir_all(asset_root.join("assets")).unwrap();
+    fs::write(
+        asset_root.join("assets/logo.jpg"),
+        [0xff_u8, 0xd8, 0xff, 0x00, 0xfe],
+    )
+    .unwrap();
+    run_git(asset_root, &["add", "assets/logo.jpg"]);
+    run_git(asset_root, &["commit", "-m", "add binary asset"]);
+    let full_scan = verify_run(
+        asset_root,
+        VerifyOptions {
+            scan_all_tests: true,
+            scan_all_policy: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(full_scan.clean_stamp);
 }

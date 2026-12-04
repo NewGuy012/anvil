@@ -75,7 +75,7 @@ struct DecisionCard {
 /// Renders the entire `anvil` supervision TUI onto `frame` using a consistent flex layout.
 pub fn render(frame: &mut Frame<'_>, app: &App) {
     let header_h = if frame.area().height >= 24 && frame.area().width >= 72 {
-        4
+        3
     } else {
         2
     };
@@ -228,34 +228,19 @@ fn hairline(frame: &mut Frame<'_>, area: Rect) {
     );
 }
 
-fn anvil_logo_lines() -> [Line<'static>; 4] {
+fn anvil_logo_lines() -> [Line<'static>; 2] {
     [
         Line::from(vec![
-            Span::raw("     "),
-            Span::styled("· ", Style::default().fg(ACCENT)),
-            Span::styled(
-                "◆",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ·    ", Style::default().fg(ACCENT)),
-        ]),
-        Line::from(vec![
             Span::raw(" "),
-            Span::styled("▀", Style::default().fg(TEXT_SOFT)),
+            Span::styled("▀▀", Style::default().fg(TEXT_SOFT)),
             Span::styled("█", Style::default().fg(ACCENT)),
-            Span::styled("█████████", Style::default().fg(Color::White)),
+            Span::styled("████", Style::default().fg(Color::White)),
             Span::styled("▀ ", Style::default().fg(TEXT_SOFT)),
         ]),
         Line::from(vec![
             Span::raw("   "),
-            Span::styled("▀██████▀   ", Style::default().fg(TEXT_SOFT)),
-        ]),
-        Line::from(vec![
-            Span::raw("  "),
             Span::styled("▄", Style::default().fg(ACCENT)),
-            Span::styled("██▀", Style::default().fg(TEXT_SOFT)),
-            Span::raw("  "),
-            Span::styled("▀██", Style::default().fg(TEXT_SOFT)),
+            Span::styled("█▀█", Style::default().fg(TEXT_SOFT)),
             Span::styled("▄  ", Style::default().fg(ACCENT)),
         ]),
     ]
@@ -354,20 +339,16 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let right_line = Line::from(right_spans);
     let right_w = right_line.width() as u16;
 
-    if area.height >= 4 && area.width >= 70 {
-        let cols = Layout::horizontal([Constraint::Length(15), Constraint::Fill(1)]).split(area);
+    if area.height >= 3 && area.width >= 70 {
+        let rows = Layout::vertical([Constraint::Length(2), Constraint::Length(1)]).split(area);
+        let cols = Layout::horizontal([Constraint::Length(11), Constraint::Fill(1)]).split(rows[0]);
         frame.render_widget(Paragraph::new(anvil_logo_lines().to_vec()), cols[0]);
 
-        let right_rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(cols[1]);
+        let right_rows =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(cols[1]);
         let bar = Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w)])
             .flex(Flex::SpaceBetween)
-            .split(right_rows[1]);
+            .split(right_rows[0]);
         frame.render_widget(Paragraph::new(left), bar[0]);
         frame.render_widget(Paragraph::new(right_line), bar[1]);
 
@@ -382,8 +363,8 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(TEXT_MUTED),
             ),
         ]);
-        frame.render_widget(Paragraph::new(sub), right_rows[2]);
-        hairline(frame, right_rows[3]);
+        frame.render_widget(Paragraph::new(sub), right_rows[1]);
+        hairline(frame, rows[1]);
     } else {
         let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
         let bar = Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w)])

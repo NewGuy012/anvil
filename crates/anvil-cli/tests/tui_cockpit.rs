@@ -188,8 +188,9 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     );
     let overview_txt = buffer_text(&terminal);
     assert!(overview_txt.contains("anvil"));
-    assert!(overview_txt.contains("▀██████████▀"));
-    assert!(overview_txt.contains("▄██▀  ▀██▄"));
+    assert!(overview_txt.contains("▀▀█████▀"));
+    assert!(overview_txt.contains("▄█▀█▄"));
+    assert!(!overview_txt.contains("▀██████████▀"));
     assert!(overview_txt.contains("Approval Decision"));
     assert!(overview_txt.contains("BLOCKED — OUT OF SCOPE"));
     assert!(overview_txt.contains("SUP-1"));
@@ -424,7 +425,8 @@ fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
 
     // Compact terminal renders all 5 tabs with identical 3-card layout coordinates.
     compact.draw(|f| ui::render(f, &app)).unwrap();
-    assert!(buffer_text(&compact).contains("▀██████████▀"));
+    assert!(buffer_text(&compact).contains("▀▀█████▀"));
+    assert!(buffer_text(&compact).contains("▄█▀█▄"));
     let compact_corners = rounded_card_origins(&compact);
     assert_eq!(compact_corners.len(), 3);
     for tab_key in ['2', '3', '4', '5', '1'] {

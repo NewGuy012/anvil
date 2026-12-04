@@ -20,4 +20,11 @@
   - `cargo test --workspace`
   - `cargo build --release -p anvil-cli`
 - Library crates (`anvil-intent`, `anvil-git`, `anvil-ctx`, `anvil-verify`, `anvil-review`, `anvil-mcp`) use `thiserror` for typed errors; `anyhow` is permitted only in `anvil-cli`.
-- Keep functions small, cohesive, and well-documented; never duplicate logic across crates.
+- Keep functions small and cohesive; consolidate similar logic rather than duplicating across crates.
+
+## Lean Engineering & Security
+
+- **Subtract before adding**: Prefer deleting dead code, simplifying over-engineered paths, and refactoring duplicated logic over adding new lines.
+- **Minimal dependencies & tests**: Keep the supply chain lean (no new `Cargo.toml` dependencies without strong need) and keep tests minimal, high-signal, and behavioral.
+- **Concise comments & living docs**: Keep comments brief (explain *why*, not *what*) and update `README.md` or `docs/architecture/` when behavior changes.
+- **Robustness & security**: Enforce path/symlink safety, explicit error handling, strict input validation, and clean crate boundaries.

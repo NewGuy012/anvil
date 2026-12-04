@@ -1,7 +1,6 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
 use anvil_cli::{statusline::render_statusline, tui::run_tui};
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
@@ -23,10 +22,15 @@ use anvil_review::{
     pr_bundle_with_walkthrough, refine_task, run_review_job, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
-#[command(name = "anvil", version, about = "Anvil CLI & local stdio MCP server for Google Antigravity")]
+#[command(
+    name = "anvil",
+    version,
+    about = "Anvil CLI & local stdio MCP server for Google Antigravity"
+)]
 struct Cli {
     /// Workspace root directory.
     #[arg(long, global = true, default_value = ".")]
@@ -543,8 +547,11 @@ fn main() -> Result<()> {
                 print_json(&serde_json::json!({ "task": task, "scale_route": scale_route }))?;
             }
             IntentCmd::List { status, tier, mode } => {
-                let tasks = IntentStore::open_readonly(ws)?
-                    .list_tasks(ListTasksFilter { status, tier, mode })?;
+                let tasks = IntentStore::open_readonly(ws)?.list_tasks(ListTasksFilter {
+                    status,
+                    tier,
+                    mode,
+                })?;
                 print_json(&tasks)?;
             }
             IntentCmd::Card { id } => {
@@ -578,8 +585,8 @@ fn main() -> Result<()> {
                 if_unowned,
                 force,
             } => {
-                let task = IntentStore::open(ws)?
-                    .claim_task(&id, &actor, ttl_secs, if_unowned, force)?;
+                let task =
+                    IntentStore::open(ws)?.claim_task(&id, &actor, ttl_secs, if_unowned, force)?;
                 print_json(&task)?;
             }
             IntentCmd::SweepClaims => {
@@ -592,8 +599,7 @@ fn main() -> Result<()> {
                 attention,
                 message,
             } => {
-                let task =
-                    IntentStore::open(ws)?.handoff_task(&id, &note, attention, message)?;
+                let task = IntentStore::open(ws)?.handoff_task(&id, &note, attention, message)?;
                 print_json(&task)?;
             }
             IntentCmd::Close {
@@ -644,7 +650,9 @@ fn main() -> Result<()> {
             }
             WorktreeCmd::Audit { task_id } => {
                 let dirty = audit_worktree_leases(ws, &task_id)?;
-                print_json(&serde_json::json!({ "task_id": task_id, "clean": true, "dirty": dirty }))?;
+                print_json(
+                    &serde_json::json!({ "task_id": task_id, "clean": true, "dirty": dirty }),
+                )?;
             }
             WorktreeCmd::Exec {
                 task_id,
@@ -666,7 +674,10 @@ fn main() -> Result<()> {
             match execute_git_guard(ws, &git_args, token.as_deref())? {
                 GuardExecOutcome::Blocked(report) => {
                     print_json(&report)?;
-                    eprintln!("anvil git-guard blocked `{}`: {}", report.command, report.reason);
+                    eprintln!(
+                        "anvil git-guard blocked `{}`: {}",
+                        report.command, report.reason
+                    );
                     std::process::exit(2);
                 }
                 GuardExecOutcome::Executed {
@@ -686,7 +697,10 @@ fn main() -> Result<()> {
         Commands::GitOverride { ttl_secs } => {
             let tok = issue_override_token(ws, ttl_secs)?;
             print_json(&tok)?;
-            eprintln!("Export in shell: export {OVERRIDE_ENV_VAR}=\"{}\"", tok.token);
+            eprintln!(
+                "Export in shell: export {OVERRIDE_ENV_VAR}=\"{}\"",
+                tok.token
+            );
         }
         Commands::Ctx { action } => match action {
             CtxCmd::Pack {
@@ -767,11 +781,9 @@ fn main() -> Result<()> {
             } => {
                 let target_root = resolve_task_root(ws, task.as_deref());
                 let hunk_hash = match line {
-                    Some(l) if l > 0 => {
-                        compute_lines_blake3(&target_root, &file, l, line_end)
-                            .ok()
-                            .flatten()
-                    }
+                    Some(l) if l > 0 => compute_lines_blake3(&target_root, &file, l, line_end)
+                        .ok()
+                        .flatten(),
                     _ => None,
                 };
                 let finding = finding_open(
@@ -924,13 +936,18 @@ fn main() -> Result<()> {
                 backend,
                 workdir,
             } => {
-                let res =
-                    run_review_job(ws, job.as_deref(), task.as_deref(), backend.as_deref(), workdir)?;
+                let res = run_review_job(
+                    ws,
+                    job.as_deref(),
+                    task.as_deref(),
+                    backend.as_deref(),
+                    workdir,
+                )?;
                 print_json(&res)?;
             }
             ReviewCmd::Status { task, status } => {
-                let jobs = IntentStore::open_readonly(ws)?
-                    .list_review_jobs(task.as_deref(), status)?;
+                let jobs =
+                    IntentStore::open_readonly(ws)?.list_review_jobs(task.as_deref(), status)?;
                 print_json(&jobs)?;
             }
             ReviewCmd::Show { id } => {

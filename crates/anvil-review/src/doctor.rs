@@ -63,7 +63,13 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
     // 1. AGENTS.md
     let agents_path = root.join("AGENTS.md");
     if !agents_path.exists() {
-        push_issue(&mut errors, IssueLevel::Error, "agents_md", "AGENTS.md", "Missing root AGENTS.md");
+        push_issue(
+            &mut errors,
+            IssueLevel::Error,
+            "agents_md",
+            "AGENTS.md",
+            "Missing root AGENTS.md",
+        );
     } else {
         let content = fs::read_to_string(&agents_path)?;
         let bytes = content.len();
@@ -125,7 +131,10 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
                     IssueLevel::Error,
                     "claude_symlink",
                     "CLAUDE.md",
-                    format!("CLAUDE.md symlink target `{}` does not resolve to AGENTS.md", target.display()),
+                    format!(
+                        "CLAUDE.md symlink target `{}` does not resolve to AGENTS.md",
+                        target.display()
+                    ),
                 ),
             }
         }
@@ -154,7 +163,13 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
     // 4. Flat .agents/rules/*.md and YAML trigger frontmatter
     let rules_dir = root.join(".agents/rules");
     if !rules_dir.is_dir() {
-        push_issue(&mut errors, IssueLevel::Error, "rules_dir", ".agents/rules", "Missing .agents/rules directory");
+        push_issue(
+            &mut errors,
+            IssueLevel::Error,
+            "rules_dir",
+            ".agents/rules",
+            "Missing .agents/rules directory",
+        );
     } else {
         let mut rule_count = 0usize;
         for entry in fs::read_dir(&rules_dir)? {
@@ -197,7 +212,8 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
                             rel,
                             "Rule frontmatter missing valid snake_case `trigger`",
                         );
-                    } else if !matches!(trigger, "always_on" | "glob" | "model_decision" | "manual") {
+                    } else if !matches!(trigger, "always_on" | "glob" | "model_decision" | "manual")
+                    {
                         push_issue(
                             &mut warnings,
                             IssueLevel::Warning,
@@ -209,7 +225,9 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
                         if trigger == "always_on" {
                             always_on_tokens += content.len().div_ceil(4);
                         }
-                        if trigger == "glob" && fm.get("globs").map(|s| s.trim().is_empty()).unwrap_or(true) {
+                        if trigger == "glob"
+                            && fm.get("globs").map(|s| s.trim().is_empty()).unwrap_or(true)
+                        {
                             push_issue(
                                 &mut errors,
                                 IssueLevel::Error,
@@ -255,7 +273,9 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
             IssueLevel::Warning,
             "rules_budget",
             "AGENTS.md",
-            format!("Always-on rules estimated at {always_on_tokens} tokens (limit {MAX_ALWAYS_ON_BUDGET_TOKENS})"),
+            format!(
+                "Always-on rules estimated at {always_on_tokens} tokens (limit {MAX_ALWAYS_ON_BUDGET_TOKENS})"
+            ),
         );
     } else {
         checks_passed += 1;
@@ -264,7 +284,13 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
     // 5. .agents/skills/*/SKILL.md
     let skills_dir = root.join(".agents/skills");
     if !skills_dir.is_dir() {
-        push_issue(&mut warnings, IssueLevel::Warning, "skills_dir", ".agents/skills", "Missing .agents/skills directory");
+        push_issue(
+            &mut warnings,
+            IssueLevel::Warning,
+            "skills_dir",
+            ".agents/skills",
+            "Missing .agents/skills directory",
+        );
     } else {
         let mut skill_count = 0usize;
         for entry in fs::read_dir(&skills_dir)? {
@@ -274,9 +300,18 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
                 continue;
             }
             let skill_md = path.join("SKILL.md");
-            let rel = format!(".agents/skills/{}/SKILL.md", entry.file_name().to_string_lossy());
+            let rel = format!(
+                ".agents/skills/{}/SKILL.md",
+                entry.file_name().to_string_lossy()
+            );
             if !skill_md.exists() {
-                push_issue(&mut errors, IssueLevel::Error, "skill_file", rel, "Skill folder missing SKILL.md");
+                push_issue(
+                    &mut errors,
+                    IssueLevel::Error,
+                    "skill_file",
+                    rel,
+                    "Skill folder missing SKILL.md",
+                );
                 continue;
             }
             skill_count += 1;
@@ -284,7 +319,11 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
             match parse_frontmatter(&content) {
                 Ok(Some(fm))
                     if !fm.get("name").map(|s| s.trim()).unwrap_or("").is_empty()
-                        && !fm.get("description").map(|s| s.trim()).unwrap_or("").is_empty() =>
+                        && !fm
+                            .get("description")
+                            .map(|s| s.trim())
+                            .unwrap_or("")
+                            .is_empty() =>
                 {
                     checks_passed += 1;
                 }
@@ -318,7 +357,13 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
     // 6. .agents/mcp_config.json (valid JSON, no ${VAR} placeholders)
     let mcp_path = root.join(".agents/mcp_config.json");
     if !mcp_path.exists() {
-        push_issue(&mut errors, IssueLevel::Error, "mcp_config", ".agents/mcp_config.json", "Missing .agents/mcp_config.json");
+        push_issue(
+            &mut errors,
+            IssueLevel::Error,
+            "mcp_config",
+            ".agents/mcp_config.json",
+            "Missing .agents/mcp_config.json",
+        );
     } else {
         let raw = fs::read_to_string(&mcp_path)?;
         if contains_env_placeholder(&raw) {
@@ -402,7 +447,12 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
 
 fn check_rotting_plans(root: &Path, warnings: &mut Vec<DoctorIssue>, checks_passed: &mut usize) {
     let mut found = false;
-    for candidate in ["PLAN.md", "TODO_PLAN.md", "IMPLEMENTATION_PLAN.md", ".agents/plans"] {
+    for candidate in [
+        "PLAN.md",
+        "TODO_PLAN.md",
+        "IMPLEMENTATION_PLAN.md",
+        ".agents/plans",
+    ] {
         if root.join(candidate).exists() {
             found = true;
             push_issue(

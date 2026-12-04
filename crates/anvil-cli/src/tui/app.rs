@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use anyhow::Result;
 use anvil_git::{
     GitStatusSnapshot, LineSnippet, OverrideToken, WorktreeLease, active_override_token,
     audit_snapshot_against_lease, git_status_snapshot, issue_override_token, read_lines_slice,
@@ -9,8 +8,8 @@ use anvil_git::{
 };
 use anvil_intent::{
     AnvilStats, AttentionState, CreateTaskInput, Finding, FindingComment, FindingStatus,
-    IntentEvent, IntentStore, LearningRule, ListTasksFilter, ReviewJob, Task, TaskMode,
-    TaskStatus, TaskTier, UpdateTaskInput,
+    IntentEvent, IntentStore, LearningRule, ListTasksFilter, ReviewJob, Task, TaskMode, TaskStatus,
+    TaskTier, UpdateTaskInput,
 };
 use anvil_review::{
     DoctorReport, InitOptions, PrBundle, apply_finding_patch, compact_findings, doctor_check,
@@ -18,6 +17,7 @@ use anvil_review::{
     promote_wontfix_to_learning, task_close,
 };
 use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
+use anyhow::Result;
 
 /// Active tab in the `anvil` supervision TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,7 +510,9 @@ impl App {
 
     pub fn prompt_close_selected_worktree(&mut self) {
         let task_id = match self.tab {
-            Tab::Worktrees => self.selected_worktree_ref().map(|w| w.lease.task_id.clone()),
+            Tab::Worktrees => self
+                .selected_worktree_ref()
+                .map(|w| w.lease.task_id.clone()),
             _ => self
                 .selected_task_ref()
                 .filter(|t| t.worktree_path.is_some())
@@ -755,7 +757,12 @@ impl App {
             self.set_info(format!("Task `{}` is already approved.", task.id));
             return;
         }
-        match task_close(&self.workspace_root, &task.id, "Approved via anvil ui", false) {
+        match task_close(
+            &self.workspace_root,
+            &task.id,
+            "Approved via anvil ui",
+            false,
+        ) {
             Ok(updated) => {
                 self.set_info(format!("Approved and closed `{}`.", updated.id));
                 let _ = self.refresh();
@@ -801,7 +808,9 @@ impl App {
         match res {
             Ok(_) => {
                 self.modal = ModalState::None;
-                self.set_info(format!("Requested changes on `{tid}` (handed back to agent)."));
+                self.set_info(format!(
+                    "Requested changes on `{tid}` (handed back to agent)."
+                ));
                 let _ = self.refresh();
             }
             Err(e) => self.set_error(format!("Failed requesting changes: {e}")),

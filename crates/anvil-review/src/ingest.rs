@@ -151,7 +151,10 @@ pub fn ingest_review_output(
     }
 
     let task = store.resolve_active_task(input.task_id.as_deref())?;
-    let task_id = input.task_id.clone().or_else(|| task.as_ref().map(|t| t.id.clone()));
+    let task_id = input
+        .task_id
+        .clone()
+        .or_else(|| task.as_ref().map(|t| t.id.clone()));
     let target_root = resolve_task_root(root, task_id.as_deref());
     let commit_sha = input
         .commit_sha
@@ -324,9 +327,9 @@ pub fn ingest_review_output(
     let mut opened_findings = Vec::with_capacity(accepted.len());
     for cand in accepted {
         let hunk_hash = match cand.line {
-            Some(l) if l > 0 => {
-                compute_lines_blake3(&target_root, &cand.file, l, cand.line_end).ok().flatten()
-            }
+            Some(l) if l > 0 => compute_lines_blake3(&target_root, &cand.file, l, cand.line_end)
+                .ok()
+                .flatten(),
             _ => None,
         };
         let model_label = if cand.models.is_empty() {

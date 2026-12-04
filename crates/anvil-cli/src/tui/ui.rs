@@ -8,7 +8,10 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Tabs, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Tabs,
+        Wrap,
+    },
 };
 
 use super::app::{App, FormField, ModalState, Tab};
@@ -115,7 +118,9 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             render_text_input_modal(
                 frame,
                 " Request Changes ",
-                &format!("Describe changes needed for {task_id} (Enter sends to agent · Esc cancels)"),
+                &format!(
+                    "Describe changes needed for {task_id} (Enter sends to agent · Esc cancels)"
+                ),
                 note,
             );
         }
@@ -228,7 +233,10 @@ fn anvil_logo_lines() -> [Line<'static>; 4] {
         Line::from(vec![
             Span::raw("     "),
             Span::styled("· ", Style::default().fg(ACCENT)),
-            Span::styled("◆", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "◆",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" ·    ", Style::default().fg(ACCENT)),
         ]),
         Line::from(vec![
@@ -279,7 +287,9 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
             repo_name.to_string(),
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("  {branch}@{head}"), Style::default().fg(TEXT_SOFT)),
     ]);
@@ -301,7 +311,9 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     } else {
         match app.verify_report.as_ref().map(|v| v.stamp_status) {
             Some(StampStatus::Clean) => Span::styled("✓ verified", Style::default().fg(OK_FG)),
-            Some(StampStatus::Failed) => Span::styled("✗ checks failed", Style::default().fg(ERR_FG)),
+            Some(StampStatus::Failed) => {
+                Span::styled("✗ checks failed", Style::default().fg(ERR_FG))
+            }
             Some(StampStatus::StaleModified | StampStatus::StaleHeadMoved) => {
                 Span::styled("○ stale", Style::default().fg(WARN_FG))
             }
@@ -437,7 +449,11 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
                 "Closed at {sha} — {}",
                 task.close_evidence.as_deref().unwrap_or("verified")
             ),
-            vec![("R", "Request changes"), ("w", "Worktree"), ("n", "New task")],
+            vec![
+                ("R", "Request changes"),
+                ("w", "Worktree"),
+                ("n", "New task"),
+            ],
         )
     } else if task.status == TaskStatus::Cancelled {
         (
@@ -472,7 +488,11 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
             "NEEDS REVIEW",
             VerdictTone::Warn,
             format!("{open_findings} open {noun} must be resolved before approving."),
-            vec![("4", "Review findings"), ("R", "Request changes"), ("v", "Verify")],
+            vec![
+                ("4", "Review findings"),
+                ("R", "Request changes"),
+                ("v", "Verify"),
+            ],
         )
     } else if app.verifying {
         (
@@ -495,13 +515,21 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
                 "READY TO APPROVE",
                 VerdictTone::Ready,
                 "All checks pass on HEAD, 0 open findings, and scope is clean.".to_string(),
-                vec![("A", "Approve & close"), ("R", "Request changes"), ("v", "Re-verify")],
+                vec![
+                    ("A", "Approve & close"),
+                    ("R", "Request changes"),
+                    ("v", "Re-verify"),
+                ],
             ),
             Some(StampStatus::Failed) => (
                 "CHECKS FAILED",
                 VerdictTone::Blocked,
                 "Typecheck, linter, or tests failed. Review errors in Verify tab.".to_string(),
-                vec![("3", "View errors"), ("v", "Re-run verify"), ("R", "Request changes")],
+                vec![
+                    ("3", "View errors"),
+                    ("v", "Re-run verify"),
+                    ("R", "Request changes"),
+                ],
             ),
             Some(StampStatus::StaleModified | StampStatus::StaleHeadMoved) => (
                 "NEEDS RE-VERIFY",
@@ -513,7 +541,11 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
                 "UNVERIFIED",
                 VerdictTone::Warn,
                 "Run verification to confirm checks pass before approving.".to_string(),
-                vec![("v", "Run verify"), ("R", "Request changes"), ("w", "Worktree")],
+                vec![
+                    ("v", "Run verify"),
+                    ("R", "Request changes"),
+                    ("w", "Worktree"),
+                ],
             ),
         }
     };
@@ -534,7 +566,10 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     // Sidebar: Task Queue
     let items: Vec<ListItem<'_>> = if app.tasks.is_empty() {
         vec![ListItem::new(vec![
-            Line::from(Span::styled("No tasks yet.", Style::default().fg(TEXT_SOFT))),
+            Line::from(Span::styled(
+                "No tasks yet.",
+                Style::default().fg(TEXT_SOFT),
+            )),
             Line::from(Span::styled(
                 "Press n to create a task.",
                 Style::default().fg(TEXT_MUTED),
@@ -647,7 +682,11 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
 
     let mut lines = vec![section_heading("Overview")];
     if !t.description.is_empty() {
-        lines.push(kv_line("Goal", t.description.clone(), Style::default().fg(Color::White)));
+        lines.push(kv_line(
+            "Goal",
+            t.description.clone(),
+            Style::default().fg(Color::White),
+        ));
     }
     let tier_label = match t.tier {
         TaskTier::Quick => "Quick",
@@ -669,7 +708,11 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
         Style::default().fg(TEXT_SOFT),
     ));
     if let Some(ref wt) = t.worktree_path {
-        lines.push(kv_line("Worktree", wt.clone(), Style::default().fg(TEXT_SOFT)));
+        lines.push(kv_line(
+            "Worktree",
+            wt.clone(),
+            Style::default().fg(TEXT_SOFT),
+        ));
     }
     lines.push(kv_line(
         "Allowed Paths",
@@ -681,7 +724,11 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
         Style::default().fg(TEXT_SOFT),
     ));
     if let Some(ref owner) = t.claimed_by {
-        lines.push(kv_line("Claimed By", owner.clone(), Style::default().fg(INFO_FG)));
+        lines.push(kv_line(
+            "Claimed By",
+            owner.clone(),
+            Style::default().fg(INFO_FG),
+        ));
     }
 
     if let Some(ref note) = t.handoff_note {
@@ -774,10 +821,17 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     (
                         "●",
                         WARN_FG,
-                        Span::styled(format!("  {dirty_count} changed"), Style::default().fg(WARN_FG)),
+                        Span::styled(
+                            format!("  {dirty_count} changed"),
+                            Style::default().fg(WARN_FG),
+                        ),
                     )
                 } else {
-                    ("✓", OK_FG, Span::styled("  clean", Style::default().fg(OK_FG)))
+                    (
+                        "✓",
+                        OK_FG,
+                        Span::styled("  clean", Style::default().fg(OK_FG)),
+                    )
                 };
                 ListItem::new(vec![
                     Line::from(vec![
@@ -860,11 +914,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .unwrap_or(&row.lease.worktree_path)
             .display()
             .to_string();
-        lines.push(kv_line(
-            "Path",
-            rel_path,
-            Style::default().fg(TEXT_SOFT),
-        ));
+        lines.push(kv_line("Path", rel_path, Style::default().fg(TEXT_SOFT)));
         lines.push(kv_line(
             "Allowed Paths",
             if row.lease.owned_paths.is_empty() {
@@ -982,7 +1032,10 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
             let test_sub = if v.stamp_status == StampStatus::Missing {
                 "cargo test".to_string()
             } else {
-                format!("{} passed, {} failed", v.checks.tests_passed, v.checks.tests_failed)
+                format!(
+                    "{} passed, {} failed",
+                    v.checks.tests_passed, v.checks.tests_failed
+                )
             };
             check_items.push(check_list_item(
                 "Tests",
@@ -1008,7 +1061,11 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 } else {
                     step.command.clone()
                 };
-                check_items.push(check_list_item(&step.label, &detail, state_for(step.passed)));
+                check_items.push(check_list_item(
+                    &step.label,
+                    &detail,
+                    state_for(step.passed),
+                ));
             }
         }
         check_items.push(ListItem::new(vec![
@@ -1018,7 +1075,11 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 &v.head_sha[..v.head_sha.len().min(7)],
                 Style::default().fg(Color::White),
             ),
-            kv_line("Scope", v.checks.scope.clone(), Style::default().fg(TEXT_SOFT)),
+            kv_line(
+                "Scope",
+                v.checks.scope.clone(),
+                Style::default().fg(TEXT_SOFT),
+            ),
         ]));
     } else {
         check_items.push(ListItem::new(vec![
@@ -1124,7 +1185,10 @@ fn check_list_item(name: &str, detail: &str, state: CheckState) -> ListItem<'sta
         Line::from(vec![
             Span::styled(format!("{icon} "), Style::default().fg(color)),
             Span::styled(format!("{name:<14}"), Style::default().fg(Color::White)),
-            Span::styled(badge, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                badge,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(Span::styled(
             format!("  {detail}"),
@@ -1193,7 +1257,9 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             title: "Verification Verdict",
             verdict: "STALE — FILES EDITED".to_string(),
             tone: VerdictTone::Warn,
-            summary: "Workspace files changed after the last passing check. Re-verify before approving.".to_string(),
+            summary:
+                "Workspace files changed after the last passing check. Re-verify before approving."
+                    .to_string(),
             secondary: Some(format!("HEAD {short_head}")),
             actions: vec![("v", "Re-verify")],
         },
@@ -1201,7 +1267,8 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             title: "Verification Verdict",
             verdict: "STALE — NEW COMMIT".to_string(),
             tone: VerdictTone::Warn,
-            summary: "HEAD moved after the last passing check. Re-verify on the current commit.".to_string(),
+            summary: "HEAD moved after the last passing check. Re-verify on the current commit."
+                .to_string(),
             secondary: Some(format!("HEAD {short_head}")),
             actions: vec![("v", "Re-verify")],
         },
@@ -1209,7 +1276,8 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             title: "Verification Verdict",
             verdict: "UNVERIFIED".to_string(),
             tone: VerdictTone::Warn,
-            summary: "Run verification to prove typecheck, lint, and tests pass on HEAD.".to_string(),
+            summary: "Run verification to prove typecheck, lint, and tests pass on HEAD."
+                .to_string(),
             secondary: Some(format!("HEAD {short_head}")),
             actions: vec![("v", "Run checks")],
         },
@@ -1225,7 +1293,11 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     // Sidebar: Review Findings Queue
-    let filter_label = if app.findings_open_only { "open" } else { "all" };
+    let filter_label = if app.findings_open_only {
+        "open"
+    } else {
+        "all"
+    };
     let items: Vec<ListItem<'_>> = if app.findings.is_empty() {
         vec![ListItem::new(vec![
             Line::from(Span::styled(
@@ -1279,7 +1351,10 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
         state.select(Some(app.selected_finding));
     }
     let list = List::new(items)
-        .block(card_block(format!("Findings ({filter_label})"), BORDER_MUTED))
+        .block(card_block(
+            format!("Findings ({filter_label})"),
+            BORDER_MUTED,
+        ))
         .highlight_symbol("▸ ")
         .highlight_style(Style::default().bg(SURFACE).add_modifier(Modifier::BOLD));
     frame.render_stateful_widget(list, layout.sidebar, &mut state);
@@ -1500,10 +1575,18 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
         Style::default().fg(TEXT_SOFT),
     ));
     if let Some(ref model) = f.reviewer_model {
-        lines.push(kv_line("Reviewer", model.clone(), Style::default().fg(TEXT_SOFT)));
+        lines.push(kv_line(
+            "Reviewer",
+            model.clone(),
+            Style::default().fg(TEXT_SOFT),
+        ));
     }
     if let Some(ref cmd) = f.repro_cmd {
-        lines.push(kv_line("Repro", cmd.clone(), Style::default().fg(TEXT_SOFT)));
+        lines.push(kv_line(
+            "Repro",
+            cmd.clone(),
+            Style::default().fg(TEXT_SOFT),
+        ));
     }
     if let Some(ref sha) = f.resolved_sha {
         lines.push(kv_line(
@@ -1513,7 +1596,11 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
         ));
     }
     if let Some(ref note) = f.resolution_note {
-        lines.push(kv_line("Resolution", note.clone(), Style::default().fg(TEXT_SOFT)));
+        lines.push(kv_line(
+            "Resolution",
+            note.clone(),
+            Style::default().fg(TEXT_SOFT),
+        ));
     }
     if !app.selected_finding_comments.is_empty() {
         lines.push(Line::from(""));
@@ -1550,7 +1637,11 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     // Sidebar: Release Readiness Checklist + Hygiene details
     let hygiene_detail = match &app.doctor_report {
         Some(d) if d.ok => format!("HEALTHY ({} checks passed)", d.checks_passed),
-        Some(d) => format!("{} error(s), {} warning(s)", d.errors.len(), d.warnings.len()),
+        Some(d) => format!(
+            "{} error(s), {} warning(s)",
+            d.errors.len(),
+            d.warnings.len()
+        ),
         None => "not checked".to_string(),
     };
     let (verify_detail, verify_state) = match app.verify_report.as_ref().map(|v| v.stamp_status) {
@@ -1566,13 +1657,21 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
         check_list_item(
             "Repo hygiene",
             &hygiene_detail,
-            if doctor_ok { CheckState::Pass } else { CheckState::Fail },
+            if doctor_ok {
+                CheckState::Pass
+            } else {
+                CheckState::Fail
+            },
         ),
         check_list_item("HEAD verify", &verify_detail, verify_state),
         check_list_item(
             "Findings",
             &format!("{open_findings} open"),
-            if open_findings == 0 { CheckState::Pass } else { CheckState::Stale },
+            if open_findings == 0 {
+                CheckState::Pass
+            } else {
+                CheckState::Stale
+            },
         ),
         check_list_item(
             "Worktrees",
@@ -1581,7 +1680,11 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
             } else {
                 "Clean scope"
             },
-            if any_violation { CheckState::Fail } else { CheckState::Pass },
+            if any_violation {
+                CheckState::Fail
+            } else {
+                CheckState::Pass
+            },
         ),
     ];
 
@@ -1627,7 +1730,8 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
             title: "PR Readiness",
             verdict: "READY TO APPROVE & SHIP".to_string(),
             tone: VerdictTone::Ready,
-            summary: "Hygiene is healthy, HEAD verification passed, and 0 findings remain open.".to_string(),
+            summary: "Hygiene is healthy, HEAD verification passed, and 0 findings remain open."
+                .to_string(),
             secondary: app.selected_task_ref().map(|t| t.id.clone()),
             actions: vec![("A", "Approve task"), ("v", "Re-verify"), ("r", "Refresh")],
         }
@@ -1643,7 +1747,11 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
             tone,
             summary: format!("Remaining: {}.", blockers.join(" · ")),
             secondary: app.selected_task_ref().map(|t| t.id.clone()),
-            actions: vec![("v", "Run verify"), ("4", "Review findings"), ("r", "Refresh")],
+            actions: vec![
+                ("v", "Run verify"),
+                ("4", "Review findings"),
+                ("r", "Refresh"),
+            ],
         }
     };
     render_decision_card(frame, layout.decision, card);
@@ -1677,7 +1785,9 @@ fn build_pr_preview_lines(app: &App) -> Vec<Line<'static>> {
             } else if line.starts_with("### ") {
                 Line::from(Span::styled(
                     line.to_string(),
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
                 ))
             } else if line.starts_with("- ") || line.starts_with("* ") {
                 Line::from(Span::styled(
@@ -1739,7 +1849,12 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("c", "Comment"),
             ("L", "Walkthrough"),
         ],
-        Tab::DoctorPr => &[("j/k", "Scroll"), ("A", "Approve"), ("v", "Verify"), ("r", "Refresh")],
+        Tab::DoctorPr => &[
+            ("j/k", "Scroll"),
+            ("A", "Approve"),
+            ("v", "Verify"),
+            ("r", "Refresh"),
+        ],
     };
 
     let global_hints = &[("1-5", "Tabs"), ("?", "Help"), ("q", "Quit")];
@@ -1816,8 +1931,16 @@ fn render_new_task_modal(frame: &mut Frame<'_>, form: &super::app::NewTaskForm) 
         )),
         Line::from(""),
         Line::from(format!("{}Title: {}", marker(FormField::Title), form.title)),
-        Line::from(format!("{}Tier:  <{}>", marker(FormField::Tier), form.tier_label())),
-        Line::from(format!("{}Mode:  <{}>", marker(FormField::Mode), form.mode_label())),
+        Line::from(format!(
+            "{}Tier:  <{}>",
+            marker(FormField::Tier),
+            form.tier_label()
+        )),
+        Line::from(format!(
+            "{}Mode:  <{}>",
+            marker(FormField::Mode),
+            form.mode_label()
+        )),
         Line::from(format!(
             "{}Allowed Paths (comma-sep): {}",
             marker(FormField::OwnedPaths),
@@ -1834,7 +1957,10 @@ fn render_text_input_modal(frame: &mut Frame<'_>, title: &str, prompt: &str, val
     let area = centered_rect(64, 28, frame.area());
     frame.render_widget(Clear, area);
     let lines = vec![
-        Line::from(Span::styled(prompt.to_string(), Style::default().fg(TEXT_SOFT))),
+        Line::from(Span::styled(
+            prompt.to_string(),
+            Style::default().fg(TEXT_SOFT),
+        )),
         Line::from(""),
         Line::from(vec![
             Span::styled("▸ ", Style::default().fg(ACCENT)),

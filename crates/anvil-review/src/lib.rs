@@ -24,8 +24,8 @@ pub use doctor::{DoctorIssue, DoctorReport, IssueLevel, doctor_check};
 pub use error::{Result, ReviewError};
 pub use findings::{finding_list, finding_open, finding_resolve, task_close};
 pub use ingest::{
-    IngestReviewInput, RawFindingOutput, RawReviewOutput, ReviewIngestReport,
-    extract_json_payload, ingest_review_output,
+    IngestReviewInput, RawFindingOutput, RawReviewOutput, ReviewIngestReport, extract_json_payload,
+    ingest_review_output,
 };
 pub use init::{InitOptions, InitReport, init_workspace, init_workspace_with_options};
 pub use insights::{
@@ -34,4 +34,6 @@ pub use insights::{
 };
 pub use packet::{ReviewPackOptions, ReviewPacket, build_review_packet};
 pub use pr::{PrBundle, ReviewWalkthroughSummary, pr_bundle, pr_bundle_with_walkthrough};
-pub use worker::{RefineReport, WorkerRunResult, enqueue_commit_review, refine_task, run_review_job};
+pub use worker::{
+    RefineReport, WorkerRunResult, enqueue_commit_review, refine_task, run_review_job,
+};

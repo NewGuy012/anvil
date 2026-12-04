@@ -95,7 +95,9 @@ pub fn generate_insights(
             FindingStatus::Resolved => {}
         }
 
-        let cat_entry = cat_map.entry(f.category.as_str()).or_insert((f.category, 0));
+        let cat_entry = cat_map
+            .entry(f.category.as_str())
+            .or_insert((f.category, 0));
         cat_entry.1 += 1;
     }
 

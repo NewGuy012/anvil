@@ -100,7 +100,9 @@ pub fn parse_review_md(content: &str) -> Result<(ReviewConfig, Option<String>)> 
 }
 
 /// Splits optional leading `---` frontmatter from the remaining Markdown body.
-pub(crate) fn split_frontmatter(content: &str) -> std::result::Result<Option<(&str, &str)>, String> {
+pub(crate) fn split_frontmatter(
+    content: &str,
+) -> std::result::Result<Option<(&str, &str)>, String> {
     let mut offset = 0usize;
     let mut lines = content.split_inclusive('\n');
     let Some(first_raw) = lines.next() else {
@@ -315,13 +317,27 @@ pub fn resolve_lenses(
 /// Returns built-in rubric prompt instructions for a named review lens.
 pub fn lens_instructions(lens: &str) -> &'static str {
     match lens {
-        "correctness" => "Check logic bugs, edge cases, off-by-one indexing, panics/unwraps, state machine drift, TOCTOU races, and error handling.",
-        "security" => "Check path traversal, symlink escapes, command/SQL injection, auth/lease bypasses, unsafe blocks, and secret/token handling.",
-        "design" => "Check crate dependency boundaries, duplicated logic across modules, leaky abstractions, and brittle coupling.",
-        "tests" => "Check missing behavioral tests for new code paths and failure modes; skip compiler/clippy/AST lints already checked by `anvil verify`.",
-        "duplication" => "Identify duplicated logic blocks that should be unified into shared helpers or parameterized functions.",
-        "complexity" => "Identify deep nesting, overly long monolithic functions, and convoluted control flow that obscure invariants.",
-        "exhaustive" => "Audit every changed hunk thoroughly and report all supportable non-trivial defects scaled to diff size.",
+        "correctness" => {
+            "Check logic bugs, edge cases, off-by-one indexing, panics/unwraps, state machine drift, TOCTOU races, and error handling."
+        }
+        "security" => {
+            "Check path traversal, symlink escapes, command/SQL injection, auth/lease bypasses, unsafe blocks, and secret/token handling."
+        }
+        "design" => {
+            "Check crate dependency boundaries, duplicated logic across modules, leaky abstractions, and brittle coupling."
+        }
+        "tests" => {
+            "Check missing behavioral tests for new code paths and failure modes; skip compiler/clippy/AST lints already checked by `anvil verify`."
+        }
+        "duplication" => {
+            "Identify duplicated logic blocks that should be unified into shared helpers or parameterized functions."
+        }
+        "complexity" => {
+            "Identify deep nesting, overly long monolithic functions, and convoluted control flow that obscure invariants."
+        }
+        "exhaustive" => {
+            "Audit every changed hunk thoroughly and report all supportable non-trivial defects scaled to diff size."
+        }
         _ => "Check code quality, invariants, and regressions.",
     }
 }

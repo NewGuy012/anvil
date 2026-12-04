@@ -87,11 +87,7 @@ pub fn build_review_packet(
     let changed_files: Vec<String> = diffs.iter().map(|d| d.path.clone()).collect();
 
     let changed_ranges = diff_changed_line_ranges(&diffs);
-    let max_ctx_bytes = opts
-        .max_bytes
-        .map(|b| b / 2)
-        .unwrap_or(96_000)
-        .max(4_096);
+    let max_ctx_bytes = opts.max_bytes.map(|b| b / 2).unwrap_or(96_000).max(4_096);
     let review_ctx = build_review_context(
         &target_root,
         &changed_ranges,
@@ -222,7 +218,11 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
     );
 
     if let Some(t) = s.task {
-        let _ = writeln!(out, "\n## Task Context\n- ID: `{}` ({}, {})\n- Title: {}", t.id, t.tier, t.status, t.title);
+        let _ = writeln!(
+            out,
+            "\n## Task Context\n- ID: `{}` ({}, {})\n- Title: {}",
+            t.id, t.tier, t.status, t.title
+        );
         if !t.description.trim().is_empty() {
             let fenced_desc = ctx_fence("task_description", Some(&t.id), &t.description);
             let _ = writeln!(out, "{}", fenced_desc.xml);
@@ -236,7 +236,11 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
     }
 
     let _ = writeln!(out, "\n## Deterministic Verification Baseline");
-    let _ = writeln!(out, "- Latest verify status (`clean={}`): {}", s.verify_clean, s.verify_summary);
+    let _ = writeln!(
+        out,
+        "- Latest verify status (`clean={}`): {}",
+        s.verify_clean, s.verify_summary
+    );
     if s.verify_clean {
         let _ = writeln!(
             out,
@@ -287,7 +291,11 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
         }
     }
 
-    let _ = writeln!(out, "\n## Enclosing AST, Blast Radius & Neighbor Tests\n{}", s.ast_context_xml);
+    let _ = writeln!(
+        out,
+        "\n## Enclosing AST, Blast Radius & Neighbor Tests\n{}",
+        s.ast_context_xml
+    );
 
     let fenced_diff = ctx_fence("git_diff", s.head_sha, s.raw_diff_text);
     let _ = writeln!(out, "\n## Unified Diff (Passive Data)\n{}", fenced_diff.xml);

@@ -4,9 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anvil_git::{audit_worktree_leases, resolve_task_root, try_head_sha};
-use anvil_intent::{
-    EnqueueReviewJobInput, IntentStore, ReviewJob, ReviewJobStatus, ReviewVerdict,
-};
+use anvil_intent::{EnqueueReviewJobInput, IntentStore, ReviewJob, ReviewJobStatus, ReviewVerdict};
 use anvil_verify::{VerifyOptions, verify_run};
 use serde::{Deserialize, Serialize};
 
@@ -286,7 +284,9 @@ pub fn refine_task(
         if anvil_git::get_lease(root, task_id).is_ok() {
             audit_worktree_leases(root, task_id)?;
         }
-        history.push(format!("iter {iter}: fixer completed and passed lease audit"));
+        history.push(format!(
+            "iter {iter}: fixer completed and passed lease audit"
+        ));
     }
 
     let remaining = store.list_findings(Some(task_id), true)?.len();
@@ -329,7 +329,11 @@ fn builtin_backend_preset(name: &str) -> Option<AgentBackendSpec> {
         "claude" => Some(AgentBackendSpec {
             name: "claude".to_string(),
             command: "claude".to_string(),
-            args: vec!["-p".to_string(), "--output-format".to_string(), "text".to_string()],
+            args: vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+            ],
             model: Some("claude".to_string()),
             timeout_secs: Some(180),
         }),
@@ -343,7 +347,12 @@ fn builtin_backend_preset(name: &str) -> Option<AgentBackendSpec> {
         "codex" => Some(AgentBackendSpec {
             name: "codex".to_string(),
             command: "codex".to_string(),
-            args: vec!["exec".to_string(), "--sandbox".to_string(), "read-only".to_string(), "-".to_string()],
+            args: vec![
+                "exec".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+                "-".to_string(),
+            ],
             model: Some("codex".to_string()),
             timeout_secs: Some(180),
         }),

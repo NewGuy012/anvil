@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use anvil_git::{resolve_task_root, try_head_sha};
-use anvil_intent::{
-    Finding, FindingStatus, IntentError, IntentStore, OpenFindingInput, Task,
-};
+use anvil_intent::{Finding, FindingStatus, IntentError, IntentStore, OpenFindingInput, Task};
 use anvil_verify::{StampStatus, verify_status};
 
 use crate::error::{Result, ReviewError};

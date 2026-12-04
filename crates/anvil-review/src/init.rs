@@ -125,7 +125,14 @@ pub fn init_workspace_with_options(
     let mut created = Vec::new();
     let mut skipped = Vec::new();
 
-    write_scaffold(root, "AGENTS.md", STARTER_AGENTS_MD, force, &mut created, &mut skipped)?;
+    write_scaffold(
+        root,
+        "AGENTS.md",
+        STARTER_AGENTS_MD,
+        force,
+        &mut created,
+        &mut skipped,
+    )?;
     write_scaffold(
         root,
         ".agents/rules/standards.md",

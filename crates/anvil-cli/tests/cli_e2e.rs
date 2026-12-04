@@ -18,12 +18,20 @@ fn init_git_repo() -> TempDir {
         &["config", "user.name", "Anvil CLI Test"][..],
         &["config", "user.email", "cli@example.com"][..],
     ] {
-        let out = Command::new("git").args(args).current_dir(root).output().unwrap();
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
         assert!(out.status.success());
     }
     fs::write(root.join(".gitignore"), ".anvil/\n/target/\n").unwrap();
     fs::write(root.join("README.md"), "# cli test\n").unwrap();
-    let add = Command::new("git").args(["add", "."]).current_dir(root).output().unwrap();
+    let add = Command::new("git")
+        .args(["add", "."])
+        .current_dir(root)
+        .output()
+        .unwrap();
     assert!(add.status.success());
     let commit = Command::new("git")
         .args(["commit", "-m", "init"])
@@ -55,7 +63,11 @@ fn cli_intent_git_guard_statusline_and_stats_end_to_end() {
         ])
         .output()
         .expect("run anvil intent create");
-    assert!(create.status.success(), "{}", String::from_utf8_lossy(&create.stderr));
+    assert!(
+        create.status.success(),
+        "{}",
+        String::from_utf8_lossy(&create.stderr)
+    );
 
     // 2. git-guard blocks destructive reset and returns structured JSON
     fs::write(root.join("README.md"), "# modified\n").unwrap();
@@ -100,8 +112,14 @@ fn cli_intent_git_guard_statusline_and_stats_end_to_end() {
     let sl_out = child.wait_with_output().unwrap();
     assert!(sl_out.status.success());
     let sl_text = String::from_utf8_lossy(&sl_out.stdout);
-    assert!(sl_text.contains("[T-E2E | standard |"), "unexpected statusline: {sl_text}");
-    assert!(sl_text.contains("0 open findings]"), "unexpected statusline: {sl_text}");
+    assert!(
+        sl_text.contains("[T-E2E | standard |"),
+        "unexpected statusline: {sl_text}"
+    );
+    assert!(
+        sl_text.contains("0 open findings]"),
+        "unexpected statusline: {sl_text}"
+    );
 
     // 4. stats --json reports task count
     let stats = Command::new(anvil_bin())
@@ -145,7 +163,8 @@ fn cli_mcp_stdio_binary_handles_initialize_and_tools_list() {
 
     let mut init_line = String::new();
     reader.read_line(&mut init_line).unwrap();
-    let init_resp: Value = serde_json::from_str(&init_line).expect("valid initialize JSON-RPC response");
+    let init_resp: Value =
+        serde_json::from_str(&init_line).expect("valid initialize JSON-RPC response");
     assert_eq!(init_resp["id"], 1);
     assert!(init_resp["result"]["capabilities"]["tools"].is_object());
 
@@ -167,7 +186,8 @@ fn cli_mcp_stdio_binary_handles_initialize_and_tools_list() {
 
     let mut list_line = String::new();
     reader.read_line(&mut list_line).unwrap();
-    let list_resp: Value = serde_json::from_str(&list_line).expect("valid tools/list JSON-RPC response");
+    let list_resp: Value =
+        serde_json::from_str(&list_line).expect("valid tools/list JSON-RPC response");
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(tool_names.contains(&"intent_list"));
@@ -182,7 +202,12 @@ fn cli_doctor_passes_against_actual_workspace_root() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
     let out = Command::new(anvil_bin())
-        .args(["--workspace", workspace_root.to_str().unwrap(), "doctor", "--json"])
+        .args([
+            "--workspace",
+            workspace_root.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
         .output()
         .expect("run anvil doctor");
     assert!(
@@ -199,15 +224,29 @@ fn cli_doctor_passes_against_actual_workspace_root() {
     // `anvil init` on a fresh dir satisfies `anvil doctor` out of the box.
     let fresh = TempDir::new().unwrap();
     let init = Command::new(anvil_bin())
-        .args(["--workspace", fresh.path().to_str().unwrap(), "init", "--json"])
+        .args([
+            "--workspace",
+            fresh.path().to_str().unwrap(),
+            "init",
+            "--json",
+        ])
         .output()
         .expect("run anvil init");
     assert!(init.status.success());
     let doc = Command::new(anvil_bin())
-        .args(["--workspace", fresh.path().to_str().unwrap(), "doctor", "--json"])
+        .args([
+            "--workspace",
+            fresh.path().to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
         .output()
         .expect("run anvil doctor on initialized dir");
-    assert!(doc.status.success(), "{}", String::from_utf8_lossy(&doc.stdout));
+    assert!(
+        doc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc.stdout)
+    );
 }
 
 #[test]
@@ -263,7 +302,11 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
         ])
         .output()
         .unwrap();
-    assert!(enq.status.success(), "{}", String::from_utf8_lossy(&enq.stderr));
+    assert!(
+        enq.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enq.stderr)
+    );
     let enq_json: Value = serde_json::from_slice(&enq.stdout).unwrap();
     let job_id = enq_json["id"].as_str().unwrap().to_string();
 
@@ -286,9 +329,18 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
         ])
         .output()
         .unwrap();
-    assert!(pack.status.success(), "{}", String::from_utf8_lossy(&pack.stderr));
+    assert!(
+        pack.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
     let pack_json: Value = serde_json::from_slice(&pack.stdout).unwrap();
-    assert!(pack_json["ast_context_xml"].as_str().unwrap().contains("check_idx"));
+    assert!(
+        pack_json["ast_context_xml"]
+            .as_str()
+            .unwrap()
+            .contains("check_idx")
+    );
 
     // 3. Ingest structured CodeRabbit-style JSON via stdin.
     let rev_json = serde_json::json!({
@@ -327,11 +379,22 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    ing.stdin.as_mut().unwrap().write_all(rev_json.as_bytes()).unwrap();
+    ing.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(rev_json.as_bytes())
+        .unwrap();
     let ing_out = ing.wait_with_output().unwrap();
-    assert!(ing_out.status.success(), "{}", String::from_utf8_lossy(&ing_out.stderr));
+    assert!(
+        ing_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ing_out.stderr)
+    );
     let ing_val: Value = serde_json::from_slice(&ing_out.stdout).unwrap();
-    let fid = ing_val["opened_findings"][0]["id"].as_str().unwrap().to_string();
+    let fid = ing_val["opened_findings"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // 4. Comment, apply patch, add learning, verify insights, and verify pr-bundle --with-walkthrough.
     let cmt = Command::new(anvil_bin())
@@ -349,10 +412,20 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
     assert!(cmt.status.success());
 
     let apply = Command::new(anvil_bin())
-        .args(["--workspace", root.to_str().unwrap(), "finding", "apply", &fid])
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "finding",
+            "apply",
+            &fid,
+        ])
         .output()
         .unwrap();
-    assert!(apply.status.success(), "{}", String::from_utf8_lossy(&apply.stderr));
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
     let applied_val: Value = serde_json::from_slice(&apply.stdout).unwrap();
     assert_eq!(applied_val["status"], "resolved");
     let diff_out = Command::new("git")
@@ -374,7 +447,12 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
         .unwrap();
     assert!(pr.status.success());
     let pr_json: Value = serde_json::from_slice(&pr.stdout).unwrap();
-    assert!(pr_json["walkthrough"]["mermaid_diagram"].as_str().unwrap().contains("flowchart LR"));
+    assert!(
+        pr_json["walkthrough"]["mermaid_diagram"]
+            .as_str()
+            .unwrap()
+            .contains("flowchart LR")
+    );
 
     let lrn = Command::new(anvil_bin())
         .args([
@@ -394,7 +472,13 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
     assert!(lrn.status.success());
 
     let ins = Command::new(anvil_bin())
-        .args(["--workspace", root.to_str().unwrap(), "review", "insights", "--json"])
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "review",
+            "insights",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(ins.status.success());
@@ -423,8 +507,18 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
     stdin.flush().unwrap();
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    writeln!(stdin, "{}", serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
-    writeln!(stdin, "{}", serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    )
+    .unwrap();
     stdin.flush().unwrap();
     line.clear();
     reader.read_line(&mut line).unwrap();
@@ -456,7 +550,10 @@ fn cli_init_installs_hooks_runs_doctor_and_respects_flags() {
         .unwrap();
     assert!(no_hooks_out.status.success(), "{:?}", no_hooks_out);
     let stdout = String::from_utf8_lossy(&no_hooks_out.stdout);
-    assert!(stdout.contains("anvil hooks: skipped (--no-hooks)"), "{stdout}");
+    assert!(
+        stdout.contains("anvil hooks: skipped (--no-hooks)"),
+        "{stdout}"
+    );
     assert!(stdout.contains("anvil doctor: ok=true"), "{stdout}");
     assert!(!dir.path().join(".git/hooks/pre-commit").exists());
 

@@ -1,10 +1,10 @@
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
 use anvil_git::git_status_snapshot;
 use anvil_intent::{AttentionState, IntentStore, ReviewJobStatus};
 use anvil_verify::{StampStatus, verify_status};
+use anyhow::Result;
 use serde::Deserialize;
 
 #[derive(Debug, Default, Deserialize)]
@@ -113,11 +113,17 @@ pub fn render_statusline_from_str(
         Ok(jobs) if !jobs.is_empty() => {
             let pending = jobs
                 .iter()
-                .filter(|j| matches!(j.status, ReviewJobStatus::Pending | ReviewJobStatus::Running))
+                .filter(|j| {
+                    matches!(
+                        j.status,
+                        ReviewJobStatus::Pending | ReviewJobStatus::Running
+                    )
+                })
                 .count();
             if pending > 0 {
                 format!(" | rev: {pending} pending")
-            } else if let Some(latest) = jobs.iter().find(|j| j.status == ReviewJobStatus::Completed)
+            } else if let Some(latest) =
+                jobs.iter().find(|j| j.status == ReviewJobStatus::Completed)
                 && let Some(verdict) = latest.verdict
             {
                 format!(" | rev: {verdict}")

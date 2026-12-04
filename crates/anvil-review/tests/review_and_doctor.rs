@@ -9,12 +9,12 @@ use anvil_intent::{
     TaskTier,
 };
 use anvil_review::{
-    CompactActionKind, IngestReviewInput, ReviewPackOptions, apply_finding_patch,
+    CompactActionKind, IngestReviewInput, InitOptions, ReviewPackOptions, apply_finding_patch,
     build_review_packet, compact_findings, doctor_check, enqueue_commit_review, finding_comment,
     finding_comment_list, finding_list, finding_open, finding_resolve, generate_insights,
     ingest_review_output, init_workspace, init_workspace_with_options, load_review_config,
     parse_review_md, pr_bundle, pr_bundle_with_walkthrough, promote_wontfix_to_learning,
-    refine_task, run_review_job, task_close, InitOptions,
+    refine_task, run_review_job, task_close,
 };
 use tempfile::TempDir;
 
@@ -40,7 +40,11 @@ fn setup_healthy_repo() -> TempDir {
     run_git(root, &["config", "user.name", "Anvil Reviewer"]);
     run_git(root, &["config", "user.email", "review@example.com"]);
 
-    fs::write(root.join("AGENTS.md"), "# Anvil Rules\n\nKeep code clean.\n").unwrap();
+    fs::write(
+        root.join("AGENTS.md"),
+        "# Anvil Rules\n\nKeep code clean.\n",
+    )
+    .unwrap();
     symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
     fs::create_dir_all(root.join(".agents/rules")).unwrap();
     fs::write(
@@ -73,7 +77,11 @@ fn doctor_passes_healthy_repo_and_flags_violations() {
     let root = dir.path();
 
     let clean = doctor_check(root).expect("doctor runs");
-    assert!(clean.ok, "expected clean doctor report, got errors={:?} warnings={:?}", clean.errors, clean.warnings);
+    assert!(
+        clean.ok,
+        "expected clean doctor report, got errors={:?} warnings={:?}",
+        clean.errors, clean.warnings
+    );
 
     // Introduce violations: deprecated workflows dir, ${VAR} in mcp_config, rotting PLAN.md, missing trigger.
     fs::create_dir_all(root.join(".agents/workflows")).unwrap();
@@ -91,9 +99,19 @@ fn doctor_passes_healthy_repo_and_flags_violations() {
 
     let dirty = doctor_check(root).expect("doctor detects issues");
     assert!(!dirty.ok);
-    assert!(dirty.errors.iter().any(|e| e.check == "deprecated_workflows"));
+    assert!(
+        dirty
+            .errors
+            .iter()
+            .any(|e| e.check == "deprecated_workflows")
+    );
     assert!(dirty.errors.iter().any(|e| e.check == "rule_trigger"));
-    assert!(dirty.errors.iter().any(|e| e.check == "mcp_env_interpolation"));
+    assert!(
+        dirty
+            .errors
+            .iter()
+            .any(|e| e.check == "mcp_env_interpolation")
+    );
     assert!(dirty.warnings.iter().any(|w| w.check == "rotting_plans"));
 
     // Fresh workspace scaffolded with `init_workspace` passes `doctor_check` with zero issues.
@@ -196,11 +214,7 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
         "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    fs::write(
-        root.join("src/lib.rs"),
-        "pub mod calc;\n",
-    )
-    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod calc;\n").unwrap();
     fs::write(
         root.join("src/calc.rs"),
         "pub fn divide(a: i32, b: i32) -> i32 {\n    a / b\n}\n",
@@ -216,7 +230,11 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
         "use sample::calc::divide;\n\n#[test]\nfn div_ok() { assert_eq!(divide(6, 2), 3); }\n",
     )
     .unwrap();
-    fs::write(root.join("REVIEW.md"), "- Flag division by zero without Option/Result.\n").unwrap();
+    fs::write(
+        root.join("REVIEW.md"),
+        "- Flag division by zero without Option/Result.\n",
+    )
+    .unwrap();
     run_git(root, &["add", "."]);
     run_git(root, &["commit", "-m", "add sample rust crate"]);
 
@@ -232,14 +250,8 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
             owned_paths: vec!["src/**".to_string()],
         })
         .unwrap();
-    let lease = anvil_git::worktree_open(
-        root,
-        &task.id,
-        None,
-        vec!["src/**".to_string()],
-        None,
-    )
-    .unwrap();
+    let lease =
+        anvil_git::worktree_open(root, &task.id, None, vec!["src/**".to_string()], None).unwrap();
 
     // Make a real branch commit inside the task worktree.
     fs::write(
@@ -401,9 +413,10 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     let patched_finding =
         apply_finding_patch(root, &opened.id, true).expect("apply suggested patch");
     assert_eq!(patched_finding.status, FindingStatus::Resolved);
-    let patched_snip = anvil_git::read_lines_slice(&lease.worktree_path, "src/calc.rs", 1, Some(8), 0)
-        .unwrap()
-        .expect("patched calc lines");
+    let patched_snip =
+        anvil_git::read_lines_slice(&lease.worktree_path, "src/calc.rs", 1, Some(8), 0)
+            .unwrap()
+            .expect("patched calc lines");
     assert!(
         patched_snip
             .lines
@@ -455,7 +468,11 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     );
     fs::remove_file(root.join(".anvil/review.json")).unwrap();
 
-    fs::write(root.join("REVIEW.md"), "---\nmin_severity: bogus\n---\n# Rules\n").unwrap();
+    fs::write(
+        root.join("REVIEW.md"),
+        "---\nmin_severity: bogus\n---\n# Rules\n",
+    )
+    .unwrap();
     let doc_err = doctor_check(root).unwrap();
     assert!(!doc_err.ok);
     assert!(doc_err.errors.iter().any(|e| e.check == "review_config"));
@@ -526,7 +543,10 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
     .unwrap();
 
     fs::write(root.join(".gitignore"), ".anvil/\n/target/\nCargo.lock\n").unwrap();
-    run_git(root, &["add", ".gitignore", "REVIEW.md", "Cargo.toml", "src/lib.rs"]);
+    run_git(
+        root,
+        &["add", ".gitignore", "REVIEW.md", "Cargo.toml", "src/lib.rs"],
+    );
     run_git(root, &["commit", "-m", "add rust crate"]);
 
     let store = IntentStore::open(root).unwrap();
@@ -541,20 +561,14 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
             owned_paths: vec!["src/**".to_string()],
         })
         .unwrap();
-    let lease = anvil_git::worktree_open(
-        root,
-        &task.id,
-        None,
-        vec!["src/**".to_string()],
-        None,
-    )
-    .unwrap();
+    let lease =
+        anvil_git::worktree_open(root, &task.id, None, vec!["src/**".to_string()], None).unwrap();
     let head = anvil_git::current_head_sha(&lease.worktree_path).unwrap();
     let queued = enqueue_commit_review(root, &head, Some(&lease.branch), "init")
         .unwrap()
         .expect("enqueued review");
-    let first = run_review_job(root, Some(&queued.id), Some(&task.id), None, true)
-        .expect("run_review_job");
+    let first =
+        run_review_job(root, Some(&queued.id), Some(&task.id), None, true).expect("run_review_job");
     assert_eq!(first.job.verdict, Some(ReviewVerdict::Fail));
 
     // Closed-loop refine runs 2 iterations: iter 1 detects missing marker and runs fixer;
@@ -579,7 +593,11 @@ fn unified_review_md_supports_yaml_json_frontmatter_and_rejects_bad_config() {
     let root = dir.path();
 
     // 1. Plain Markdown REVIEW.md uses default config and returns body guidelines.
-    fs::write(root.join("REVIEW.md"), "# Guidelines\n- Keep functions cohesive.\n").unwrap();
+    fs::write(
+        root.join("REVIEW.md"),
+        "# Guidelines\n- Keep functions cohesive.\n",
+    )
+    .unwrap();
     let (cfg_plain, guides_plain) = load_review_config(root).unwrap();
     assert_eq!(cfg_plain.min_severity, FindingSeverity::Low);
     assert_eq!(cfg_plain.min_confidence, FindingConfidence::Medium);
@@ -656,15 +674,21 @@ fn init_workspace_installs_git_hooks_and_runs_doctor() {
     assert!(skipped.doctor.as_ref().is_some_and(|d| d.ok));
 
     let default_report = init_workspace(repo.path(), false).unwrap();
-    assert!(default_report
-        .hooks_installed
-        .contains(&"pre-commit".to_string()));
-    assert!(default_report
-        .hooks_installed
-        .contains(&"post-commit".to_string()));
-    assert!(!default_report
-        .hooks_installed
-        .contains(&"pre-push".to_string()));
+    assert!(
+        default_report
+            .hooks_installed
+            .contains(&"pre-commit".to_string())
+    );
+    assert!(
+        default_report
+            .hooks_installed
+            .contains(&"post-commit".to_string())
+    );
+    assert!(
+        !default_report
+            .hooks_installed
+            .contains(&"pre-push".to_string())
+    );
     assert!(repo.path().join(".git/hooks/pre-commit").exists());
     assert!(repo.path().join(".git/hooks/post-commit").exists());
     assert!(!repo.path().join(".git/hooks/pre-push").exists());
@@ -679,8 +703,10 @@ fn init_workspace_installs_git_hooks_and_runs_doctor() {
         },
     )
     .unwrap();
-    assert!(push_report
-        .hooks_installed
-        .contains(&"pre-push".to_string()));
+    assert!(
+        push_report
+            .hooks_installed
+            .contains(&"pre-push".to_string())
+    );
     assert!(repo.path().join(".git/hooks/pre-push").exists());
 }

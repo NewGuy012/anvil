@@ -4,8 +4,8 @@ pub mod ui;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
 use anvil_intent::FindingStatus;
+use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use self::app::{App, FormField, ModalState, NewTaskForm, Tab};
@@ -49,7 +49,10 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
 
     match &mut app.modal {
         ModalState::Help => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+            ) {
                 app.modal = ModalState::None;
             }
             return;

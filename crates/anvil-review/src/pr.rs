@@ -95,9 +95,8 @@ pub fn pr_bundle_with_walkthrough(
     let verification = build_verification(&verify, open_findings, resolved_findings);
     let risk = build_risk(&diff.changed_files, &verify, open_findings);
 
-    let markdown = format!(
-        "## Outcome\n{outcome}\n\n## Verification\n{verification}\n\n## Risk\n{risk}\n"
-    );
+    let markdown =
+        format!("## Outcome\n{outcome}\n\n## Verification\n{verification}\n\n## Risk\n{risk}\n");
 
     Ok(PrBundle {
         task_id: task.map(|t| t.id),
@@ -170,7 +169,10 @@ fn build_outcome(
     let mut lines = Vec::new();
     if let Some(t) = task {
         let title = strip_robospeak(&t.title);
-        lines.push(format!("- Task `{}` ({}, {}): {}", t.id, t.tier, t.status, title));
+        lines.push(format!(
+            "- Task `{}` ({}, {}): {}",
+            t.id, t.tier, t.status, title
+        ));
         if !t.description.trim().is_empty() {
             lines.push(format!("- Scope: {}", strip_robospeak(&t.description)));
         }
@@ -195,7 +197,8 @@ fn build_outcome(
             "- Review `{}`: verdict={}, effort={}/5, risk={}",
             wt.job_id,
             wt.verdict.as_deref().unwrap_or("-"),
-            wt.effort_score.map_or_else(|| "-".to_string(), |e| e.to_string()),
+            wt.effort_score
+                .map_or_else(|| "-".to_string(), |e| e.to_string()),
             wt.risk_level.as_deref().unwrap_or("-")
         ));
         if let Some(ref sum) = wt.summary_md {

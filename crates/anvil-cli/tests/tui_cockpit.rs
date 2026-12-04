@@ -114,16 +114,14 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
         })
         .expect("create task");
 
-    let lease = worktree_open(
-        root,
-        &task.id,
-        None,
-        vec!["src/owned.rs".to_string()],
-        None,
-    )
-    .expect("open worktree");
+    let lease = worktree_open(root, &task.id, None, vec!["src/owned.rs".to_string()], None)
+        .expect("open worktree");
     // Dirty an unleased path inside the worktree to confirm TUI surfaces the lease alert.
-    fs::write(lease.worktree_path.join("src/other.rs"), "pub fn violation() {}\n").unwrap();
+    fs::write(
+        lease.worktree_path.join("src/other.rs"),
+        "pub fn violation() {}\n",
+    )
+    .unwrap();
 
     let head = anvil_git::current_head_sha(root).unwrap();
     store
@@ -183,7 +181,11 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     // 1. Overview tab renders tasks, approval decision card, and live events.
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let overview_corners = rounded_card_origins(&terminal);
-    assert_eq!(overview_corners.len(), 3, "expected sidebar + decision + detail cards");
+    assert_eq!(
+        overview_corners.len(),
+        3,
+        "expected sidebar + decision + detail cards"
+    );
     let overview_txt = buffer_text(&terminal);
     assert!(overview_txt.contains("anvil"));
     assert!(overview_txt.contains("▀██████████▀"));
@@ -198,7 +200,10 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Char('m')));
     assert_eq!(store.get_task("SUP-1").unwrap().mode, TaskMode::ReadOnly);
     handle_key_event(&mut app, key(KeyCode::Char('s')));
-    assert_eq!(store.get_task("SUP-1").unwrap().status, TaskStatus::InReview);
+    assert_eq!(
+        store.get_task("SUP-1").unwrap().status,
+        TaskStatus::InReview
+    );
 
     // 3. Switch to Worktrees tab and verify lease violation alert + issue override token + consistent flex layout.
     handle_key_event(&mut app, key(KeyCode::Char('2')));
@@ -276,7 +281,13 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     assert!(buffer_text(&terminal).contains("Create New Task"));
     handle_key_event(&mut app, key(KeyCode::Enter));
-    assert!(store.list_tasks(Default::default()).unwrap().iter().any(|t| t.title == "Harden CLI"));
+    assert!(
+        store
+            .list_tasks(Default::default())
+            .unwrap()
+            .iter()
+            .any(|t| t.title == "Harden CLI")
+    );
 
     // 8. Help overlay and quit (`?`, `Esc`, `q`).
     handle_key_event(&mut app, key(KeyCode::Char('?')));
@@ -429,7 +440,11 @@ fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
 
     // Now approving via `A` closes the task cleanly and shows APPROVED on Overview.
     handle_key_event(&mut app, key(KeyCode::Char('A')));
-    assert!(!app.banner_is_error, "unexpected error: {}", app.banner_message);
+    assert!(
+        !app.banner_is_error,
+        "unexpected error: {}",
+        app.banner_message
+    );
     assert_eq!(store.get_task("APR-1").unwrap().status, TaskStatus::Done);
     compact.draw(|f| ui::render(f, &app)).unwrap();
     assert!(buffer_text(&compact).contains("APPROVED"));
@@ -453,7 +468,11 @@ fn tui_uninitialized_repo_prompts_and_initializes_on_uppercase_i() {
     assert!(before.contains("Initialize repo"), "{before}");
 
     handle_key_event(&mut app, key(KeyCode::Char('I')));
-    assert!(!app.banner_is_error, "unexpected error: {}", app.banner_message);
+    assert!(
+        !app.banner_is_error,
+        "unexpected error: {}",
+        app.banner_message
+    );
     assert!(!app.needs_workspace_init());
     assert!(dir.path().join("AGENTS.md").exists());
     assert!(dir.path().join(".agents/mcp_config.json").exists());

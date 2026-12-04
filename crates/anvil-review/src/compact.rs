@@ -245,7 +245,9 @@ pub fn compact_findings(
                 finding_id: f.id.clone(),
                 file: f.file.clone(),
                 action: CompactActionKind::NeedsVerifyStaleHunk,
-                detail: format!("Target lines {line}..={end} changed since review; verify if resolved"),
+                detail: format!(
+                    "Target lines {line}..={end} changed since review; verify if resolved"
+                ),
             });
             kept.push(f);
             continue;

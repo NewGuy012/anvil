@@ -12,4 +12,4 @@ pub use model::{
     TaskMode, TaskStats, TaskStatus, TaskTier, UpdateTaskInput, VerifyRunRecord,
 };
 pub use router::{route_task, suggest_tier};
-pub use store::{IntentStore, validate_task_id};
+pub use store::{IntentStore, validate_task_id, write_atomic};

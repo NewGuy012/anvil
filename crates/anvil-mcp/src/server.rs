@@ -15,6 +15,7 @@ use rmcp::{
     model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
 };
+use serde::Serialize;
 
 use crate::error::{McpServerError, Result as McpResult};
 use crate::params::{
@@ -32,8 +33,7 @@ pub struct AnvilMcpServer {
 }
 
 impl AnvilMcpServer {
-    /// Creates a new `AnvilMcpServer` bound to `workspace_root`.
-    /// When `read_only` is `true`, mutating tools are physically excluded from the tool router.
+    /// Creates an `AnvilMcpServer` bound to `workspace_root`; `read_only` physically omits mutating tools.
     pub fn new(workspace_root: impl Into<PathBuf>, read_only: bool) -> Self {
         let tool_router = if read_only {
             Self::read_only_router()
@@ -51,7 +51,7 @@ impl AnvilMcpServer {
         self.read_only
     }
 
-    /// Runs the MCP server over standard input/output until the client closes the connection.
+    /// Runs the MCP server over stdio until the client disconnects.
     pub async fn serve_stdio(self) -> McpResult<()> {
         let running = self
             .serve(rmcp::transport::io::stdio())
@@ -64,16 +64,25 @@ impl AnvilMcpServer {
         Ok(())
     }
 
-    async fn run_blocking<T, F>(&self, f: F) -> Result<T, ErrorData>
+    async fn run_text<F>(&self, f: F) -> std::result::Result<CallToolResult, ErrorData>
     where
-        T: Send + 'static,
-        F: FnOnce(PathBuf) -> McpResult<T> + Send + 'static,
+        F: FnOnce(PathBuf) -> McpResult<String> + Send + 'static,
     {
         let root = (*self.workspace_root).clone();
-        let res = tokio::task::spawn_blocking(move || f(root))
+        let text = tokio::task::spawn_blocking(move || f(root))
             .await
-            .map_err(|e| ErrorData::from(McpServerError::Join(e)))?;
-        res.map_err(ErrorData::from)
+            .map_err(|e| ErrorData::from(McpServerError::Join(e)))?
+            .map_err(ErrorData::from)?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    async fn run_json<T, F>(&self, f: F) -> std::result::Result<CallToolResult, ErrorData>
+    where
+        T: Serialize,
+        F: FnOnce(PathBuf) -> McpResult<T> + Send + 'static,
+    {
+        self.run_text(move |root| Ok(serde_json::to_string_pretty(&f(root)?)?))
+            .await
     }
 }
 
@@ -87,17 +96,13 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<IntentListParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let out = self
-            .run_blocking(move |root| {
-                let status = params.status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
-                let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let store = IntentStore::open_readonly(root)?;
-                let tasks = store.list_tasks(ListTasksFilter { status, tier, mode })?;
-                Ok(serde_json::to_string_pretty(&tasks)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
+        self.run_json(move |root| {
+            let status = params.status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
+            let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
+            let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+            Ok(IntentStore::open_readonly(root)?.list_tasks(ListTasksFilter { status, tier, mode })?)
+        })
+        .await
     }
 
     #[tool(
@@ -108,13 +113,8 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<IntentGetCardParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let yaml = self
-            .run_blocking(move |root| {
-                let store = IntentStore::open_readonly(root)?;
-                Ok(store.get_card_yaml(&params.id)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(yaml)]))
+        self.run_text(move |root| Ok(IntentStore::open_readonly(root)?.get_card_yaml(&params.id)?))
+            .await
     }
 
     #[tool(
@@ -125,21 +125,19 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<CtxPackParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let xml = self
-            .run_blocking(move |root| {
-                let res = ctx_pack(
-                    root,
-                    PackOptions {
-                        scope_paths: params.scope_paths.unwrap_or_default(),
-                        target_files: params.target_files.unwrap_or_default(),
-                        include_private: params.include_private.unwrap_or(false),
-                        max_bytes: params.max_bytes,
-                    },
-                )?;
-                Ok(res.xml)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(xml)]))
+        self.run_text(move |root| {
+            Ok(ctx_pack(
+                root,
+                PackOptions {
+                    scope_paths: params.scope_paths.unwrap_or_default(),
+                    target_files: params.target_files.unwrap_or_default(),
+                    include_private: params.include_private.unwrap_or(false),
+                    max_bytes: params.max_bytes,
+                },
+            )?
+            .xml)
+        })
+        .await
     }
 
     #[tool(
@@ -162,13 +160,8 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<VerifyStatusParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let report = verify_status(root, params.task_id.as_deref())?;
-                Ok(serde_json::to_string_pretty(&report)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| Ok(verify_status(root, params.task_id.as_deref())?))
+            .await
     }
 
     #[tool(
@@ -179,17 +172,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<FindingListParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let findings = finding_list(
-                    root,
-                    params.task_id.as_deref(),
-                    params.open_only.unwrap_or(false),
-                )?;
-                Ok(serde_json::to_string_pretty(&findings)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| {
+            Ok(finding_list(root, params.task_id.as_deref(), params.open_only.unwrap_or(false))?)
+        })
+        .await
     }
 
     #[tool(
@@ -200,14 +186,8 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<PrBundleParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let bundle =
-                    pr_bundle(root, params.task_id.as_deref(), params.base_ref.as_deref())?;
-                Ok(serde_json::to_string_pretty(&bundle)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| Ok(pr_bundle(root, params.task_id.as_deref(), params.base_ref.as_deref())?))
+            .await
     }
 
     #[tool(
@@ -215,13 +195,7 @@ impl AnvilMcpServer {
         description = "Audit repository hygiene: AGENTS.md limits, CLAUDE.md symlink, flat .agents/rules/*.md triggers, skills, mcp_config.json, and absence of deprecated workflows or rotting plans."
     )]
     async fn doctor_check_tool(&self) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let report = doctor_check(root)?;
-                Ok(serde_json::to_string_pretty(&report)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| Ok(doctor_check(root)?)).await
     }
 }
 
@@ -235,28 +209,22 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<IntentCreateParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let store = IntentStore::open(root)?;
-                let task = store.create_task(CreateTaskInput {
-                    id: params.id,
-                    title: params.title,
-                    description: params.description.unwrap_or_default(),
-                    tier,
-                    mode,
-                    acceptance_criteria: params.acceptance_criteria.unwrap_or_default(),
-                    owned_paths: params.owned_paths.unwrap_or_default(),
-                })?;
-                let scale_route = route_task(task.tier, task.mode);
-                Ok(serde_json::to_string_pretty(&serde_json::json!({
-                    "task": task,
-                    "scale_route": scale_route,
-                }))?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| {
+            let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
+            let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+            let task = IntentStore::open(root)?.create_task(CreateTaskInput {
+                id: params.id,
+                title: params.title,
+                description: params.description.unwrap_or_default(),
+                tier,
+                mode,
+                acceptance_criteria: params.acceptance_criteria.unwrap_or_default(),
+                owned_paths: params.owned_paths.unwrap_or_default(),
+            })?;
+            let scale_route = route_task(task.tier, task.mode);
+            Ok(serde_json::json!({ "task": task, "scale_route": scale_route }))
+        })
+        .await
     }
 
     #[tool(
@@ -267,27 +235,23 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<IntentUpdateParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let status = params.status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
-                let store = IntentStore::open(root)?;
-                let updated = store.update_task(UpdateTaskInput {
-                    id: params.id,
-                    title: params.title,
-                    description: params.description,
-                    tier,
-                    mode,
-                    status,
-                    acceptance_criteria: params.acceptance_criteria,
-                    owned_paths: params.owned_paths,
-                    ..Default::default()
-                })?;
-                Ok(serde_json::to_string_pretty(&updated)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| {
+            let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
+            let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+            let status = params.status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
+            Ok(IntentStore::open(root)?.update_task(UpdateTaskInput {
+                id: params.id,
+                title: params.title,
+                description: params.description,
+                tier,
+                mode,
+                status,
+                acceptance_criteria: params.acceptance_criteria,
+                owned_paths: params.owned_paths,
+                ..Default::default()
+            })?)
+        })
+        .await
     }
 
     #[tool(
@@ -298,19 +262,16 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<WorktreeOpenParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let lease = worktree_open(
-                    root,
-                    &params.task_id,
-                    params.branch.as_deref(),
-                    params.owned_paths.unwrap_or_default(),
-                    params.base_ref.as_deref(),
-                )?;
-                Ok(serde_json::to_string_pretty(&lease)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| {
+            Ok(worktree_open(
+                root,
+                &params.task_id,
+                params.branch.as_deref(),
+                params.owned_paths.unwrap_or_default(),
+                params.base_ref.as_deref(),
+            )?)
+        })
+        .await
     }
 
     #[tool(
@@ -321,16 +282,11 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<WorktreeCloseParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                worktree_close(root, &params.task_id, params.delete_branch.unwrap_or(false))?;
-                Ok(serde_json::to_string_pretty(&serde_json::json!({
-                    "closed": true,
-                    "task_id": params.task_id,
-                }))?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| {
+            worktree_close(root, &params.task_id, params.delete_branch.unwrap_or(false))?;
+            Ok(serde_json::json!({ "closed": true, "task_id": params.task_id }))
+        })
+        .await
     }
 
     #[tool(
@@ -341,21 +297,18 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<VerifyParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let report = verify_run(
-                    root,
-                    VerifyOptions {
-                        task_id: params.task_id,
-                        package: params.package,
-                        base_ref: params.base_ref,
-                        scan_all_tests: params.scan_all_tests.unwrap_or(false),
-                    },
-                )?;
-                Ok(serde_json::to_string_pretty(&report)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| {
+            Ok(verify_run(
+                root,
+                VerifyOptions {
+                    task_id: params.task_id,
+                    package: params.package,
+                    base_ref: params.base_ref,
+                    scan_all_tests: params.scan_all_tests.unwrap_or(false),
+                },
+            )?)
+        })
+        .await
     }
 
     #[tool(
@@ -366,25 +319,22 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<FindingOpenParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let severity: FindingSeverity = params.severity.parse()?;
-                let finding = finding_open(
-                    root,
-                    OpenFindingInput {
-                        task_id: params.task_id,
-                        severity,
-                        file: params.file,
-                        line: params.line,
-                        mechanism: params.mechanism,
-                        repro_cmd: params.repro_cmd,
-                        reviewer_model: params.reviewer_model,
-                    },
-                )?;
-                Ok(serde_json::to_string_pretty(&finding)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| {
+            let severity: FindingSeverity = params.severity.parse()?;
+            Ok(finding_open(
+                root,
+                OpenFindingInput {
+                    task_id: params.task_id,
+                    severity,
+                    file: params.file,
+                    line: params.line,
+                    mechanism: params.mechanism,
+                    repro_cmd: params.repro_cmd,
+                    reviewer_model: params.reviewer_model,
+                },
+            )?)
+        })
+        .await
     }
 
     #[tool(
@@ -395,25 +345,22 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<FindingResolveParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        let json = self
-            .run_blocking(move |root| {
-                let status = params
-                    .status
-                    .as_deref()
-                    .map(str::parse::<FindingStatus>)
-                    .transpose()?
-                    .unwrap_or(FindingStatus::Resolved);
-                let finding = finding_resolve(
-                    root,
-                    &params.id,
-                    status,
-                    params.resolved_sha,
-                    params.resolution_note,
-                )?;
-                Ok(serde_json::to_string_pretty(&finding)?)
-            })
-            .await?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        self.run_json(move |root| {
+            let status = params
+                .status
+                .as_deref()
+                .map(str::parse::<FindingStatus>)
+                .transpose()?
+                .unwrap_or(FindingStatus::Resolved);
+            Ok(finding_resolve(
+                root,
+                &params.id,
+                status,
+                params.resolved_sha,
+                params.resolution_note,
+            )?)
+        })
+        .await
     }
 }
 

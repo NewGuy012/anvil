@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anvil_git::{current_head_sha, get_lease};
-use anvil_intent::{IntentStore, RecordVerifyRunInput, validate_task_id};
+use anvil_git::{current_head_sha, git_ls_files, resolve_task_root};
+use anvil_intent::{IntentStore, RecordVerifyRunInput, validate_task_id, write_atomic};
 use chrono::Utc;
 
 use crate::anti_tautology::lint_tests_in_diff;
@@ -49,38 +49,30 @@ fn compute_filtered_blake3(
     hasher.update(head_sha.as_bytes());
     hasher.update(b"\0");
 
-    let out = Command::new("git")
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-        .current_dir(target_root)
-        .output()?;
-
-    let mut rel_paths = Vec::new();
-    if out.status.success() {
-        for raw in out.stdout.split(|b| *b == 0) {
-            if raw.is_empty() {
-                continue;
-            }
-            let rel = String::from_utf8_lossy(raw).to_string();
-            if rel.starts_with(".anvil/") || rel.starts_with("target/") {
-                continue;
-            }
-            if ignore_cargo_lock && rel == "Cargo.lock" {
-                continue;
-            }
-            rel_paths.push(rel);
+    for rel in git_ls_files(target_root, false)? {
+        if rel.starts_with(".anvil/") || rel.starts_with("target/") {
+            continue;
         }
-    }
-    rel_paths.sort();
-
-    for rel in rel_paths {
+        if ignore_cargo_lock && rel == "Cargo.lock" {
+            continue;
+        }
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
         let full = target_root.join(&rel);
-        if full.is_file() {
-            let bytes = fs::read(&full)?;
-            hasher.update(&bytes);
-        } else {
-            hasher.update(b"<deleted>");
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hasher.update(b"<symlink>");
+                hasher.update(fs::read_link(&full)?.to_string_lossy().as_bytes());
+            }
+            Ok(meta) if meta.is_file() => {
+                hasher.update(&fs::read(&full)?);
+            }
+            Ok(_) => {
+                hasher.update(b"<nonfile>");
+            }
+            Err(_) => {
+                hasher.update(b"<deleted>");
+            }
         }
         hasher.update(b"\0");
     }
@@ -100,13 +92,7 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
     if let Some(ref base) = opts.base_ref {
         validate_cli_token("base_ref", base)?;
     }
-    let target_root = match opts.task_id.as_deref() {
-        Some(tid) => match get_lease(workspace_root, tid) {
-            Ok(lease) if lease.worktree_path.exists() => lease.worktree_path,
-            _ => workspace_root.to_path_buf(),
-        },
-        None => workspace_root.to_path_buf(),
-    };
+    let target_root = resolve_task_root(workspace_root, opts.task_id.as_deref());
 
     let head_sha = current_head_sha(&target_root)?;
     let source_before = compute_filtered_blake3(&target_root, &head_sha, true)?;
@@ -118,50 +104,25 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
 
     let mut raw_diagnostics = Vec::new();
 
-    // 1. cargo check
-    let mut check_args = vec!["check".to_string()];
-    if let Some(ref pkg) = opts.package {
-        check_args.push("-p".to_string());
-        check_args.push(pkg.clone());
-    } else {
-        check_args.push("--workspace".to_string());
-        check_args.push("--all-targets".to_string());
-    }
-    let (check_ok, check_diag) = run_cargo_command(&target_root, &check_args)?;
+    let check_args = cargo_args("check", opts.package.as_deref(), opts.package.is_none());
+    let (check_ok, _, check_diag) = run_cargo(&target_root, &check_args, true)?;
     raw_diagnostics.extend(check_diag);
 
-    // 2. cargo clippy -- -D warnings
-    let mut clippy_args = vec!["clippy".to_string()];
-    if let Some(ref pkg) = opts.package {
-        clippy_args.push("-p".to_string());
-        clippy_args.push(pkg.clone());
-        clippy_args.push("--all-targets".to_string());
-    } else {
-        clippy_args.push("--workspace".to_string());
-        clippy_args.push("--all-targets".to_string());
-    }
-    clippy_args.extend(["--".to_string(), "-D".to_string(), "warnings".to_string()]);
-    let (clippy_ok, clippy_diag) = run_cargo_command(&target_root, &clippy_args)?;
+    let mut clippy_args = cargo_args("clippy", opts.package.as_deref(), true);
+    clippy_args.extend(["--".into(), "-D".into(), "warnings".into()]);
+    let (clippy_ok, _, clippy_diag) = run_cargo(&target_root, &clippy_args, true)?;
     raw_diagnostics.extend(clippy_diag);
 
-    // 3. AST anti-tautology test linter
     let lint_violations =
         lint_tests_in_diff(&target_root, opts.base_ref.as_deref(), opts.scan_all_tests)?;
     let anti_tautology_ok = lint_violations.is_empty();
 
-    // 4. cargo test
-    let mut test_args = vec!["test".to_string()];
-    if let Some(ref pkg) = opts.package {
-        test_args.push("-p".to_string());
-        test_args.push(pkg.clone());
-    } else {
-        test_args.push("--workspace".to_string());
-    }
-    let (test_ok, test_stdout, test_stderr_diag) = run_cargo_test(&target_root, &test_args)?;
-    raw_diagnostics.extend(test_stderr_diag);
+    let test_args = cargo_args("test", opts.package.as_deref(), false);
+    let (test_ok, test_output, test_diag) = run_cargo(&target_root, &test_args, false)?;
+    raw_diagnostics.extend(test_diag);
 
     let (tests_passed, tests_failed, tests_ignored, failing_tests) =
-        parse_test_output(&test_stdout);
+        parse_test_output(&test_output);
     let diagnostics = deduplicate_diagnostics(raw_diagnostics);
 
     // Re-check source digest after run to guarantee no mid-run source mutation invalidates the stamp.
@@ -251,13 +212,15 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         blocker,
     };
 
-    // Persist report JSON.
-    let vdir = verify_dir(workspace_root);
-    fs::create_dir_all(&vdir)?;
+    // Persist report JSON atomically.
     let report_json = serde_json::to_string_pretty(&report)?;
-    fs::write(report_path_for(workspace_root, None), &report_json)?;
+    write_atomic(&report_path_for(workspace_root, None), report_json.as_bytes(), false)?;
     if let Some(ref tid) = opts.task_id {
-        fs::write(report_path_for(workspace_root, Some(tid)), &report_json)?;
+        write_atomic(
+            &report_path_for(workspace_root, Some(tid)),
+            report_json.as_bytes(),
+            false,
+        )?;
     }
 
     // Record metrics into IntentStore.
@@ -299,13 +262,7 @@ pub fn verify_status(
         None => report_path_for(workspace_root, None),
     };
 
-    let target_root = match task_id {
-        Some(tid) => match get_lease(workspace_root, tid) {
-            Ok(lease) if lease.worktree_path.exists() => lease.worktree_path,
-            _ => workspace_root.to_path_buf(),
-        },
-        None => workspace_root.to_path_buf(),
-    };
+    let target_root = resolve_task_root(workspace_root, task_id);
     let current_head = current_head_sha(&target_root)?;
     let current_tree = compute_tree_blake3(&target_root, &current_head)?;
 
@@ -387,33 +344,30 @@ pub fn verify_status(
     Ok(report)
 }
 
-fn run_cargo_command(cwd: &Path, args: &[String]) -> Result<(bool, Vec<String>)> {
-    let out = Command::new("cargo")
-        .args(args)
-        .env("CARGO_TERM_COLOR", "never")
-        .current_dir(cwd)
-        .output()?;
-    let ok = out.status.success();
-    let combined = format!(
-        "{}\n{}",
-        strip_ansi(&out.stdout),
-        strip_ansi(&out.stderr)
-    );
-    let diags = extract_diagnostic_blocks(&combined);
-    Ok((ok, diags))
+fn cargo_args(subcmd: &str, package: Option<&str>, all_targets: bool) -> Vec<String> {
+    let mut args = vec![subcmd.to_string()];
+    if let Some(pkg) = package {
+        args.extend(["-p".into(), pkg.into()]);
+    } else {
+        args.push("--workspace".into());
+    }
+    if all_targets {
+        args.push("--all-targets".into());
+    }
+    args
 }
 
-fn run_cargo_test(cwd: &Path, args: &[String]) -> Result<(bool, String, Vec<String>)> {
+fn run_cargo(cwd: &Path, args: &[String], diags_from_combined: bool) -> Result<(bool, String, Vec<String>)> {
     let out = Command::new("cargo")
         .args(args)
         .env("CARGO_TERM_COLOR", "never")
         .current_dir(cwd)
         .output()?;
-    let ok = out.status.success();
     let stdout = strip_ansi(&out.stdout);
     let stderr = strip_ansi(&out.stderr);
-    let diags = extract_diagnostic_blocks(&stderr);
-    Ok((ok, format!("{stdout}\n{stderr}"), diags))
+    let combined = format!("{stdout}\n{stderr}");
+    let diags = extract_diagnostic_blocks(if diags_from_combined { &combined } else { &stderr });
+    Ok((out.status.success(), combined, diags))
 }
 
 fn strip_ansi(bytes: &[u8]) -> String {

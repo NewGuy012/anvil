@@ -24,7 +24,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
     while !app.should_quit {
         app.poll_background();
         if last_refresh.elapsed() >= Duration::from_secs(2) {
-            let _ = app.refresh();
+            let _ = app.refresh_fast();
             last_refresh = std::time::Instant::now();
         }
 
@@ -122,34 +122,13 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.modal = ModalState::Help,
-        KeyCode::Char('1') => {
-            app.tab = Tab::Overview;
-            app.detail_scroll = 0;
-        }
-        KeyCode::Char('2') => {
-            app.tab = Tab::Worktrees;
-            app.detail_scroll = 0;
-        }
-        KeyCode::Char('3') => {
-            app.tab = Tab::Verify;
-            app.detail_scroll = 0;
-        }
-        KeyCode::Char('4') => {
-            app.tab = Tab::Findings;
-            app.detail_scroll = 0;
-        }
-        KeyCode::Char('5') => {
-            app.tab = Tab::DoctorPr;
-            app.detail_scroll = 0;
-        }
-        KeyCode::Tab => {
-            app.tab = app.tab.next();
-            app.detail_scroll = 0;
-        }
-        KeyCode::BackTab => {
-            app.tab = app.tab.prev();
-            app.detail_scroll = 0;
-        }
+        KeyCode::Char('1') => switch_tab(app, Tab::Overview),
+        KeyCode::Char('2') => switch_tab(app, Tab::Worktrees),
+        KeyCode::Char('3') => switch_tab(app, Tab::Verify),
+        KeyCode::Char('4') => switch_tab(app, Tab::Findings),
+        KeyCode::Char('5') => switch_tab(app, Tab::DoctorPr),
+        KeyCode::Tab => switch_tab(app, app.tab.next()),
+        KeyCode::BackTab => switch_tab(app, app.tab.prev()),
         KeyCode::Char('j') | KeyCode::Down => app.move_selection_down(),
         KeyCode::Char('k') | KeyCode::Up => app.move_selection_up(),
         KeyCode::PageDown | KeyCode::Char('J') => {
@@ -176,5 +155,14 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
         KeyCode::Char('W') => app.resolve_selected_finding(FindingStatus::WontFix),
         KeyCode::Char('o') => app.issue_git_override(),
         _ => {}
+    }
+}
+
+fn switch_tab(app: &mut App, tab: Tab) {
+    app.tab = tab;
+    app.detail_scroll = 0;
+    if tab == Tab::DoctorPr {
+        let tid = app.selected_task_ref().map(|t| t.id.clone());
+        app.refresh_heavy(tid.as_deref());
     }
 }

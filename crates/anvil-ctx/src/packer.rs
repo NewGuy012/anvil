@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::error::{CtxError, Result};
-use crate::fence::xml_escape_text;
+use crate::fence::{xml_escape_attr, xml_escape_text};
 
 /// Options controlling AST context packing.
 #[derive(Debug, Clone, Default)]
@@ -56,6 +56,7 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
     let mut raw_bytes = 0usize;
     let mut symbol_entries = Vec::new();
     let mut target_entries = Vec::new();
+    let files_scanned = files.len();
 
     for (rel_path, abs_path) in files {
         let source = fs::read_to_string(&abs_path)?;
@@ -73,7 +74,6 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
         }
     }
 
-    let files_scanned = symbol_entries.len().max(target_entries.len());
     let targeted_files = target_entries.len();
 
     let mut xml = String::new();
@@ -128,10 +128,12 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
     if let Some(limit) = opts.max_bytes
         && xml.len() > limit
     {
-        let keep = limit.saturating_sub(64);
-        let boundary = floor_char_boundary(&xml, keep);
-        xml.truncate(boundary);
-        xml.push_str("\n  <!-- truncated at max_bytes -->\n</anvil_context>\n");
+        const SUFFIX: &str = "\n  <!-- truncated at max_bytes -->\n</anvil_context>\n";
+        let keep = limit.saturating_sub(SUFFIX.len());
+        xml.truncate(xml.floor_char_boundary(keep));
+        if limit >= SUFFIX.len() {
+            xml.push_str(SUFFIX);
+        }
     }
 
     let packed_bytes = xml.len();
@@ -153,14 +155,6 @@ fn compute_reduction(raw_bytes: usize, packed_bytes: usize) -> f64 {
     } else {
         ((raw_bytes as f64 - packed_bytes as f64) / raw_bytes as f64) * 100.0
     }
-}
-
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
 }
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet> {
@@ -265,7 +259,7 @@ fn collect_module_items(
     for node in children {
         let kind = node.kind();
         if kind == "attribute_item" {
-            let txt = node_text(node, bytes);
+            let txt = node.utf8_text(bytes).unwrap_or("");
             if txt.contains("cfg(test)") {
                 skip_cfg_test = true;
             }
@@ -281,19 +275,15 @@ fn collect_module_items(
         }
 
         match kind {
-            "struct_item" | "enum_item" | "union_item" => {
+            "struct_item" | "enum_item" | "union_item" | "type_item" | "const_item"
+            | "static_item" => {
                 if include_private || has_visibility(node) {
-                    out.push(node_text(node, bytes).trim().to_string());
-                }
-            }
-            "type_item" | "const_item" | "static_item" => {
-                if include_private || has_visibility(node) {
-                    out.push(node_text(node, bytes).trim().to_string());
+                    out.push(node.utf8_text(bytes).unwrap_or("").trim().to_string());
                 }
             }
             "use_declaration" => {
                 if has_visibility(node) {
-                    out.push(node_text(node, bytes).trim().to_string());
+                    out.push(node.utf8_text(bytes).unwrap_or("").trim().to_string());
                 }
             }
             "function_item" => {
@@ -324,7 +314,7 @@ fn collect_module_items(
                         out.push(format!("{header_str} {{\n  {body_text}\n}}"));
                     }
                 } else {
-                    out.push(node_text(node, bytes).trim().to_string());
+                    out.push(node.utf8_text(bytes).unwrap_or("").trim().to_string());
                 }
             }
             _ => {}
@@ -343,13 +333,13 @@ fn extract_fn_signature(node: Node<'_>, bytes: &[u8]) -> String {
         let sig = bytes[node.start_byte()..body.start_byte()].trim_ascii();
         format!("{};", String::from_utf8_lossy(sig))
     } else {
-        node_text(node, bytes).trim().to_string()
+        node.utf8_text(bytes).unwrap_or("").trim().to_string()
     }
 }
 
 fn extract_trait_summary(node: Node<'_>, bytes: &[u8]) -> String {
     let Some(body) = node.child_by_field_name("body") else {
-        return node_text(node, bytes).trim().to_string();
+        return node.utf8_text(bytes).unwrap_or("").trim().to_string();
     };
     let header = String::from_utf8_lossy(bytes[node.start_byte()..body.start_byte()].trim_ascii());
     let mut members = Vec::new();
@@ -357,7 +347,7 @@ fn extract_trait_summary(node: Node<'_>, bytes: &[u8]) -> String {
     for child in body.children(&mut cursor) {
         match child.kind() {
             "function_signature_item" | "type_item" | "const_item" => {
-                members.push(format!("    {}", node_text(child, bytes).trim()));
+                members.push(format!("    {}", child.utf8_text(bytes).unwrap_or("").trim()));
             }
             "function_item" => {
                 members.push(format!("    {}", extract_fn_signature(child, bytes)));
@@ -389,7 +379,7 @@ fn extract_impl_summary(node: Node<'_>, bytes: &[u8], include_private: bool) -> 
             "type_item" | "const_item"
                 if (is_trait_impl || include_private || has_visibility(child)) =>
             {
-                members.push(format!("    {}", node_text(child, bytes).trim()));
+                members.push(format!("    {}", child.utf8_text(bytes).unwrap_or("").trim()));
             }
             _ => {}
         }
@@ -402,14 +392,4 @@ fn extract_impl_summary(node: Node<'_>, bytes: &[u8], include_private: bool) -> 
     } else {
         Some(format!("{header} {{\n{}\n}}", members.join("\n")))
     }
-}
-
-fn node_text<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {
-    std::str::from_utf8(&bytes[node.start_byte()..node.end_byte()]).unwrap_or("")
-}
-
-fn xml_escape_attr(s: &str) -> String {
-    xml_escape_text(s)
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }

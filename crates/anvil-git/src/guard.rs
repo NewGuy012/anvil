@@ -1,8 +1,8 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anvil_intent::write_atomic;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +76,7 @@ pub fn issue_override_token(workspace_root: impl AsRef<Path>, ttl_secs: u64) -> 
         expires_at,
     };
     let json = serde_json::to_string_pretty(&record)?;
-    write_secret_file(&override_token_path(workspace_root), json.as_bytes())?;
+    write_atomic(&override_token_path(workspace_root), json.as_bytes(), true)?;
     Ok(record)
 }
 
@@ -98,24 +98,6 @@ fn random_hex(bytes_len: usize) -> Result<String> {
         }
     }
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn write_secret_file(target: &Path, contents: &[u8]) -> Result<()> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".override_token.{}.tmp", random_hex(6)?));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, target)?;
-    Ok(())
 }
 
 /// Returns the currently valid override token for `workspace_root`, if any.

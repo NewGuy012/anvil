@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
 pub struct IntentListParams {
     /// Optional status filter: open, in_progress, blocked, in_review, done, cancelled.
     pub status: Option<String>,
@@ -11,13 +11,13 @@ pub struct IntentListParams {
     pub mode: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct IntentGetCardParams {
     /// Task ID (e.g. ANV-1).
     pub id: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct IntentCreateParams {
     /// Optional custom slug ID.
     pub id: Option<String>,
@@ -35,7 +35,7 @@ pub struct IntentCreateParams {
     pub owned_paths: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct IntentUpdateParams {
     /// Task ID to update.
     pub id: String,
@@ -48,7 +48,7 @@ pub struct IntentUpdateParams {
     pub owned_paths: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct WorktreeOpenParams {
     /// Task ID to bind this isolated Git worktree to.
     pub task_id: String,
@@ -60,13 +60,13 @@ pub struct WorktreeOpenParams {
     pub base_ref: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct WorktreeCloseParams {
     pub task_id: String,
     pub delete_branch: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
 pub struct CtxPackParams {
     /// Scoped subdirectories or globs relative to workspace root.
     pub scope_paths: Option<Vec<String>>,
@@ -78,7 +78,7 @@ pub struct CtxPackParams {
     pub max_bytes: Option<usize>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CtxFenceParams {
     /// Origin label (e.g. github_issue, ci_log, user_paste).
     pub source: String,
@@ -88,7 +88,7 @@ pub struct CtxFenceParams {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
 pub struct VerifyParams {
     /// Optional task ID (verifies the task's worktree if open and records per-task stats).
     pub task_id: Option<String>,
@@ -100,12 +100,12 @@ pub struct VerifyParams {
     pub scan_all_tests: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
 pub struct VerifyStatusParams {
     pub task_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct FindingOpenParams {
     pub task_id: Option<String>,
     /// Severity: critical, high, medium, low, info.
@@ -122,13 +122,13 @@ pub struct FindingOpenParams {
     pub reviewer_model: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
 pub struct FindingListParams {
     pub task_id: Option<String>,
     pub open_only: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct FindingResolveParams {
     pub id: String,
     /// Resolution status: resolved (default) or wont_fix.
@@ -138,7 +138,7 @@ pub struct FindingResolveParams {
     pub resolution_note: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Deserialize, JsonSchema, Default)]
 pub struct PrBundleParams {
     pub task_id: Option<String>,
     pub base_ref: Option<String>,

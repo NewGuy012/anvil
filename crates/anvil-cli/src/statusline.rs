@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use anvil_git::git_status_snapshot;
-use anvil_intent::{IntentStore, ListTasksFilter, TaskStatus};
-use anvil_review::finding_list;
+use anvil_intent::IntentStore;
 use anvil_verify::{StampStatus, verify_status};
 use serde::Deserialize;
 
@@ -43,18 +42,12 @@ pub fn render_statusline_from_str(
 
     let workspace = resolve_workspace(cli_workspace, &session);
     let store = IntentStore::open_readonly(&workspace)?;
-    let tasks = store.list_tasks(ListTasksFilter::default())?;
 
     let target_task_id = explicit_task.map(str::to_string).or(session.task_id);
-    let active_task = if let Some(ref tid) = target_task_id {
-        tasks.iter().find(|t| &t.id == tid).cloned()
-    } else {
-        tasks
-            .iter()
-            .find(|t| matches!(t.status, TaskStatus::InProgress | TaskStatus::InReview))
-            .cloned()
-            .or_else(|| tasks.into_iter().next())
-    };
+    let active_task = store
+        .resolve_active_task(target_task_id.as_deref())
+        .ok()
+        .flatten();
 
     let (task_label, tier_label, worktree_label, task_id_opt) = match active_task {
         Some(t) => {
@@ -105,7 +98,8 @@ pub fn render_statusline_from_str(
         _ => format!("dirty ({head_short})"),
     };
 
-    let open_findings = finding_list(&workspace, task_id_opt.as_deref(), true)
+    let open_findings = store
+        .list_findings(task_id_opt.as_deref(), true)
         .map(|f| f.len())
         .unwrap_or(0);
 

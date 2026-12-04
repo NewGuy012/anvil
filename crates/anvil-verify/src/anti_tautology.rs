@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 
-use anvil_git::default_base_ref;
+use anvil_git::{default_base_ref, git_ls_files};
 use tree_sitter::{Node, Parser};
 
 use crate::error::{Result, VerifyError};
@@ -16,7 +17,7 @@ pub fn lint_tests_in_diff(
     scan_all: bool,
 ) -> Result<Vec<TestLintViolation>> {
     let changed_ranges = if scan_all {
-        collect_all_rust_files(repo_root)?
+        rust_paths_map(&git_ls_files(repo_root, false)?)
     } else {
         collect_diff_line_ranges(repo_root, base_ref)?
     };
@@ -94,7 +95,6 @@ pub fn lint_tests_in_diff(
     Ok(violations)
 }
 
-#[derive(Debug)]
 struct TestFnInfo<'a> {
     name: String,
     start_line: usize,
@@ -103,24 +103,14 @@ struct TestFnInfo<'a> {
     node: Node<'a>,
 }
 
-fn collect_all_rust_files(repo_root: &Path) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
-    let out = Command::new("git")
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-        .current_dir(repo_root)
-        .output()?;
+fn rust_paths_map(paths: &[String]) -> BTreeMap<String, Vec<(usize, usize)>> {
     let mut map = BTreeMap::new();
-    if out.status.success() {
-        for raw in out.stdout.split(|b| *b == 0) {
-            if raw.is_empty() {
-                continue;
-            }
-            let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-            if rel.ends_with(".rs") && !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
-                map.insert(rel, vec![(1, usize::MAX)]);
-            }
+    for rel in paths {
+        if rel.ends_with(".rs") && !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
+            map.insert(rel.clone(), vec![(1, usize::MAX)]);
         }
     }
-    Ok(map)
+    map
 }
 
 fn collect_diff_line_ranges(
@@ -128,7 +118,10 @@ fn collect_diff_line_ranges(
     base_ref: Option<&str>,
 ) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
     if let Some(r) = base_ref
-        && (r.is_empty() || r.starts_with('-') || r.contains('\0') || r.chars().any(char::is_whitespace))
+        && (r.is_empty()
+            || r.starts_with('-')
+            || r.contains('\0')
+            || r.chars().any(char::is_whitespace))
     {
         return Err(VerifyError::Command(format!("invalid base_ref `{r}`")));
     }
@@ -163,20 +156,9 @@ fn collect_diff_line_ranges(
         }
     }
 
-    // Also include untracked `.rs` files in the working tree.
-    let untracked = Command::new("git")
-        .args(["ls-files", "-z", "--others", "--exclude-standard"])
-        .current_dir(repo_root)
-        .output()?;
-    if untracked.status.success() {
-        for raw in untracked.stdout.split(|b| *b == 0) {
-            if raw.is_empty() {
-                continue;
-            }
-            let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-            if rel.ends_with(".rs") && !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
-                ranges.entry(rel).or_default().push((1, usize::MAX));
-            }
+    for rel in git_ls_files(repo_root, true)? {
+        if rel.ends_with(".rs") && !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
+            ranges.entry(rel).or_default().push((1, usize::MAX));
         }
     }
 
@@ -187,12 +169,8 @@ fn parse_unified_diff_ranges(diff_text: &str, out: &mut BTreeMap<String, Vec<(us
     let mut current_file: Option<String> = None;
     for line in diff_text.lines() {
         if let Some(rest) = line.strip_prefix("+++ b/") {
-            let clean = rest.trim().to_string();
-            if clean.ends_with(".rs") {
-                current_file = Some(clean);
-            } else {
-                current_file = None;
-            }
+            let clean = rest.trim();
+            current_file = clean.ends_with(".rs").then(|| clean.to_string());
             continue;
         }
         if line.starts_with("+++ /dev/null") {
@@ -202,19 +180,35 @@ fn parse_unified_diff_ranges(diff_text: &str, out: &mut BTreeMap<String, Vec<(us
         if let (Some(file), Some(rest)) = (&current_file, line.strip_prefix("@@ "))
             && let Some(plus_idx) = rest.find('+')
         {
-            let after_plus = &rest[plus_idx + 1..];
-            let range_part = after_plus.split(' ').next().unwrap_or("");
-            let (start_str, count_str) = range_part
-                .split_once(',')
-                .unwrap_or((range_part, "1"));
+            let range_part = rest[plus_idx + 1..].split(' ').next().unwrap_or("");
+            let (start_str, count_str) = range_part.split_once(',').unwrap_or((range_part, "1"));
             if let (Ok(start), Ok(count)) = (start_str.parse::<usize>(), count_str.parse::<usize>())
                 && count > 0
             {
-                let end = start + count - 1;
-                out.entry(file.clone()).or_default().push((start, end));
+                out.entry(file.clone())
+                    .or_default()
+                    .push((start, start + count - 1));
             }
         }
     }
+}
+
+fn visit_ast<'a, R>(root: Node<'a>, mut f: impl FnMut(Node<'a>) -> ControlFlow<R>) -> Option<R> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let ControlFlow::Break(res) = f(node) {
+            return Some(res);
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+fn txt<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {
+    node.utf8_text(bytes).unwrap_or("")
 }
 
 fn collect_test_functions<'a>(root: Node<'a>, bytes: &[u8]) -> Vec<TestFnInfo<'a>> {
@@ -231,7 +225,7 @@ fn walk_for_tests<'a>(parent: Node<'a>, bytes: &[u8], out: &mut Vec<TestFnInfo<'
     for node in children {
         let kind = node.kind();
         if kind == "attribute_item" {
-            pending_attrs.push(node_text(node, bytes).to_string());
+            pending_attrs.push(txt(node, bytes).to_string());
             continue;
         }
         if kind == "line_comment" || kind == "block_comment" {
@@ -239,14 +233,11 @@ fn walk_for_tests<'a>(parent: Node<'a>, bytes: &[u8], out: &mut Vec<TestFnInfo<'
         }
 
         if kind == "function_item" {
-            let is_test = pending_attrs.iter().any(|a| is_test_attribute(a));
-            if is_test {
-                let has_should_panic = pending_attrs
-                    .iter()
-                    .any(|a| a.contains("should_panic"));
+            if pending_attrs.iter().any(|a| is_test_attribute(a)) {
+                let has_should_panic = pending_attrs.iter().any(|a| a.contains("should_panic"));
                 let name = node
                     .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes).to_string())
+                    .map(|n| txt(n, bytes).to_string())
                     .unwrap_or_else(|| "<anonymous>".to_string());
                 out.push(TestFnInfo {
                     name,
@@ -257,7 +248,6 @@ fn walk_for_tests<'a>(parent: Node<'a>, bytes: &[u8], out: &mut Vec<TestFnInfo<'
                 });
             }
             pending_attrs.clear();
-            // Still check nested functions inside a function body.
             if let Some(body) = node.child_by_field_name("body") {
                 walk_for_tests(body, bytes, out);
             }
@@ -288,19 +278,15 @@ fn is_test_attribute(attr: &str) -> bool {
 
 fn collect_asserting_helpers(root: Node<'_>, bytes: &[u8]) -> HashSet<String> {
     let mut helpers = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    visit_ast(root, |node| {
         if node.kind() == "function_item"
             && let Some(name_node) = node.child_by_field_name("name")
             && contains_direct_assertion_macro(node, bytes)
         {
-            helpers.insert(node_text(name_node, bytes).to_string());
+            helpers.insert(txt(name_node, bytes).to_string());
         }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
+        ControlFlow::<()>::Continue(())
+    });
     helpers
 }
 
@@ -308,32 +294,27 @@ fn has_assertion(fn_node: Node<'_>, bytes: &[u8], helpers: &HashSet<String>) -> 
     if contains_direct_assertion_macro(fn_node, bytes) {
         return true;
     }
-    let mut stack = vec![fn_node];
-    while let Some(node) = stack.pop() {
+    visit_ast(fn_node, |node| {
         if node.kind() == "call_expression"
             && let Some(func) = node.child_by_field_name("function")
         {
-            let callee = node_text(func, bytes);
+            let callee = txt(func, bytes);
             let tail = callee.rsplit("::").next().unwrap_or(callee);
             if helpers.contains(tail) {
-                return true;
+                return ControlFlow::Break(());
             }
         }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
+        ControlFlow::Continue(())
+    })
+    .is_some()
 }
 
 fn contains_direct_assertion_macro(node: Node<'_>, bytes: &[u8]) -> bool {
-    let mut stack = vec![node];
-    while let Some(cur) = stack.pop() {
+    visit_ast(node, |cur| {
         if cur.kind() == "macro_invocation"
             && let Some(mac) = cur.child_by_field_name("macro")
         {
-            let name = node_text(mac, bytes).trim();
+            let name = txt(mac, bytes).trim();
             let tail = name.rsplit("::").next().unwrap_or(name);
             if matches!(
                 tail,
@@ -347,58 +328,46 @@ fn contains_direct_assertion_macro(node: Node<'_>, bytes: &[u8]) -> bool {
                     | "panic"
                     | "unreachable"
             ) {
-                return true;
+                return ControlFlow::Break(());
             }
         }
-        let mut cursor = cur.walk();
-        for child in cur.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
+        ControlFlow::Continue(())
+    })
+    .is_some()
 }
 
 fn detect_source_file_read(fn_node: Node<'_>, bytes: &[u8]) -> Option<String> {
-    let mut stack = vec![fn_node];
-    while let Some(node) = stack.pop() {
+    visit_ast(fn_node, |node| {
         if node.kind() == "macro_invocation"
             && let Some(mac) = node.child_by_field_name("macro")
         {
-            let mac_name = node_text(mac, bytes).trim();
+            let mac_name = txt(mac, bytes).trim();
             let tail = mac_name.rsplit("::").next().unwrap_or(mac_name);
             if matches!(tail, "include_str" | "include_bytes") {
-                let full = node_text(node, bytes);
+                let full = txt(node, bytes);
                 if looks_like_source_path(full) {
-                    return Some(format!(
+                    return ControlFlow::Break(format!(
                         "test embeds project source file via `{mac_name}!`: {full}"
                     ));
                 }
             }
         }
-
         if node.kind() == "call_expression"
             && let Some(func) = node.child_by_field_name("function")
         {
-            let callee = node_text(func, bytes);
-            if callee.ends_with("read_to_string")
+            let callee = txt(func, bytes);
+            if (callee.ends_with("read_to_string")
                 || callee.ends_with("fs::read")
-                || callee.ends_with("File::open")
+                || callee.ends_with("File::open"))
+                && looks_like_source_path(txt(node, bytes))
             {
-                let full_call = node_text(node, bytes);
-                if looks_like_source_path(full_call) {
-                    return Some(format!(
-                        "test reads project source file at runtime via `{callee}`"
-                    ));
-                }
+                return ControlFlow::Break(format!(
+                    "test reads project source file at runtime via `{callee}`"
+                ));
             }
         }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    None
+        ControlFlow::Continue(())
+    })
 }
 
 fn looks_like_source_path(snippet: &str) -> bool {
@@ -413,12 +382,11 @@ fn looks_like_source_path(snippet: &str) -> bool {
 
 fn collect_file_mock_symbols(root: Node<'_>, bytes: &[u8]) -> HashSet<String> {
     let mut mocks = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    visit_ast(root, |node| {
         match node.kind() {
             "struct_item" | "enum_item" | "function_item" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = node_text(name_node, bytes);
+                    let name = txt(name_node, bytes);
                     if is_mock_identifier(name) {
                         mocks.insert(name.to_string());
                     }
@@ -426,7 +394,7 @@ fn collect_file_mock_symbols(root: Node<'_>, bytes: &[u8]) -> HashSet<String> {
             }
             "macro_invocation" => {
                 if let Some(mac) = node.child_by_field_name("macro") {
-                    let mac_name = node_text(mac, bytes);
+                    let mac_name = txt(mac, bytes);
                     if mac_name.contains("mock") {
                         mocks.insert(mac_name.to_string());
                     }
@@ -434,11 +402,8 @@ fn collect_file_mock_symbols(root: Node<'_>, bytes: &[u8]) -> HashSet<String> {
             }
             _ => {}
         }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
+        ControlFlow::<()>::Continue(())
+    });
     mocks
 }
 
@@ -449,24 +414,21 @@ fn detect_mock_under_test(
     file_mocks: &HashSet<String>,
 ) -> Option<String> {
     let test_stem = normalize_subject(test_name);
-
-    // Collect local mock definitions and identifier references inside the test function.
     let mut local_mocks = collect_file_mock_symbols(fn_node, bytes);
     local_mocks.extend(file_mocks.iter().cloned());
 
     let mut used_mocks = Vec::new();
-    let mut stack = vec![fn_node];
-    while let Some(node) = stack.pop() {
+    visit_ast(fn_node, |node| {
         match node.kind() {
             "identifier" | "type_identifier" => {
-                let ident = node_text(node, bytes);
+                let ident = txt(node, bytes);
                 if local_mocks.contains(ident) || is_mock_identifier(ident) {
                     used_mocks.push(ident.to_string());
                 }
             }
             "macro_invocation" => {
                 if let Some(mac) = node.child_by_field_name("macro") {
-                    let mac_name = node_text(mac, bytes);
+                    let mac_name = txt(mac, bytes);
                     if mac_name.contains("mock") {
                         used_mocks.push(mac_name.to_string());
                     }
@@ -474,25 +436,16 @@ fn detect_mock_under_test(
             }
             _ => {}
         }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
+        ControlFlow::<()>::Continue(())
+    });
 
-    for mock in used_mocks {
+    used_mocks.into_iter().find_map(|mock| {
         let mock_stem = normalize_subject(&mock);
-        if !mock_stem.is_empty()
+        (!mock_stem.is_empty()
             && !test_stem.is_empty()
-            && (test_stem.contains(&mock_stem) || mock_stem.contains(&test_stem))
-        {
-            return Some(format!(
-                "test `{test_name}` mocks the symbol under test via `{mock}`"
-            ));
-        }
-    }
-
-    None
+            && (test_stem.contains(&mock_stem) || mock_stem.contains(&test_stem)))
+        .then(|| format!("test `{test_name}` mocks the symbol under test via `{mock}`"))
+    })
 }
 
 fn is_mock_identifier(name: &str) -> bool {
@@ -520,8 +473,4 @@ fn normalize_subject(name: &str) -> String {
         }
     }
     s.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
-}
-
-fn node_text<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {
-    std::str::from_utf8(&bytes[node.start_byte()..node.end_byte()]).unwrap_or("")
 }

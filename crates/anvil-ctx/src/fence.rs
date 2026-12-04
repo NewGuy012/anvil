@@ -42,7 +42,7 @@ pub fn xml_escape_text(input: &str) -> String {
     out
 }
 
-fn xml_escape_attr(input: &str) -> String {
+pub(crate) fn xml_escape_attr(input: &str) -> String {
     xml_escape_text(input)
         .replace('"', "&quot;")
         .replace('\'', "&apos;")

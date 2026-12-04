@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use anvil_git::{compute_diff, default_base_ref, get_lease};
-use anvil_intent::{IntentStore, ListTasksFilter, Task, TaskStatus};
+use anvil_git::{compute_diff, default_base_ref, resolve_task_root};
+use anvil_intent::{FindingStatus, IntentStore, Task};
 use anvil_verify::{StampStatus, verify_status};
 use serde::{Deserialize, Serialize};
 
@@ -33,14 +33,8 @@ pub fn pr_bundle(
     let root = workspace_root.as_ref();
     let store = IntentStore::open_readonly(root)?;
 
-    let task = resolve_task(&store, task_id)?;
-    let target_root = match task.as_ref() {
-        Some(t) => match get_lease(root, &t.id) {
-            Ok(lease) if lease.worktree_path.exists() => lease.worktree_path,
-            _ => root.to_path_buf(),
-        },
-        None => root.to_path_buf(),
-    };
+    let task = store.resolve_active_task(task_id)?;
+    let target_root = resolve_task_root(root, task.as_ref().map(|t| t.id.as_str()));
 
     let resolved_base = match base_ref {
         Some(r) => r.to_string(),
@@ -55,7 +49,7 @@ pub fn pr_bundle(
     let all_findings = store.list_findings(task.as_ref().map(|t| t.id.as_str()), false)?;
     let open_findings = all_findings
         .iter()
-        .filter(|f| f.status == anvil_intent::FindingStatus::Open)
+        .filter(|f| f.status == FindingStatus::Open)
         .count();
     let resolved_findings = all_findings.len().saturating_sub(open_findings);
 
@@ -81,19 +75,6 @@ pub fn pr_bundle(
         risk,
         markdown,
     })
-}
-
-fn resolve_task(store: &IntentStore, task_id: Option<&str>) -> Result<Option<Task>> {
-    if let Some(id) = task_id {
-        return Ok(Some(store.get_task(id)?));
-    }
-    let tasks = store.list_tasks(ListTasksFilter::default())?;
-    let active = tasks
-        .iter()
-        .find(|t| matches!(t.status, TaskStatus::InReview | TaskStatus::InProgress))
-        .cloned()
-        .or_else(|| tasks.into_iter().next());
-    Ok(active)
 }
 
 fn strip_robospeak(text: &str) -> String {

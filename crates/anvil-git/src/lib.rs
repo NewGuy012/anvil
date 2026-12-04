@@ -8,13 +8,13 @@ pub mod worktree;
 pub use error::{GitError, Result};
 pub use git_ops::{
     DiffSummary, GitStatusSnapshot, compute_diff, current_head_sha, default_base_ref,
-    git_status_snapshot, try_head_sha,
+    git_ls_files, git_status_snapshot, try_head_sha,
 };
 pub use guard::{
     GuardBlockedReport, GuardDecision, GuardExecOutcome, OVERRIDE_ENV_VAR, OverrideToken,
     active_override_token, check_git_command, execute_git_guard, issue_override_token,
 };
 pub use worktree::{
-    WorktreeLease, audit_worktree_leases, check_path_lease, get_lease, leased_write,
-    worktree_close, worktree_list, worktree_open,
+    WorktreeLease, audit_snapshot_against_lease, audit_worktree_leases, check_path_lease,
+    get_lease, leased_write, resolve_task_root, worktree_close, worktree_list, worktree_open,
 };

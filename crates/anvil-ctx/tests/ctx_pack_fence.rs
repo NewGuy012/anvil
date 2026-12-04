@@ -56,6 +56,17 @@ fn ctx_pack_extracts_symbol_map_and_achieves_over_60_percent_reduction() {
     assert!(!packed.xml.contains("line_19"), "non-targeted function bodies must be omitted");
     assert!(!packed.xml.contains("hidden_test"), "#[cfg(test)] blocks must be omitted");
     assert!(packed.xml.contains("pub fn entry(x: i32) -&gt; i32"));
+
+    let bounded = ctx_pack(
+        root,
+        PackOptions {
+            max_bytes: Some(256),
+            ..Default::default()
+        },
+    )
+    .expect("bounded ctx_pack");
+    assert!(bounded.packed_bytes <= 256);
+    assert!(bounded.xml.ends_with("</anvil_context>\n"));
 }
 
 #[test]

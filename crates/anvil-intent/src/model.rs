@@ -6,130 +6,81 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::IntentError;
 
-/// Task complexity tier used by the Task-Scale Router.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskTier {
-    Quick,
-    Standard,
-    Arch,
-}
-
-impl TaskTier {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Quick => "quick",
-            Self::Standard => "standard",
-            Self::Arch => "arch",
+macro_rules! define_str_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($variant:ident => ($canon:literal $(, $alias:literal)*)),+ $(,)?
         }
-    }
-}
-
-impl fmt::Display for TaskTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for TaskTier {
-    type Err = IntentError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "quick" => Ok(Self::Quick),
-            "standard" => Ok(Self::Standard),
-            "arch" => Ok(Self::Arch),
-            other => Err(IntentError::InvalidInput(format!(
-                "invalid task tier '{other}' (expected quick, standard, or arch)"
-            ))),
+        err: $err_label:literal
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($variant),+
         }
-    }
-}
 
-/// Execution mode governing whether mutations are permitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskMode {
-    ReadOnly,
-    Implement,
-}
-
-impl TaskMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::Implement => "implement",
+        impl $name {
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $canon),+
+                }
+            }
         }
-    }
-}
 
-impl fmt::Display for TaskMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for TaskMode {
-    type Err = IntentError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "read_only" | "readonly" | "read-only" => Ok(Self::ReadOnly),
-            "implement" => Ok(Self::Implement),
-            other => Err(IntentError::InvalidInput(format!(
-                "invalid task mode '{other}' (expected read_only or implement)"
-            ))),
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
         }
-    }
-}
 
-/// Lifecycle state of an intent task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Open,
-    InProgress,
-    Blocked,
-    InReview,
-    Done,
-    Cancelled,
-}
+        impl FromStr for $name {
+            type Err = IntentError;
 
-impl TaskStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::InProgress => "in_progress",
-            Self::Blocked => "blocked",
-            Self::InReview => "in_review",
-            Self::Done => "done",
-            Self::Cancelled => "cancelled",
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    $($canon $(| $alias)* => Ok(Self::$variant),)+
+                    other => Err(IntentError::InvalidInput(format!(
+                        "invalid {} '{other}'",
+                        $err_label
+                    ))),
+                }
+            }
         }
-    }
+    };
 }
 
-impl fmt::Display for TaskStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+define_str_enum! {
+    /// Task complexity tier used by the Task-Scale Router.
+    pub enum TaskTier {
+        Quick => ("quick"),
+        Standard => ("standard"),
+        Arch => ("arch"),
     }
+    err: "task tier"
 }
 
-impl FromStr for TaskStatus {
-    type Err = IntentError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "open" => Ok(Self::Open),
-            "in_progress" | "in-progress" => Ok(Self::InProgress),
-            "blocked" => Ok(Self::Blocked),
-            "in_review" | "in-review" => Ok(Self::InReview),
-            "done" => Ok(Self::Done),
-            "cancelled" | "canceled" => Ok(Self::Cancelled),
-            other => Err(IntentError::InvalidInput(format!(
-                "invalid task status '{other}'"
-            ))),
-        }
+define_str_enum! {
+    /// Execution mode governing whether mutations are permitted.
+    pub enum TaskMode {
+        ReadOnly => ("read_only", "readonly", "read-only"),
+        Implement => ("implement"),
     }
+    err: "task mode"
+}
+
+define_str_enum! {
+    /// Lifecycle state of an intent task.
+    pub enum TaskStatus {
+        Open => ("open"),
+        InProgress => ("in_progress", "in-progress"),
+        Blocked => ("blocked"),
+        InReview => ("in_review", "in-review"),
+        Done => ("done"),
+        Cancelled => ("cancelled", "canceled"),
+    }
+    err: "task status"
 }
 
 /// Routing policy produced by the Task-Scale Router.
@@ -304,90 +255,26 @@ pub struct ListTasksFilter {
     pub mode: Option<TaskMode>,
 }
 
-/// Severity levels for SARIF-lite adversarial review findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FindingSeverity {
-    Critical,
-    High,
-    Medium,
-    Low,
-    Info,
-}
-
-impl FindingSeverity {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Critical => "critical",
-            Self::High => "high",
-            Self::Medium => "medium",
-            Self::Low => "low",
-            Self::Info => "info",
-        }
+define_str_enum! {
+    /// Severity levels for SARIF-lite adversarial review findings.
+    pub enum FindingSeverity {
+        Critical => ("critical"),
+        High => ("high"),
+        Medium => ("medium", "med"),
+        Low => ("low"),
+        Info => ("info", "note"),
     }
+    err: "finding severity"
 }
 
-impl fmt::Display for FindingSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+define_str_enum! {
+    /// Resolution status for an adversarial finding.
+    pub enum FindingStatus {
+        Open => ("open"),
+        Resolved => ("resolved"),
+        WontFix => ("wont_fix", "wontfix"),
     }
-}
-
-impl FromStr for FindingSeverity {
-    type Err = IntentError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "critical" => Ok(Self::Critical),
-            "high" => Ok(Self::High),
-            "medium" | "med" => Ok(Self::Medium),
-            "low" => Ok(Self::Low),
-            "info" | "note" => Ok(Self::Info),
-            other => Err(IntentError::InvalidInput(format!(
-                "invalid finding severity '{other}'"
-            ))),
-        }
-    }
-}
-
-/// Resolution status for an adversarial finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FindingStatus {
-    Open,
-    Resolved,
-    WontFix,
-}
-
-impl FindingStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Resolved => "resolved",
-            Self::WontFix => "wont_fix",
-        }
-    }
-}
-
-impl fmt::Display for FindingStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for FindingStatus {
-    type Err = IntentError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "open" => Ok(Self::Open),
-            "resolved" => Ok(Self::Resolved),
-            "wont_fix" | "wontfix" => Ok(Self::WontFix),
-            other => Err(IntentError::InvalidInput(format!(
-                "invalid finding status '{other}'"
-            ))),
-        }
-    }
+    err: "finding status"
 }
 
 /// SARIF-lite finding record persisted in `.anvil/state.db`.

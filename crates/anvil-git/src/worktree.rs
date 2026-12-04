@@ -1,13 +1,15 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anvil_intent::{IntentStore, TaskStatus, UpdateTaskInput, validate_task_id};
+use anvil_intent::{IntentStore, TaskStatus, UpdateTaskInput, validate_task_id, write_atomic};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
-use crate::git_ops::{git_status_snapshot, run_git_raw, run_git_stdout, validate_git_ref};
+use crate::git_ops::{
+    GitStatusSnapshot, git_status_snapshot, run_git_raw, run_git_stdout, validate_git_ref,
+};
 
 /// Lease binding a task to a worktree directory and optional `owned_paths` allowlist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +102,11 @@ pub fn worktree_open(
     };
 
     let lease_json = serde_json::to_string_pretty(&lease)?;
-    fs::write(lease_file(workspace_root, task_id), lease_json)?;
+    let lf = lease_file(workspace_root, task_id);
+    if let Err(err) = write_atomic(&lf, lease_json.as_bytes(), false).map_err(GitError::from) {
+        cleanup_failed_worktree(workspace_root, &wt_path, &branch, !branch_exists);
+        return Err(err);
+    }
 
     let rel_wt = format!(".anvil/worktrees/{task_id}");
     let next_status = if task.status == TaskStatus::Open {
@@ -109,20 +115,36 @@ pub fn worktree_open(
         None
     };
 
-    store.update_task(UpdateTaskInput {
+    if let Err(err) = store.update_task(UpdateTaskInput {
         id: task_id.to_string(),
         status: next_status,
         worktree_path: Some(Some(rel_wt)),
-        branch: Some(Some(branch)),
+        branch: Some(Some(branch.clone())),
         owned_paths: if owned_paths.is_empty() {
             None
         } else {
             Some(owned_paths)
         },
         ..Default::default()
-    })?;
+    }) {
+        let _ = fs::remove_file(&lf);
+        cleanup_failed_worktree(workspace_root, &wt_path, &branch, !branch_exists);
+        return Err(err.into());
+    }
 
     Ok(lease)
+}
+
+fn cleanup_failed_worktree(workspace_root: &Path, wt_path: &Path, branch: &str, delete_branch: bool) {
+    let wt_str = wt_path.to_string_lossy().into_owned();
+    let _ = run_git_raw(workspace_root, &["worktree", "remove", "--force", &wt_str]);
+    if wt_path.exists() {
+        let _ = fs::remove_dir_all(wt_path);
+    }
+    let _ = run_git_raw(workspace_root, &["worktree", "prune"]);
+    if delete_branch {
+        let _ = run_git_raw(workspace_root, &["branch", "-D", branch]);
+    }
 }
 
 /// Lists all recorded worktree leases under `.anvil/leases/`.
@@ -249,28 +271,45 @@ pub fn leased_write(
     Ok(target)
 }
 
-/// Audits all dirty/untracked/staged files inside the worktree against the task's `owned_paths` lease.
-pub fn audit_worktree_leases(workspace_root: impl AsRef<Path>, task_id: &str) -> Result<Vec<String>> {
-    let lease = get_lease(workspace_root.as_ref(), task_id)?;
-    let snapshot = git_status_snapshot(&lease.worktree_path)?;
-    let dirty = snapshot.dirty_paths();
+/// Resolves the target execution root for `task_id` (open worktree if active, else `workspace_root`).
+pub fn resolve_task_root(workspace_root: &Path, task_id: Option<&str>) -> PathBuf {
+    match task_id {
+        Some(tid) => match get_lease(workspace_root, tid) {
+            Ok(lease) if lease.worktree_path.exists() => lease.worktree_path,
+            _ => workspace_root.to_path_buf(),
+        },
+        None => workspace_root.to_path_buf(),
+    }
+}
 
+/// Audits an already-fetched `GitStatusSnapshot` against a worktree lease's `owned_paths`.
+pub fn audit_snapshot_against_lease(
+    lease: &WorktreeLease,
+    snapshot: &GitStatusSnapshot,
+) -> Result<Vec<String>> {
+    let dirty = snapshot.dirty_paths();
     if lease.owned_paths.is_empty() {
         return Ok(dirty);
     }
-
     let globset = build_globset(&lease.owned_paths)?;
     for path in &dirty {
         let norm = path.replace('\\', "/");
         if !globset.is_match(&norm) {
             return Err(GitError::PathLeaseViolation {
-                task_id: task_id.to_string(),
+                task_id: lease.task_id.clone(),
                 path: norm,
-                owned_paths: lease.owned_paths,
+                owned_paths: lease.owned_paths.clone(),
             });
         }
     }
     Ok(dirty)
+}
+
+/// Audits all dirty/untracked/staged files inside the worktree against the task's `owned_paths` lease.
+pub fn audit_worktree_leases(workspace_root: impl AsRef<Path>, task_id: &str) -> Result<Vec<String>> {
+    let lease = get_lease(workspace_root.as_ref(), task_id)?;
+    let snapshot = git_status_snapshot(&lease.worktree_path)?;
+    audit_snapshot_against_lease(&lease, &snapshot)
 }
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet> {

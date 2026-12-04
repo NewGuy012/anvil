@@ -132,9 +132,9 @@ enum IntentCmd {
         #[arg(long, default_value = "")]
         description: String,
         #[arg(long)]
-        tier: Option<String>,
+        tier: Option<TaskTier>,
         #[arg(long)]
-        mode: Option<String>,
+        mode: Option<TaskMode>,
         #[arg(long = "criteria")]
         acceptance_criteria: Vec<String>,
         #[arg(long = "own")]
@@ -142,11 +142,11 @@ enum IntentCmd {
     },
     List {
         #[arg(long)]
-        status: Option<String>,
+        status: Option<TaskStatus>,
         #[arg(long)]
-        tier: Option<String>,
+        tier: Option<TaskTier>,
         #[arg(long)]
-        mode: Option<String>,
+        mode: Option<TaskMode>,
     },
     Card {
         id: String,
@@ -158,11 +158,11 @@ enum IntentCmd {
         #[arg(long)]
         description: Option<String>,
         #[arg(long)]
-        tier: Option<String>,
+        tier: Option<TaskTier>,
         #[arg(long)]
-        mode: Option<String>,
+        mode: Option<TaskMode>,
         #[arg(long)]
-        status: Option<String>,
+        status: Option<TaskStatus>,
     },
 }
 
@@ -218,7 +218,7 @@ enum FindingCmd {
         #[arg(long)]
         task: Option<String>,
         #[arg(long)]
-        severity: String,
+        severity: FindingSeverity,
         #[arg(long)]
         file: String,
         #[arg(long)]
@@ -239,12 +239,17 @@ enum FindingCmd {
     Resolve {
         id: String,
         #[arg(long, default_value = "resolved")]
-        status: String,
+        status: FindingStatus,
         #[arg(long)]
         sha: Option<String>,
         #[arg(long)]
         note: Option<String>,
     },
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(val)?);
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -270,10 +275,7 @@ fn main() -> Result<()> {
                 acceptance_criteria,
                 owned_paths,
             } => {
-                let tier = tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let store = IntentStore::open(ws)?;
-                let task = store.create_task(CreateTaskInput {
+                let task = IntentStore::open(ws)?.create_task(CreateTaskInput {
                     id,
                     title,
                     description,
@@ -283,25 +285,15 @@ fn main() -> Result<()> {
                     owned_paths,
                 })?;
                 let scale_route = route_task(task.tier, task.mode);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "task": task,
-                        "scale_route": scale_route,
-                    }))?
-                );
+                print_json(&serde_json::json!({ "task": task, "scale_route": scale_route }))?;
             }
             IntentCmd::List { status, tier, mode } => {
-                let status = status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
-                let tier = tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let store = IntentStore::open_readonly(ws)?;
-                let tasks = store.list_tasks(ListTasksFilter { status, tier, mode })?;
-                println!("{}", serde_json::to_string_pretty(&tasks)?);
+                let tasks = IntentStore::open_readonly(ws)?
+                    .list_tasks(ListTasksFilter { status, tier, mode })?;
+                print_json(&tasks)?;
             }
             IntentCmd::Card { id } => {
-                let store = IntentStore::open_readonly(ws)?;
-                print!("{}", store.get_card_yaml(&id)?);
+                print!("{}", IntentStore::open_readonly(ws)?.get_card_yaml(&id)?);
             }
             IntentCmd::Update {
                 id,
@@ -311,11 +303,7 @@ fn main() -> Result<()> {
                 mode,
                 status,
             } => {
-                let tier = tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let status = status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
-                let store = IntentStore::open(ws)?;
-                let updated = store.update_task(UpdateTaskInput {
+                let updated = IntentStore::open(ws)?.update_task(UpdateTaskInput {
                     id,
                     title,
                     description,
@@ -324,7 +312,7 @@ fn main() -> Result<()> {
                     status,
                     ..Default::default()
                 })?;
-                println!("{}", serde_json::to_string_pretty(&updated)?);
+                print_json(&updated)?;
             }
         },
         Commands::Worktree { action } => match action {
@@ -341,41 +329,28 @@ fn main() -> Result<()> {
                     owned_paths,
                     base_ref.as_deref(),
                 )?;
-                println!("{}", serde_json::to_string_pretty(&lease)?);
+                print_json(&lease)?;
             }
             WorktreeCmd::List => {
-                let leases = worktree_list(ws)?;
-                println!("{}", serde_json::to_string_pretty(&leases)?);
+                print_json(&worktree_list(ws)?)?;
             }
             WorktreeCmd::Close {
                 task_id,
                 delete_branch,
             } => {
                 worktree_close(ws, &task_id, delete_branch)?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "closed": true,
-                        "task_id": task_id,
-                    }))?
-                );
+                print_json(&serde_json::json!({ "closed": true, "task_id": task_id }))?;
             }
             WorktreeCmd::CheckLease { task_id, path } => {
                 let abs = check_path_lease(ws, &task_id, path)?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "allowed": true,
-                        "resolved_path": abs,
-                    }))?
-                );
+                print_json(&serde_json::json!({ "allowed": true, "resolved_path": abs }))?;
             }
         },
         Commands::GitGuard { git_args } => {
             let token = std::env::var(OVERRIDE_ENV_VAR).ok();
             match execute_git_guard(ws, &git_args, token.as_deref())? {
                 GuardExecOutcome::Blocked(report) => {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    print_json(&report)?;
                     eprintln!("anvil git-guard blocked `{}`: {}", report.command, report.reason);
                     std::process::exit(2);
                 }
@@ -395,7 +370,7 @@ fn main() -> Result<()> {
         }
         Commands::GitOverride { ttl_secs } => {
             let tok = issue_override_token(ws, ttl_secs)?;
-            println!("{}", serde_json::to_string_pretty(&tok)?);
+            print_json(&tok)?;
             eprintln!("Export in shell: export {OVERRIDE_ENV_VAR}=\"{}\"", tok.token);
         }
         Commands::Ctx { action } => match action {
@@ -454,7 +429,7 @@ fn main() -> Result<()> {
                     },
                 )?
             };
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_json(&report)?;
             if !report.clean_stamp {
                 std::process::exit(1);
             }
@@ -469,7 +444,6 @@ fn main() -> Result<()> {
                 repro,
                 model,
             } => {
-                let severity: FindingSeverity = severity.parse()?;
                 let finding = finding_open(
                     ws,
                     OpenFindingInput {
@@ -482,11 +456,10 @@ fn main() -> Result<()> {
                         reviewer_model: model,
                     },
                 )?;
-                println!("{}", serde_json::to_string_pretty(&finding)?);
+                print_json(&finding)?;
             }
             FindingCmd::List { task, open_only } => {
-                let findings = finding_list(ws, task.as_deref(), open_only)?;
-                println!("{}", serde_json::to_string_pretty(&findings)?);
+                print_json(&finding_list(ws, task.as_deref(), open_only)?)?;
             }
             FindingCmd::Resolve {
                 id,
@@ -494,15 +467,13 @@ fn main() -> Result<()> {
                 sha,
                 note,
             } => {
-                let status: FindingStatus = status.parse()?;
-                let finding = finding_resolve(ws, &id, status, sha, note)?;
-                println!("{}", serde_json::to_string_pretty(&finding)?);
+                print_json(&finding_resolve(ws, &id, status, sha, note)?)?;
             }
         },
         Commands::PrBundle { task, base, json } => {
             let bundle = pr_bundle(ws, task.as_deref(), base.as_deref())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&bundle)?);
+                print_json(&bundle)?;
             } else {
                 print!("{}", bundle.markdown);
             }
@@ -510,7 +481,7 @@ fn main() -> Result<()> {
         Commands::Doctor { json } => {
             let report = doctor_check(ws)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                print_json(&report)?;
             } else {
                 println!(
                     "anvil doctor: ok={} checks_passed={} errors={} warnings={}",
@@ -538,7 +509,7 @@ fn main() -> Result<()> {
             let store = IntentStore::open_readonly(ws)?;
             let stats = store.stats()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&stats)?);
+                print_json(&stats)?;
             } else {
                 println!(
                     "Tasks: {} total ({} done) | Verify runs: {}/{} clean | Findings: {} open, {} resolved",

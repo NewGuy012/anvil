@@ -61,6 +61,30 @@ pub(crate) fn validate_git_ref(r: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lists tracked and non-ignored untracked repository files via `git ls-files`.
+pub fn git_ls_files(repo_root: impl AsRef<Path>, only_untracked: bool) -> Result<Vec<String>> {
+    let mut args = vec!["ls-files", "-z", "--others", "--exclude-standard"];
+    if !only_untracked {
+        args.push("--cached");
+    }
+    let out = run_git_raw(repo_root.as_ref(), &args)?;
+    if !out.status.success() {
+        return Err(GitError::GitCommand(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let mut files: Vec<String> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|b| !b.is_empty())
+        .map(|b| String::from_utf8_lossy(b).replace('\\', "/"))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
 fn ensure_git_repo(repo_path: &Path) -> Result<()> {
     run_git_stdout(repo_path, &["rev-parse", "--git-dir"]).map(|_| ())
 }

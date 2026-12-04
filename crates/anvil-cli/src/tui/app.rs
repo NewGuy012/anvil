@@ -4,15 +4,14 @@ use std::sync::mpsc;
 use anyhow::Result;
 use anvil_git::{
     GitStatusSnapshot, OverrideToken, WorktreeLease, active_override_token,
-    audit_worktree_leases, git_status_snapshot, issue_override_token, worktree_close,
+    audit_snapshot_against_lease, git_status_snapshot, issue_override_token, worktree_close,
     worktree_list, worktree_open,
 };
 use anvil_intent::{
     AnvilStats, CreateTaskInput, Finding, FindingStatus, IntentEvent, IntentStore,
-    ListTasksFilter, ScaleRoute, Task, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
-    route_task,
+    ListTasksFilter, Task, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
 };
-use anvil_review::{DoctorReport, PrBundle, doctor_check, finding_list, finding_resolve, pr_bundle};
+use anvil_review::{DoctorReport, PrBundle, doctor_check, finding_resolve, pr_bundle};
 use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
 
 /// Active tab in the `anvil` command center TUI.
@@ -195,11 +194,6 @@ impl App {
         self.tasks.get(self.selected_task)
     }
 
-    pub fn selected_task_route(&self) -> Option<ScaleRoute> {
-        self.selected_task_ref()
-            .map(|t| route_task(t.tier, t.mode))
-    }
-
     pub fn selected_worktree_ref(&self) -> Option<&WorktreeRow> {
         self.worktrees.get(self.selected_worktree)
     }
@@ -208,8 +202,17 @@ impl App {
         self.findings.get(self.selected_finding)
     }
 
-    /// Reloads all state from `.anvil/state.db`, `.anvil/events.jsonl`, `.anvil/leases/`, Git, and Doctor.
+    /// Reloads all state including Doctor and PR preview.
     pub fn refresh(&mut self) -> Result<()> {
+        self.refresh_inner(true)
+    }
+
+    /// Lightweight periodic reload skipping full Doctor and PR diff regeneration.
+    pub fn refresh_fast(&mut self) -> Result<()> {
+        self.refresh_inner(self.tab == Tab::DoctorPr)
+    }
+
+    fn refresh_inner(&mut self, include_heavy: bool) -> Result<()> {
         let store = IntentStore::open_readonly(&self.workspace_root)?;
         self.tasks = store.list_tasks(ListTasksFilter::default())?;
         if self.selected_task >= self.tasks.len() {
@@ -232,8 +235,9 @@ impl App {
             } else {
                 None
             };
-            let lease_violation = audit_worktree_leases(&self.workspace_root, &lease.task_id)
-                .err()
+            let lease_violation = status
+                .as_ref()
+                .and_then(|snap| audit_snapshot_against_lease(&lease, snap).err())
                 .map(|e| e.to_string());
             rows.push(WorktreeRow {
                 lease,
@@ -246,7 +250,8 @@ impl App {
             self.selected_worktree = self.worktrees.len().saturating_sub(1);
         }
 
-        self.findings = finding_list(&self.workspace_root, None, self.findings_open_only)
+        self.findings = store
+            .list_findings(None, self.findings_open_only)
             .unwrap_or_default();
         if self.selected_finding >= self.findings.len() {
             self.selected_finding = self.findings.len().saturating_sub(1);
@@ -257,9 +262,15 @@ impl App {
 
         let task_id_opt = self.selected_task_ref().map(|t| t.id.clone());
         self.verify_report = verify_status(&self.workspace_root, task_id_opt.as_deref()).ok();
-        self.doctor_report = doctor_check(&self.workspace_root).ok();
-        self.pr_preview = pr_bundle(&self.workspace_root, task_id_opt.as_deref(), None).ok();
+        if include_heavy {
+            self.refresh_heavy(task_id_opt.as_deref());
+        }
         Ok(())
+    }
+
+    pub fn refresh_heavy(&mut self, task_id: Option<&str>) {
+        self.doctor_report = doctor_check(&self.workspace_root).ok();
+        self.pr_preview = pr_bundle(&self.workspace_root, task_id, None).ok();
     }
 
     pub fn poll_background(&mut self) {
@@ -500,8 +511,8 @@ impl App {
                 let sha = updated
                     .resolved_sha
                     .as_deref()
-                    .map(|s| &s[..s.len().min(7)])
-                    .unwrap_or("none");
+                    .map(|s| s.chars().take(7).collect::<String>())
+                    .unwrap_or_else(|| "none".to_string());
                 self.set_info(format!(
                     "Finding `{}` marked {} (sha: {sha})",
                     updated.id, updated.status

@@ -1,4 +1,4 @@
-use anvil_intent::{FindingSeverity, FindingStatus, TaskMode, TaskStatus, TaskTier};
+use anvil_intent::{FindingSeverity, FindingStatus, TaskMode, TaskStatus, TaskTier, route_task};
 use anvil_verify::StampStatus;
 use ratatui::{
     Frame,
@@ -266,7 +266,7 @@ fn build_task_inspector_lines(app: &App) -> Vec<Line<'static>> {
     let Some(t) = app.selected_task_ref() else {
         return vec![Line::from("No task selected. Press `n` to create one.")];
     };
-    let route = app.selected_task_route().expect("route exists");
+    let route = route_task(t.tier, t.mode);
     let mut lines = vec![
         Line::from(vec![
             Span::styled("ID: ", Style::default().fg(Color::Gray)),
@@ -390,13 +390,14 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             )));
         }
         if let Some(ref snap) = row.status {
+            let dirty = snap.dirty_paths();
             lines.push(Line::from(format!(
                 "Dirty files ({}): {}",
-                snap.dirty_paths().len(),
-                if snap.dirty_paths().is_empty() {
+                dirty.len(),
+                if dirty.is_empty() {
                     "clean".to_string()
                 } else {
-                    snap.dirty_paths().join(", ")
+                    dirty.join(", ")
                 }
             )));
         }

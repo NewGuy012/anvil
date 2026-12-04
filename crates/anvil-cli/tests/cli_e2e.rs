@@ -281,6 +281,38 @@ fn cli_review_ingest_stdin_and_statusline_roundtrip() {
     .trim()
     .to_string();
 
+    let default_enq = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "review",
+            "enqueue",
+            "--sha",
+            &sha,
+            "--branch",
+            "main",
+            "--subject",
+            "add lib",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        default_enq.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_enq.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&default_enq.stdout).unwrap(),
+        Value::Null,
+        "default config must not auto-enqueue commit reviews"
+    );
+
+    fs::write(
+        root.join("REVIEW.md"),
+        "---\nauto_enqueue_on_commit: true\n---\n",
+    )
+    .unwrap();
+
     let enq = Command::new(anvil_bin())
         .args([
             "--workspace",

@@ -51,7 +51,7 @@ pub struct ReviewConfig {
 impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
-            auto_enqueue_on_commit: true,
+            auto_enqueue_on_commit: false,
             min_severity: FindingSeverity::Low,
             min_confidence: FindingConfidence::Medium,
             max_diff_bytes: 180_000,

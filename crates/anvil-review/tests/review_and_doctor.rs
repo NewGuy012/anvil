@@ -239,7 +239,7 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     .unwrap();
     fs::write(
         root.join("REVIEW.md"),
-        "- Flag division by zero without Option/Result.\n",
+        "---\nauto_enqueue_on_commit: true\n---\n- Flag division by zero without Option/Result.\n",
     )
     .unwrap();
     run_git(root, &["add", "."]);
@@ -611,7 +611,7 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
     .unwrap();
     fs::write(
         root.join("REVIEW.md"),
-        "- Require SAFE_GUARD marker on exported functions.\n",
+        "---\nauto_enqueue_on_commit: true\n---\n- Require SAFE_GUARD marker on exported functions.\n",
     )
     .unwrap();
 
@@ -700,6 +700,7 @@ fn unified_review_md_supports_yaml_json_frontmatter_and_rejects_bad_config() {
     )
     .unwrap();
     let (cfg_plain, guides_plain) = load_review_config(root).unwrap();
+    assert!(!cfg_plain.auto_enqueue_on_commit);
     assert_eq!(cfg_plain.min_severity, FindingSeverity::Low);
     assert_eq!(cfg_plain.min_confidence, FindingConfidence::Medium);
     assert!(guides_plain.unwrap().contains("Keep functions cohesive."));

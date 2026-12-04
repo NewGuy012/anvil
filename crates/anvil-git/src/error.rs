@@ -1,0 +1,38 @@
+use thiserror::Error;
+
+/// Errors returned by `anvil-git` operations.
+#[derive(Debug, Error)]
+pub enum GitError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("git2 error: {0}")]
+    Git2(#[from] git2::Error),
+
+    #[error("intent store error: {0}")]
+    Intent(#[from] anvil_intent::IntentError),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("glob pattern error: {0}")]
+    Glob(#[from] globset::Error),
+
+    #[error("worktree already exists for task '{0}'")]
+    WorktreeExists(String),
+
+    #[error("worktree not found for task '{0}'")]
+    WorktreeNotFound(String),
+
+    #[error("invalid path '{0}': {1}")]
+    InvalidPath(String, String),
+
+    #[error("path lease violation for task '{task_id}': '{path}' is outside owned_paths {owned_paths:?}")]
+    PathLeaseViolation {
+        task_id: String,
+        path: String,
+        owned_paths: Vec<String>,
+    },
+}
+
+pub type Result<T> = std::result::Result<T, GitError>;

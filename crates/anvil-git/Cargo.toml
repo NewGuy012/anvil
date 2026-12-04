@@ -1,0 +1,17 @@
+[package]
+name = "anvil-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-intent = { path = "../anvil-intent" }
+chrono = { workspace = true }
+git2 = { workspace = true }
+globset = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

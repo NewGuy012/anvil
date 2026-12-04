@@ -1,0 +1,20 @@
+//! Worktree cockpit, path leases, and destructive Git guard proxy for `anvil`.
+
+pub mod error;
+pub mod git_ops;
+pub mod guard;
+pub mod worktree;
+
+pub use error::{GitError, Result};
+pub use git_ops::{
+    DiffSummary, GitStatusSnapshot, compute_diff, current_head_sha, default_base_ref,
+    git_status_snapshot, try_head_sha,
+};
+pub use guard::{
+    GuardBlockedReport, GuardDecision, GuardExecOutcome, OVERRIDE_ENV_VAR, OverrideToken,
+    check_git_command, execute_git_guard, issue_override_token,
+};
+pub use worktree::{
+    WorktreeLease, audit_worktree_leases, check_path_lease, get_lease, leased_write,
+    worktree_close, worktree_list, worktree_open,
+};

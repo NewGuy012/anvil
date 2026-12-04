@@ -1,0 +1,176 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use anvil_git::{
+    GitError, GuardDecision, GuardExecOutcome, audit_worktree_leases, check_git_command,
+    execute_git_guard, issue_override_token, leased_write, worktree_close, worktree_list,
+    worktree_open,
+};
+use anvil_intent::{CreateTaskInput, IntentStore, TaskMode, TaskTier};
+use tempfile::TempDir;
+
+fn init_test_repo() -> TempDir {
+    let dir = TempDir::new().expect("create tempdir");
+    let root = dir.path();
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "user.name", "Anvil Test"]);
+    run_git(root, &["config", "user.email", "anvil@example.com"]);
+
+    fs::create_dir_all(root.join("crates/alpha/src")).unwrap();
+    fs::create_dir_all(root.join("crates/beta/src")).unwrap();
+    fs::write(root.join("README.md"), "# test\n").unwrap();
+    fs::write(root.join("crates/alpha/src/lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+    fs::write(root.join("crates/beta/src/lib.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+    fs::write(root.join(".gitignore"), ".anvil/\n/target/\n").unwrap();
+
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "initial commit"]);
+    dir
+}
+
+fn run_git(cwd: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn worktree_enforces_owned_paths_lease_and_audits_unleased_edits() {
+    let repo = init_test_repo();
+    let root = repo.path();
+    let store = IntentStore::open(root).expect("open intent store");
+
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("alpha-task".to_string()),
+            title: "Edit alpha only".to_string(),
+            description: "Scoped edit".to_string(),
+            tier: Some(TaskTier::Standard),
+            mode: Some(TaskMode::Implement),
+            acceptance_criteria: vec![],
+            owned_paths: vec!["crates/alpha/**".to_string()],
+        })
+        .expect("create task");
+
+    let lease = worktree_open(
+        root,
+        &task.id,
+        None,
+        vec!["crates/alpha/**".to_string()],
+        None,
+    )
+    .expect("open worktree");
+    assert!(lease.worktree_path.exists());
+    assert_eq!(worktree_list(root).unwrap().len(), 1);
+
+    // Allowed write inside lease succeeds.
+    let written = leased_write(
+        root,
+        &task.id,
+        "crates/alpha/src/lib.rs",
+        b"pub fn alpha() -> i32 { 42 }\n",
+    )
+    .expect("leased write inside owned_paths succeeds");
+    assert!(written.exists());
+    let audited = audit_worktree_leases(root, &task.id).expect("audit passes for owned path");
+    assert_eq!(audited, vec!["crates/alpha/src/lib.rs".to_string()]);
+
+    // Writing outside owned_paths fails immediately.
+    let err = leased_write(
+        root,
+        &task.id,
+        "crates/beta/src/lib.rs",
+        b"pub fn beta() -> i32 { 99 }\n",
+    )
+    .expect_err("write outside owned_paths must fail");
+    assert!(matches!(err, GitError::PathLeaseViolation { .. }));
+
+    // Path traversal outside worktree fails immediately.
+    let traversal_err = leased_write(root, &task.id, "../../escape.txt", b"nope")
+        .expect_err("traversal outside worktree must fail");
+    assert!(matches!(traversal_err, GitError::InvalidPath(_, _)));
+
+    // Even if an external tool edits an unleased file directly, audit detects it.
+    fs::write(lease.worktree_path.join("crates/beta/src/lib.rs"), "dirty\n").unwrap();
+    let audit_err = audit_worktree_leases(root, &task.id)
+        .expect_err("audit must reject unleased dirty file");
+    assert!(matches!(audit_err, GitError::PathLeaseViolation { .. }));
+
+    worktree_close(root, &task.id, true).expect("close worktree");
+    assert!(!lease.worktree_path.exists());
+    assert!(worktree_list(root).unwrap().is_empty());
+}
+
+#[test]
+fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
+    let repo = init_test_repo();
+    let root = repo.path();
+
+    // Introduce real dirty state so git_status snapshot captures it accurately.
+    fs::write(root.join("README.md"), "# modified\n").unwrap();
+    fs::write(root.join("untracked.txt"), "unsaved\n").unwrap();
+
+    for destructive in [
+        vec!["reset", "--hard"],
+        vec!["stash"],
+        vec!["commit", "--amend", "-m", "rewrite"],
+        vec!["clean", "-fd"],
+        vec!["push", "--force", "origin", "main"],
+        vec!["-C", ".", "push", "+main:main"],
+    ] {
+        let args: Vec<String> = destructive.into_iter().map(str::to_string).collect();
+        let outcome = execute_git_guard(root, &args, None).expect("guard executes");
+        match outcome {
+            GuardExecOutcome::Blocked(report) => {
+                assert!(report.blocked);
+                assert!(report.git_status.modified.contains(&"README.md".to_string()));
+                assert!(report.git_status.untracked.contains(&"untracked.txt".to_string()));
+            }
+            GuardExecOutcome::Executed { .. } => {
+                panic!("destructive command {:?} should have been blocked", args);
+            }
+        }
+    }
+
+    // Safe command passes through to git.
+    let safe_args = vec!["status".to_string(), "--short".to_string()];
+    let safe = execute_git_guard(root, &safe_args, None).expect("safe git status");
+    match safe {
+        GuardExecOutcome::Executed {
+            exit_code, stdout, ..
+        } => {
+            assert_eq!(exit_code, 0);
+            let out = String::from_utf8_lossy(&stdout);
+            assert!(out.contains("README.md"));
+        }
+        GuardExecOutcome::Blocked(r) => panic!("safe command blocked: {r:?}"),
+    }
+
+    // Invalid token still blocks.
+    let bad_override = check_git_command(
+        root,
+        &["stash".to_string()],
+        Some("wrong-token"),
+    )
+    .expect("check invalid token");
+    assert!(matches!(bad_override, GuardDecision::Block(_)));
+
+    // Valid short-lived human override token unlocks destructive command.
+    let token = issue_override_token(root, 60).expect("issue override token");
+    let valid_override = check_git_command(
+        root,
+        &["stash".to_string()],
+        Some(&token.token),
+    )
+    .expect("check valid token");
+    assert_eq!(valid_override, GuardDecision::AllowWithOverride);
+}

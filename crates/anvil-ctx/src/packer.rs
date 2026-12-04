@@ -1,0 +1,392 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use ignore::WalkBuilder;
+use serde::{Deserialize, Serialize};
+use tree_sitter::{Node, Parser};
+
+use crate::error::{CtxError, Result};
+use crate::fence::xml_escape_text;
+
+/// Options controlling AST context packing.
+#[derive(Debug, Clone, Default)]
+pub struct PackOptions {
+    /// Optional subdirectory scope relative to workspace root (e.g. `["crates/anvil-git"]`).
+    pub scope_paths: Vec<String>,
+    /// File path patterns whose full source code should be included in `<target_sources>`.
+    pub target_files: Vec<String>,
+    /// Include non-`pub` top-level items in the AST symbol map.
+    pub include_private: bool,
+    /// Optional byte budget cap on the packed XML output.
+    pub max_bytes: Option<usize>,
+}
+
+/// Metrics comparing packed XML output against raw file concatenation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackResult {
+    pub xml: String,
+    pub files_scanned: usize,
+    pub targeted_files: usize,
+    pub raw_bytes: usize,
+    pub packed_bytes: usize,
+    pub reduction_percent: f64,
+}
+
+/// Walks scoped Rust files, extracts Tree-sitter AST symbol maps, and packs targeted files into XML.
+pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<PackResult> {
+    let root = workspace_root.as_ref();
+    if !root.exists() {
+        return Err(CtxError::InvalidInput(format!(
+            "workspace root does not exist: {}",
+            root.display()
+        )));
+    }
+
+    let target_globs = build_globset(&opts.target_files)?;
+    let scope_globs = build_globset(&opts.scope_paths)?;
+    let files = collect_rust_files(root, &scope_globs, &opts.scope_paths)?;
+
+    let mut parser = Parser::new();
+    let lang = tree_sitter_rust::LANGUAGE;
+    parser
+        .set_language(&lang.into())
+        .map_err(|e| CtxError::TreeSitter(e.to_string()))?;
+
+    let mut raw_bytes = 0usize;
+    let mut symbol_entries = Vec::new();
+    let mut target_entries = Vec::new();
+
+    for (rel_path, abs_path) in files {
+        let source = fs::read_to_string(&abs_path)?;
+        raw_bytes += source.len();
+        let line_count = source.lines().count();
+
+        let is_targeted = !opts.target_files.is_empty() && target_globs.is_match(&rel_path);
+        if is_targeted {
+            target_entries.push((rel_path.clone(), line_count, source.clone()));
+        }
+
+        let symbols = extract_file_symbols(&mut parser, &source, opts.include_private);
+        if !symbols.is_empty() {
+            symbol_entries.push((rel_path, line_count, symbols));
+        }
+    }
+
+    let files_scanned = symbol_entries.len().max(target_entries.len());
+    let targeted_files = target_entries.len();
+
+    let mut xml = String::new();
+    xml.push_str(&format!(
+        "<anvil_context root=\"{}\" files_scanned=\"{}\" targeted_files=\"{}\">\n",
+        xml_escape_attr(&root.display().to_string()),
+        files_scanned,
+        targeted_files
+    ));
+
+    xml.push_str("  <symbol_map>\n");
+    for (rel_path, lines, symbols) in &symbol_entries {
+        xml.push_str(&format!(
+            "    <file path=\"{}\" lines=\"{}\">\n",
+            xml_escape_attr(rel_path),
+            lines
+        ));
+        for sym in symbols {
+            for line in sym.lines() {
+                xml.push_str("      ");
+                xml.push_str(&xml_escape_text(line));
+                xml.push('\n');
+            }
+        }
+        xml.push_str("    </file>\n");
+    }
+    xml.push_str("  </symbol_map>\n");
+
+    xml.push_str("  <target_sources>\n");
+    for (rel_path, lines, source) in &target_entries {
+        xml.push_str(&format!(
+            "    <file path=\"{}\" lines=\"{}\">\n",
+            xml_escape_attr(rel_path),
+            lines
+        ));
+        xml.push_str(&xml_escape_text(source));
+        if !source.ends_with('\n') {
+            xml.push('\n');
+        }
+        xml.push_str("    </file>\n");
+    }
+    xml.push_str("  </target_sources>\n");
+
+    let provisional_len = xml.len() + 96;
+    let reduction = compute_reduction(raw_bytes, provisional_len);
+    xml.push_str(&format!(
+        "  <metrics raw_bytes=\"{}\" packed_bytes=\"{}\" reduction_percent=\"{:.1}\" />\n",
+        raw_bytes, provisional_len, reduction
+    ));
+    xml.push_str("</anvil_context>\n");
+
+    if let Some(limit) = opts.max_bytes
+        && xml.len() > limit
+    {
+        let keep = limit.saturating_sub(64);
+        let boundary = floor_char_boundary(&xml, keep);
+        xml.truncate(boundary);
+        xml.push_str("\n  <!-- truncated at max_bytes -->\n</anvil_context>\n");
+    }
+
+    let packed_bytes = xml.len();
+    let reduction_percent = compute_reduction(raw_bytes, packed_bytes);
+
+    Ok(PackResult {
+        xml,
+        files_scanned,
+        targeted_files,
+        raw_bytes,
+        packed_bytes,
+        reduction_percent,
+    })
+}
+
+fn compute_reduction(raw_bytes: usize, packed_bytes: usize) -> f64 {
+    if raw_bytes == 0 {
+        0.0
+    } else {
+        ((raw_bytes as f64 - packed_bytes as f64) / raw_bytes as f64) * 100.0
+    }
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn build_globset(patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        builder.add(Glob::new(pat)?);
+    }
+    Ok(builder.build()?)
+}
+
+fn collect_rust_files(
+    root: &Path,
+    scope_globs: &GlobSet,
+    raw_scopes: &[String],
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            name != ".git" && name != ".anvil" && name != "target"
+        });
+
+    let mut out = Vec::new();
+    for res in builder.build() {
+        let entry = res?;
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if !raw_scopes.is_empty() {
+            let matches_prefix = raw_scopes.iter().any(|s| {
+                let s = s.trim_end_matches('/');
+                rel == s || rel.starts_with(&format!("{s}/"))
+            });
+            if !matches_prefix && !scope_globs.is_match(&rel) {
+                continue;
+            }
+        }
+        out.push((rel, path.to_path_buf()));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn extract_file_symbols(parser: &mut Parser, source: &str, include_private: bool) -> Vec<String> {
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+    let root = tree.root_node();
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    collect_module_items(root, bytes, include_private, &mut out);
+    out
+}
+
+fn collect_module_items(
+    parent: Node<'_>,
+    bytes: &[u8],
+    include_private: bool,
+    out: &mut Vec<String>,
+) {
+    let mut cursor = parent.walk();
+    let children: Vec<Node<'_>> = parent.children(&mut cursor).collect();
+    let mut skip_cfg_test = false;
+
+    for node in children {
+        let kind = node.kind();
+        if kind == "attribute_item" {
+            let txt = node_text(node, bytes);
+            if txt.contains("cfg(test)") {
+                skip_cfg_test = true;
+            }
+            continue;
+        }
+        if kind == "line_comment" || kind == "block_comment" {
+            continue;
+        }
+
+        if skip_cfg_test {
+            skip_cfg_test = false;
+            continue;
+        }
+
+        match kind {
+            "struct_item" | "enum_item" | "union_item" => {
+                if include_private || has_visibility(node) {
+                    out.push(node_text(node, bytes).trim().to_string());
+                }
+            }
+            "type_item" | "const_item" | "static_item" => {
+                if include_private || has_visibility(node) {
+                    out.push(node_text(node, bytes).trim().to_string());
+                }
+            }
+            "use_declaration" => {
+                if has_visibility(node) {
+                    out.push(node_text(node, bytes).trim().to_string());
+                }
+            }
+            "function_item" => {
+                if include_private || has_visibility(node) {
+                    out.push(extract_fn_signature(node, bytes));
+                }
+            }
+            "trait_item" => {
+                if include_private || has_visibility(node) {
+                    out.push(extract_trait_summary(node, bytes));
+                }
+            }
+            "impl_item" => {
+                if let Some(summary) = extract_impl_summary(node, bytes, include_private) {
+                    out.push(summary);
+                }
+            }
+            "mod_item" if (include_private || has_visibility(node)) => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let header = bytes[node.start_byte()..body.start_byte()].trim_ascii();
+                    let header_str = String::from_utf8_lossy(header);
+                    let mut nested = Vec::new();
+                    collect_module_items(body, bytes, include_private, &mut nested);
+                    if nested.is_empty() {
+                        out.push(format!("{header_str} {{}}"));
+                    } else {
+                        let body_text = nested.join("\n  ");
+                        out.push(format!("{header_str} {{\n  {body_text}\n}}"));
+                    }
+                } else {
+                    out.push(node_text(node, bytes).trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_visibility(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|c| c.kind() == "visibility_modifier")
+}
+
+fn extract_fn_signature(node: Node<'_>, bytes: &[u8]) -> String {
+    if let Some(body) = node.child_by_field_name("body") {
+        let sig = bytes[node.start_byte()..body.start_byte()].trim_ascii();
+        format!("{};", String::from_utf8_lossy(sig))
+    } else {
+        node_text(node, bytes).trim().to_string()
+    }
+}
+
+fn extract_trait_summary(node: Node<'_>, bytes: &[u8]) -> String {
+    let Some(body) = node.child_by_field_name("body") else {
+        return node_text(node, bytes).trim().to_string();
+    };
+    let header = String::from_utf8_lossy(bytes[node.start_byte()..body.start_byte()].trim_ascii());
+    let mut members = Vec::new();
+    let mut cursor = body.walk();
+    for child in body.children(&mut cursor) {
+        match child.kind() {
+            "function_signature_item" | "type_item" | "const_item" => {
+                members.push(format!("    {}", node_text(child, bytes).trim()));
+            }
+            "function_item" => {
+                members.push(format!("    {}", extract_fn_signature(child, bytes)));
+            }
+            _ => {}
+        }
+    }
+    if members.is_empty() {
+        format!("{header} {{}}")
+    } else {
+        format!("{header} {{\n{}\n}}", members.join("\n"))
+    }
+}
+
+fn extract_impl_summary(node: Node<'_>, bytes: &[u8], include_private: bool) -> Option<String> {
+    let body = node.child_by_field_name("body")?;
+    let header = String::from_utf8_lossy(bytes[node.start_byte()..body.start_byte()].trim_ascii());
+    let is_trait_impl = node.child_by_field_name("trait").is_some();
+
+    let mut members = Vec::new();
+    let mut cursor = body.walk();
+    for child in body.children(&mut cursor) {
+        match child.kind() {
+            "function_item" => {
+                if is_trait_impl || include_private || has_visibility(child) {
+                    members.push(format!("    {}", extract_fn_signature(child, bytes)));
+                }
+            }
+            "type_item" | "const_item"
+                if (is_trait_impl || include_private || has_visibility(child)) =>
+            {
+                members.push(format!("    {}", node_text(child, bytes).trim()));
+            }
+            _ => {}
+        }
+    }
+    if members.is_empty() && !is_trait_impl {
+        return None;
+    }
+    if members.is_empty() {
+        Some(format!("{header} {{}}"))
+    } else {
+        Some(format!("{header} {{\n{}\n}}", members.join("\n")))
+    }
+}
+
+fn node_text<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {
+    std::str::from_utf8(&bytes[node.start_byte()..node.end_byte()]).unwrap_or("")
+}
+
+fn xml_escape_attr(s: &str) -> String {
+    xml_escape_text(s)
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}

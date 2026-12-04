@@ -1,0 +1,23 @@
+[package]
+name = "anvil-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-ctx = { path = "../anvil-ctx" }
+anvil-git = { path = "../anvil-git" }
+anvil-intent = { path = "../anvil-intent" }
+anvil-review = { path = "../anvil-review" }
+anvil-verify = { path = "../anvil-verify" }
+rmcp = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["client"] }
+serde_yaml = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/anvil-intent",
+    "crates/anvil-git",
+    "crates/anvil-ctx",
+    "crates/anvil-verify",
+    "crates/anvil-review",
+    "crates/anvil-mcp",
+    "crates/anvil-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+git2 = { version = "0.21", default-features = false }
+globset = "0.4"
+ignore = "0.4"
+regex = "1.13"
+rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+schemars = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+similar = "3.2"
+strip-ansi-escapes = "0.2"
+tempfile = "3"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "sync", "time"] }
+tree-sitter = "0.27"
+tree-sitter-rust = "0.24"

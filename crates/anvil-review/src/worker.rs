@@ -230,7 +230,9 @@ pub fn refine_task(
     #[derive(PartialEq, Eq)]
     struct RefineFailureSig {
         verify_clean: bool,
-        blocker: Option<String>,
+        blocker: Option<(String, String)>,
+        tests_failed: i64,
+        failing_tests: Vec<String>,
         findings: Vec<(String, String)>,
     }
 
@@ -285,9 +287,16 @@ pub fn refine_task(
             .map(|f| (f.file.clone(), f.mechanism.clone()))
             .collect();
         finding_sig.sort();
+        let mut failing_tests = verify.checks.failing_tests.clone();
+        failing_tests.sort();
         let failure_sig = RefineFailureSig {
             verify_clean: verify.clean_stamp,
-            blocker: verify.blocker.as_ref().map(|b| b.condition.clone()),
+            blocker: verify
+                .blocker
+                .as_ref()
+                .map(|b| (b.condition.clone(), b.evidence.clone())),
+            tests_failed: verify.checks.tests_failed,
+            failing_tests,
             findings: finding_sig,
         };
         if prev_failure_sig.as_ref() == Some(&failure_sig) {

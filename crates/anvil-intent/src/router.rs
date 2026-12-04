@@ -117,7 +117,7 @@ pub fn route_task_with_policy(
         );
     } else if matches_zone_paths(owned_paths, &pol.trust_zones.guarded_paths) {
         route.trust_zone = Some("guarded".to_string());
-        route.auto_merge_allowed = pol.trust_zones.allow_auto_approve_guarded;
+        route.auto_merge_allowed &= pol.trust_zones.allow_auto_approve_guarded;
         if !pol.trust_zones.allow_auto_approve_guarded {
             route.requires_adversarial_review = true;
         }

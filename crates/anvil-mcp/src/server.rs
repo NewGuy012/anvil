@@ -6,7 +6,7 @@ use anvil_git::{worktree_close, worktree_open};
 use anvil_intent::{
     AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
     FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
-    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, resolve_feature, route_task,
+    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, resolve_feature,
 };
 use anvil_review::{
     DoctorOptions, IngestReviewInput, ReviewPackOptions, apply_finding_patch, build_review_packet,
@@ -966,7 +966,8 @@ impl AnvilMcpServer {
             "intent_create" => run_json::<IntentCreateParams, _, _>(args, |p| {
                 let tier = p.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
                 let mode = p.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let task = IntentStore::open(root)?.create_task(CreateTaskInput {
+                let store = IntentStore::open(root)?;
+                let task = store.create_task(CreateTaskInput {
                     id: p.id,
                     title: p.title,
                     description: p.description.unwrap_or_default(),
@@ -975,7 +976,7 @@ impl AnvilMcpServer {
                     acceptance_criteria: p.acceptance_criteria.unwrap_or_default(),
                     owned_paths: p.owned_paths.unwrap_or_default(),
                 })?;
-                let scale_route = route_task(task.tier, task.mode);
+                let scale_route = store.get_card(&task.id)?.scale_route;
                 Ok(json!({ "task": task, "scale_route": scale_route }))
             }),
             "intent_update" => run_json::<IntentUpdateParams, _, _>(args, |p| {

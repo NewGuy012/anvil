@@ -383,6 +383,7 @@ pub fn git_health_metrics(
         &[
             "log",
             "--first-parent",
+            "--no-renames",
             "-n",
             "500",
             "--format=@@ANVIL@@%H%x09%ct%x09%s",
@@ -449,7 +450,8 @@ pub fn git_health_metrics(
     let cutoff_ts = if window_days == 0 {
         i64::MIN
     } else {
-        rows[0].ts.saturating_sub((window_days as i64) * 86_400)
+        let window_secs = i64::try_from(window_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+        rows[0].ts.saturating_sub(window_secs)
     };
     rows.retain(|r| r.ts >= cutoff_ts);
 
@@ -472,14 +474,19 @@ pub fn git_health_metrics(
             reverts += 1;
         }
 
-        let is_fix_msg = lower.starts_with("fix")
+        let is_fix_msg = lower == "fix"
+            || lower.starts_with("fix:")
+            || lower.starts_with("fix(")
+            || lower.starts_with("fix ")
             || lower.starts_with("hotfix")
             || lower.starts_with("fixup!")
             || lower.starts_with("bugfix");
         let touched_recently = row.files.iter().any(|f| {
-            last_file_ts
-                .get(f)
-                .is_some_and(|prev| row.ts >= *prev && (row.ts - *prev) <= 172_800)
+            last_file_ts.get(f).is_some_and(|prev| {
+                row.ts
+                    .checked_sub(*prev)
+                    .is_some_and(|delta| (0..=172_800).contains(&delta))
+            })
         });
         if is_fix_msg && touched_recently {
             fix_forward_48h += 1;

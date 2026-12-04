@@ -13,7 +13,7 @@ use anvil_intent::{
     AnvilStats, AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory,
     FindingConfidence, FindingSeverity, FindingStatus, IntentStore, ListTasksFilter,
     OpenFindingInput, ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
-    VerifyProfile, resolve_feature, route_task,
+    VerifyProfile, resolve_feature,
 };
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
@@ -565,7 +565,8 @@ fn run() -> Result<ExitCode> {
                 acceptance_criteria,
                 owned_paths,
             } => {
-                let task = IntentStore::open(ws)?.create_task(CreateTaskInput {
+                let store = IntentStore::open(ws)?;
+                let task = store.create_task(CreateTaskInput {
                     id,
                     title,
                     description,
@@ -574,7 +575,7 @@ fn run() -> Result<ExitCode> {
                     acceptance_criteria,
                     owned_paths,
                 })?;
-                let scale_route = route_task(task.tier, task.mode);
+                let scale_route = store.get_card(&task.id)?.scale_route;
                 print_json(&serde_json::json!({ "task": task, "scale_route": scale_route }))?;
             }
             IntentCmd::List { status, tier, mode } => {
@@ -1000,6 +1001,15 @@ fn run() -> Result<ExitCode> {
                     );
                     for g in &report.suggested_guidelines {
                         println!("  - {g}");
+                    }
+                    if !report.graduation_candidates.is_empty() {
+                        println!("Graduation Candidates (Inverse Trust Pyramid):");
+                        for gc in &report.graduation_candidates {
+                            println!(
+                                "  * [{} | {:?}] {} ({}x) — {}",
+                                gc.pyramid_layer, gc.kind, gc.target, gc.count, gc.action
+                            );
+                        }
                     }
                 }
             }

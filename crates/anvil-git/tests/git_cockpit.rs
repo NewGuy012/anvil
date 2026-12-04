@@ -605,4 +605,13 @@ fn git_health_metrics_computes_reverts_fix_forward_and_net_loc() {
         metrics.insertions as isize - metrics.deletions as isize
     );
     assert_eq!(metrics.net_loc, 7);
+
+    // Subjects beginning with "fixture..." must not count as 48h fix-forward, and u64::MAX window must not overflow.
+    fs::write(root.join("src/a.rs"), "line1\nfixture change\n").unwrap();
+    run_git(root, &["add", "src/a.rs"]);
+    run_git(root, &["commit", "-m", "fixture setup for metrics"]);
+
+    let max_window = anvil_git::git_health_metrics(root, u64::MAX).unwrap();
+    assert_eq!(max_window.commits_analyzed, 5);
+    assert_eq!(max_window.fix_forward_48h, 1);
 }

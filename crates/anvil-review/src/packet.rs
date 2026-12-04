@@ -57,11 +57,22 @@ pub fn build_review_packet(
     let target_root = resolve_task_root(root, task_id.as_deref());
 
     let (config, guidelines) = load_review_config(root)?;
-    let (review_type, lenses, custom_instructions) = resolve_lenses(
+    let policy = anvil_intent::load_repo_policy(root)?;
+    let effective_route = task.as_ref().map(|t| {
+        anvil_intent::route_task_with_policy(t.tier, t.mode, &t.owned_paths, policy.as_ref())
+    });
+    let (review_type, mut lenses, custom_instructions) = resolve_lenses(
         opts.review_type.as_deref(),
         &config,
-        task.as_ref().map(|t| t.tier),
+        effective_route.as_ref().map(|r| r.tier),
     );
+    if let Some(ref route) = effective_route {
+        for lens in &route.review_lenses {
+            if !lenses.contains(lens) {
+                lenses.push(lens.clone());
+            }
+        }
+    }
 
     let resolved_base = match opts.base_ref {
         Some(ref r) => r.clone(),

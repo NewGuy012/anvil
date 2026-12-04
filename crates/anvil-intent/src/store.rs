@@ -744,7 +744,9 @@ impl IntentStore {
             .db_path
             .parent()
             .and_then(|p| p.parent())
-            .and_then(|ws| load_repo_policy(ws).ok().flatten());
+            .map(load_repo_policy)
+            .transpose()?
+            .flatten();
         let scale_route =
             route_task_with_policy(task.tier, task.mode, &task.owned_paths, policy.as_ref());
 

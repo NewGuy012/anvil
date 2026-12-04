@@ -623,4 +623,33 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
             .len(),
         0
     );
+
+    // `anvil intent create` applies Trust Zone escalation immediately in returned `scale_route`.
+    fs::write(
+        root.join("anvil.json"),
+        r#"{"trust_zones":{"critical_paths":["src/auth/**"]}}"#,
+    )
+    .unwrap();
+    let crit_create = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "intent",
+            "create",
+            "--id",
+            "CRIT-CLI",
+            "--title",
+            "Auth fix",
+            "--tier",
+            "quick",
+            "--own",
+            "src/auth/mod.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(crit_create.status.success());
+    let created_json: Value = serde_json::from_slice(&crit_create.stdout).unwrap();
+    assert_eq!(created_json["scale_route"]["tier"], "standard");
+    assert_eq!(created_json["scale_route"]["trust_zone"], "critical");
+    assert_eq!(created_json["scale_route"]["auto_merge_allowed"], false);
 }

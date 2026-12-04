@@ -821,4 +821,36 @@ fn trust_zones_elevate_critical_quick_tasks_and_gate_auto_merge() {
     assert_eq!(leaf_card.scale_route.tier, TaskTier::Quick);
     assert!(leaf_card.scale_route.trust_zone.is_none());
     assert!(leaf_card.scale_route.auto_merge_allowed);
+
+    // Standard/Arch tasks in guarded_paths never become auto_merge_allowed even when allow_auto_approve_guarded is true.
+    std::fs::write(
+        dir.path().join("anvil.json"),
+        r#"{
+            "trust_zones": {
+                "critical_paths": ["src/auth/**"],
+                "guarded_paths": ["src/ui/**"],
+                "allow_auto_approve_guarded": true
+            }
+        }"#,
+    )
+    .unwrap();
+    for (tid, tier) in [("STD-G", TaskTier::Standard), ("ARCH-G", TaskTier::Arch)] {
+        store
+            .create_task(CreateTaskInput {
+                id: Some(tid.to_string()),
+                title: "Guarded non-quick task".to_string(),
+                tier: Some(tier),
+                mode: Some(TaskMode::Implement),
+                owned_paths: vec!["src/ui/card.rs".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        let card = store.get_card(tid).unwrap();
+        assert_eq!(card.scale_route.trust_zone.as_deref(), Some("guarded"));
+        assert!(!card.scale_route.auto_merge_allowed);
+    }
+
+    // get_card must fail closed when anvil.json is malformed rather than silently dropping trust_zones.
+    std::fs::write(dir.path().join("anvil.json"), r#"{"command": ["sh"]}"#).unwrap();
+    assert!(store.get_card("CRIT-1").is_err());
 }

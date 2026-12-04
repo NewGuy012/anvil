@@ -1237,3 +1237,115 @@ fn inverse_pyramid_insights_and_refine_circuit_breaker() {
         anvil_intent::AttentionState::NeedsHuman
     );
 }
+
+#[test]
+fn review_pack_critical_trust_zone_escalates_lenses_and_breaker_respects_progress() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "user.name", "Anvil Reviewer"]);
+    run_git(root, &["config", "user.email", "review@example.com"]);
+    fs::create_dir_all(root.join("src/auth")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join(".gitignore"), "/target/\n.anvil/\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"pack_zone_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod auth;\n").unwrap();
+    fs::write(
+        root.join("src/auth/mod.rs"),
+        "pub fn check() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/basic.rs"),
+        "#[test]\nfn check_ok() {\n    assert!(pack_zone_fixture::auth::check());\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("anvil.json"),
+        r#"{"trust_zones":{"critical_paths":["src/auth/**"]}}"#,
+    )
+    .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "initial commit"]);
+
+    let store = IntentStore::open(root).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("QSEC-1".to_string()),
+            title: "Quick auth tweak".to_string(),
+            tier: Some(TaskTier::Quick),
+            owned_paths: vec!["src/auth/mod.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    // build_review_packet applies Trust Zone escalation even for raw Quick tier in SQLite.
+    let pkt = build_review_packet(
+        root,
+        ReviewPackOptions {
+            task_id: Some(task.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(pkt.lenses.contains(&"security".to_string()));
+
+    // Breaker must NOT trip when verify blocker stays `cargo_test_failed` while failing_tests shrinks (2 -> 1 -> 0).
+    fs::write(
+        root.join("tests/basic.rs"),
+        "#[test]\nfn test_alpha() { assert!(!pack_zone_fixture::auth::check()); }\n#[test]\nfn test_beta() { assert!(!pack_zone_fixture::auth::check()); }\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "tests/basic.rs"]);
+    run_git(root, &["commit", "-m", "two failing tests"]);
+
+    let iter_file = root.join(".anvil/fix_stage");
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    fs::write(&iter_file, "0").unwrap();
+    let fixer_script = root.join(".anvil/progress_fixer.sh");
+    fs::write(
+        &fixer_script,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nn=$(($(cat '{0}') + 1))\nprintf '%s' \"$n\" > '{0}'\nif [ \"$n\" = \"1\" ]; then\n  printf '#[test]\\nfn test_alpha() {{ assert!(pack_zone_fixture::auth::check()); }}\\n#[test]\\nfn test_beta() {{ assert!(!pack_zone_fixture::auth::check()); }}\\n' > tests/basic.rs\nelse\n  printf '#[test]\\nfn test_alpha() {{ assert!(pack_zone_fixture::auth::check()); }}\\n#[test]\\nfn test_beta() {{ assert!(pack_zone_fixture::auth::check()); }}\\n' > tests/basic.rs\nfi\n",
+            iter_file.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join(".anvil/worker.json"),
+        r#"{
+            "panel_agents": [
+                {
+                    "name": "clean_rev",
+                    "command": "/bin/sh",
+                    "args": ["-c", "cat >/dev/null; printf '{\"verdict\":\"pass\",\"effort_score\":1,\"risk_level\":\"low\",\"summary_md\":\"clean\",\"findings\":[],\"nitpicks\":[]}'"],
+                    "timeout_secs": 15
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let report = refine_task(
+        root,
+        &task.id,
+        4,
+        &[
+            "/bin/sh".to_string(),
+            fixer_script.to_string_lossy().into_owned(),
+        ],
+        Some("clean_rev"),
+    )
+    .unwrap();
+    assert_eq!(report.iterations, 3, "unexpected report: {report:?}");
+    assert!(report.clean, "expected eventual convergence: {report:?}");
+    assert!(
+        !report.circuit_breaker_tripped,
+        "unexpected breaker: {report:?}"
+    );
+}

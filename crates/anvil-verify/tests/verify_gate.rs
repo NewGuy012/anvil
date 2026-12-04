@@ -176,7 +176,7 @@ fn verify_typescript_auto_formats_checks_lints_tests_and_catches_type_errors() {
     run_git(root, &["config", "user.name", "Anvil Verifier"]);
     run_git(root, &["config", "user.email", "verify@example.com"]);
 
-    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("app")).unwrap();
     fs::write(root.join(".gitignore"), "node_modules/\n.anvil/\n").unwrap();
     fs::write(
         root.join("package.json"),
@@ -195,12 +195,12 @@ fn verify_typescript_auto_formats_checks_lints_tests_and_catches_type_errors() {
     .unwrap();
     // Intentionally unformatted TS file to verify automatic `bun fmt` runs before hashing/checks.
     fs::write(
-        root.join("src/math.ts"),
+        root.join("app/math.ts"),
         "export function add(a:number,b:number):number{return a+b;}\n",
     )
     .unwrap();
     fs::write(
-        root.join("src/math.test.ts"),
+        root.join("app/math.test.ts"),
         "import { expect, test } from \"bun:test\";\nimport { add } from \"./math\";\n\ntest(\"adds\", () => {\n  expect(add(2, 3)).toBe(5);\n});\n",
     )
     .unwrap();
@@ -219,15 +219,15 @@ fn verify_typescript_auto_formats_checks_lints_tests_and_catches_type_errors() {
     assert_eq!(report.checks.tests_failed, 0);
     assert_eq!(report.checks.steps.len(), 4);
 
-    // Confirm auto-formatting mutated src/math.ts cleanly BEFORE the blake3 tree stamp.
-    let formatted = fs::read_to_string(root.join("src/math.ts")).unwrap();
+    // Confirm auto-formatting mutated app/math.ts cleanly BEFORE the blake3 tree stamp.
+    let formatted = fs::read_to_string(root.join("app/math.ts")).unwrap();
     assert!(formatted.contains("export function add(a: number, b: number): number {"));
     let status = verify_status(root, None).expect("status after format");
     assert_eq!(status.stamp_status, StampStatus::Clean);
 
     // Introduce a TypeScript type error and confirm `bun check` fails with a typed blocker.
     fs::write(
-        root.join("src/math.ts"),
+        root.join("app/math.ts"),
         "export function add(a: number, b: number): number {\n  return \"bad\";\n}\n",
     )
     .unwrap();
@@ -255,9 +255,9 @@ fn verify_python_runs_uv_ruff_ty_unittest_and_respects_lease_formatting() {
     run_git(root, &["config", "user.name", "Anvil Verifier"]);
     run_git(root, &["config", "user.email", "verify@example.com"]);
 
-    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("pkg")).unwrap();
     fs::create_dir_all(root.join("tests")).unwrap();
-    fs::write(root.join("src/__init__.py"), "").unwrap();
+    fs::write(root.join("pkg/__init__.py"), "").unwrap();
     fs::write(root.join("tests/__init__.py"), "").unwrap();
     fs::write(root.join(".gitignore"), ".venv/\n__pycache__/\n.anvil/\n").unwrap();
     fs::write(
@@ -266,25 +266,25 @@ fn verify_python_runs_uv_ruff_ty_unittest_and_respects_lease_formatting() {
     )
     .unwrap();
     fs::write(
-        root.join("src/app.py"),
+        root.join("pkg/app.py"),
         "def add(a:int,b:int)->int:\n    return a+b\n",
     )
     .unwrap();
     fs::write(
-        root.join("src/outside.py"),
+        root.join("pkg/outside.py"),
         "def untouched(x:int)->int:\n    return x+1\n",
     )
     .unwrap();
     fs::write(
         root.join("tests/test_app.py"),
-        "import unittest\nfrom src.app import add\n\nclass TestApp(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+        "import unittest\nfrom pkg.app import add\n\nclass TestApp(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
     )
     .unwrap();
 
     run_git(root, &["add", "."]);
     run_git(root, &["commit", "-m", "initial python project"]);
 
-    // Create task & worktree owning only `src/app.py` and `tests/**` (not `src/outside.py`).
+    // Create task & worktree owning only `pkg/app.py` and `tests/**` (not `pkg/outside.py`).
     let store = IntentStore::open(root).expect("open store");
     let task = store
         .create_task(CreateTaskInput {
@@ -294,7 +294,7 @@ fn verify_python_runs_uv_ruff_ty_unittest_and_respects_lease_formatting() {
             tier: None,
             mode: None,
             acceptance_criteria: vec![],
-            owned_paths: vec!["src/app.py".to_string(), "tests/**".to_string()],
+            owned_paths: vec!["pkg/app.py".to_string(), "tests/**".to_string()],
         })
         .expect("create task");
     let lease = worktree_open(root, &task.id, None, task.owned_paths.clone(), None)
@@ -375,9 +375,9 @@ sys.exit(0)
     assert_eq!(report.checks.tests_failed, 0);
     assert_eq!(report.checks.steps.len(), 4);
 
-    // Leased `src/app.py` was auto-formatted; unleased `src/outside.py` was untouched.
-    assert!(fs::read_to_string(wt.join("src/app.py")).unwrap().contains("a: int, b: int"));
-    assert!(fs::read_to_string(wt.join("src/outside.py")).unwrap().contains("x:int"));
+    // Leased `pkg/app.py` was auto-formatted; unleased `pkg/outside.py` was untouched.
+    assert!(fs::read_to_string(wt.join("pkg/app.py")).unwrap().contains("a: int, b: int"));
+    assert!(fs::read_to_string(wt.join("pkg/outside.py")).unwrap().contains("x:int"));
     assert_eq!(
         verify_status(root, Some("PY-1")).unwrap().stamp_status,
         StampStatus::Clean
@@ -385,7 +385,7 @@ sys.exit(0)
 
     // Trigger a `ty` error inside the leased file and confirm `python_typecheck_failed` blocker.
     fs::write(
-        wt.join("src/app.py"),
+        wt.join("pkg/app.py"),
         "# TY_FAIL\ndef add(a: int, b: int) -> int:\n    return a+b\n",
     )
     .unwrap();

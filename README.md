@@ -39,8 +39,25 @@ Relying on prompt instructions alone when letting AI agents edit a repository le
 | **Isolated Worktrees & Path Leases** | Runs each task in `.anvil/worktrees/<task_id>` with `owned_paths` glob allowlists (`.anvil/leases/<task_id>.json`) audited before/after edits and on commit. |
 | **Mechanical Git Guardrails** | `anvil git-guard` blocks destructive Git commands (`reset`, `stash`, `clean`, `--amend`, force/delete `push`) unless you mint a short-lived `0600` override token (`anvil git-override` or `o` in `anvil ui`). |
 | **`HEAD`-Stamped Verification** *(Rust, Python, TypeScript)* | `anvil verify` auto-detects your stack (or takes `--lang`), auto-formats first (scoped to `owned_paths` when leased), and stamps results to `HEAD` + `blake3` tree digest:<br>• **Rust:** auto-format (`cargo fmt` / `rustfmt`), `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and AST anti-tautology test lints.<br>• **Python:** auto-format (`uv run ruff format`), typecheck (`uv run ty check`), lint (`uv run ruff check`), and tests (`uv run pytest` / `unittest`).<br>• **TypeScript:** auto-format (`bun fmt --no-script`), typecheck (`bun check --no-script`), lint (`bun lint --no-script --max-warnings=0`), and tests (`bun test`). |
-| **Local AI Code Review** | Configured via [`REVIEW.md`](REVIEW.md), `anvil review` queues commit diffs with AST blast-radius context, runs Antigravity subagents (`--reviewer`) or CLI panels (`anvil review run`), deduplicates findings, and tracks patches/rebuttals/learnings. |
-| **Live Supervision TUI (`anvil ui`)** | 5-tab cockpit (`Overview`, `Worktrees`, `Verify`, `Findings`, `Summary & PR`) polling `.anvil/` every 2s so you can monitor agents, verify `HEAD`, resolve or patch findings, approve tasks, and build clean `Outcome` / `Verification` / `Risk` PR summaries (`anvil pr-bundle`). |
+| **Local AI Code Review** | Configured via [`REVIEW.md`](REVIEW.md), `anvil review` queues commit diffs with AST blast-radius context (no LLM called until enabled or run manually), runs Antigravity `--reviewer` subagents or CLI panels (`anvil review run`), deduplicates findings, and supports human patch/rebuttal/learning loops. |
+| **Live Supervision TUI (`anvil`)** | 5-tab cockpit (`Overview`, `Worktrees`, `Verify`, `Findings`, `Summary & PR`) polling `.anvil/` every 2s so you can onboard uninitialized repos (**`I`**), monitor agents, verify `HEAD`, resolve or patch findings, approve tasks, and build clean `Outcome` / `Verification` / `Risk` PR summaries (`anvil pr-bundle`). |
+
+## Defaults vs. Opt-In Behaviors
+
+`anvil` activates safe local guardrails and human-in-the-loop supervision out of the box without silently running background LLMs or blocking pushes until you opt in:
+
+| Feature | Status by Default | How to Change / Enable |
+| :--- | :--- | :--- |
+| **Interactive TUI (`anvil`)** | **Default** on bare `anvil` (also `[I] Initialize repo` prompt when uninitialized) | Pass any subcommand (`anvil verify`, `anvil intent ...`); `anvil ui` / `anvil tui` remain aliases. |
+| **Auto-format & `HEAD` verification** | **Default on every verify** (`anvil verify`, MCP `verify_run`, or **`v`** in TUI), scoped to `owned_paths` when leased | Runs `cargo fmt`/`rustfmt`, `uv run ruff format`, or `bun fmt --no-script` before checks; choose a language with `--lang` or check status only with `--status-only`. |
+| **Human review & back-and-forth** | **Default** out of the box in `anvil ui` (**`R`** request changes, **`A`** approve, Tab 4 **`a`**/`x`/`W`/`c`/`l`) and CLI | Works immediately with zero extra config; comments (**`c`**) and learnings (**`l`**) feed into subsequent `review pack` prompts. |
+| **`pre-commit` & `post-commit` hooks** | **Default on `anvil init` / `[I]`** inside Git repos (`pre-commit` audits worktree `owned_paths`; `post-commit` logs commits & queues review metadata) | Pass `anvil init --no-hooks` to skip, or run `anvil hooks uninstall` anytime. |
+| **`pre-push` verification gate hook** | **Opt-in (off by default)** | Enable with `anvil init --pre-push` or `anvil hooks install --pre-push` to block `git push` until `HEAD` verify is clean. |
+| **Commit review job queueing** | **Default when hooks are installed** (`auto_enqueue_on_commit: true`) | Queues `pending` rows in `.anvil/state.db` **without calling an LLM**; disable with `auto_enqueue_on_commit: false` in [`REVIEW.md`](REVIEW.md). |
+| **Auto background CLI adversarial review** | **Opt-in (off by default)** (`auto_run_worker: false`, `panel_agents: []`) | Add `panel_agents` (`claude`, `gemini`, `codex`, or custom CLIs) + `auto_run_worker: true` in [`REVIEW.md`](REVIEW.md), or run manually via `anvil review run` / `anvil review refine`. |
+| **Agent task-tier code review (`ScaleRoute`)** | **Default on `standard` & `arch` tasks** (`quick` skips adversarial review) | Agents use [`code-review`](.agents/skills/code-review/SKILL.md) (`review_pack` -> `review_ingest`); pass `--tier quick` for trivial edits. |
+| **Antigravity MCP server presets** | **`anvil`** (read-write) is ready in [`.agents/mcp_config.json`](.agents/mcp_config.json); **`anvil-reviewer`** & **`anvil-readonly`** start `"disabled": true` | Register `anvil` in Antigravity MCP settings; flip `"disabled": false` on `anvil-reviewer` / `anvil-readonly` to expose separate restricted subagent profiles. |
+| **Destructive Git block (`git-guard`)** | **Enforced when called via `anvil git-guard`** (plain `git` in your shell is not wrapped globally) | Wire agent shells via `anvil git-guard` or deny rules; mint a 120s `0600` override token (`anvil git-override` / **`o`**) when needed. |
 
 ## Quickstart
 
@@ -57,11 +74,11 @@ Relying on prompt instructions alone when letting AI agents edit a repository le
    anvil init
    ```
 
-   One command scaffolds `AGENTS.md`, `CLAUDE.md`, `.agents/`, updates `.gitignore`, installs `pre-commit` + `post-commit` hooks inside Git repos (pass `--no-hooks` to skip or `--pre-push` to block `git push` until `HEAD` verification is clean), and runs `doctor`. *(Or launch bare `anvil` and press **`I`** in the TUI Overview.)*
+   One command scaffolds `AGENTS.md`, `CLAUDE.md`, `.agents/`, updates `.gitignore`, installs `pre-commit` + `post-commit` hooks inside Git repos (pass `--no-hooks` to skip or `--pre-push` to opt into the push gate), and runs `doctor`. *(Or launch bare `anvil` and press **`I`** in the TUI Overview.)*
 
 3. **Attach `anvil` in Antigravity:**
 
-   `anvil init` scaffolds [`.agents/mcp_config.json`](.agents/mcp_config.json) with read-write (`anvil`), review-ledger-only (`anvil-reviewer` via `--reviewer`), and strict read-only (`anvil-readonly` via `--read-only`) server definitions. Register `anvil` in your Antigravity MCP settings so sessions attach its tools.
+   `anvil init` scaffolds [`.agents/mcp_config.json`](.agents/mcp_config.json) with read-write (`anvil`) active plus optional review-ledger-only (`anvil-reviewer` via `--reviewer`) and strict read-only (`anvil-readonly` via `--read-only`) profiles (`"disabled": true` by default). Register `anvil` in your Antigravity MCP settings so sessions attach its tools.
 
 4. **Supervise live in `anvil`** (recommended):
 

@@ -1,4 +1,5 @@
 /target/
 .anvil/
+.agents/plugins/
 **/*.rs.bk
 .DS_Store

@@ -3,6 +3,7 @@ name = "anvil-review"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anvil-git = { path = "../anvil-git" }

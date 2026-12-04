@@ -22,6 +22,8 @@
 ## Quickstart
 
 ```bash
+git clone https://github.com/NewGuy012/anvil.git && cd anvil
+
 # Build the unified release binary referenced by .agents/mcp_config.json
 cargo build --release -p anvil-cli
 

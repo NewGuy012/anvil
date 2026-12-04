@@ -3,6 +3,7 @@ name = "anvil-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anvil-ctx = { path = "../anvil-ctx" }

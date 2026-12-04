@@ -3,6 +3,7 @@ name = "anvil-git"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anvil-intent = { path = "../anvil-intent" }

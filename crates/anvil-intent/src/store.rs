@@ -663,6 +663,20 @@ impl IntentStore {
         })
     }
 
+    /// Sets task `attention` and `attention_msg` without releasing an active claim lease.
+    pub fn flag_task_attention(
+        &self,
+        id: &str,
+        attention: AttentionState,
+        message: Option<String>,
+    ) -> Result<Task> {
+        self.with_task_tx(id, "task_attention_flagged", |_, task| {
+            task.attention = attention;
+            task.attention_msg = message;
+            Ok(())
+        })
+    }
+
     /// Closes a task with explicit verification proof (`closed_sha` + `evidence`).
     pub fn close_task(
         &self,

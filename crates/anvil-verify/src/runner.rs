@@ -8,14 +8,17 @@ use std::process::Command;
 use std::str::FromStr;
 
 use anvil_git::{current_head_sha, get_lease, git_ls_files, resolve_task_root};
-use anvil_intent::{IntentStore, RecordVerifyRunInput, Timestamp, validate_task_id, write_atomic};
+use anvil_intent::{
+    IntentStore, RecordVerifyRunInput, Timestamp, load_repo_policy, validate_task_id, write_atomic,
+};
 
 use crate::anti_tautology::lint_tests_in_diff;
 use crate::error::{Result, VerifyError};
 use crate::model::{
-    Blocker, CheckSummary, StampStatus, TestLintViolation, VerifyLanguage, VerifyOptions,
-    VerifyReport, VerifyStep,
+    Blocker, CheckSummary, PolicyViolation, StampStatus, TestLintViolation, VerifyLanguage,
+    VerifyOptions, VerifyReport, VerifyStep,
 };
+use crate::policy_lint::lint_policy_in_diff;
 
 const IGNORED_DIRS: &[&str] = &[
     ".anvil",
@@ -177,6 +180,7 @@ struct RunState {
     inferences: Vec<String>,
     unverified_assumptions: Vec<String>,
     lint_violations: Vec<TestLintViolation>,
+    policy_violations: Vec<PolicyViolation>,
     tests_passed: i64,
     tests_failed: i64,
     tests_ignored: i64,
@@ -258,9 +262,69 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         }
     }
 
+    // Run anti-tautology test checks across changed Rust, Python, and TypeScript test files.
+    let lint_violations =
+        lint_tests_in_diff(&target_root, opts.base_ref.as_deref(), opts.scan_all_tests)?;
+    let anti_tautology_ok = lint_violations.is_empty();
+    let violation_count = lint_violations.len();
+    state.lint_violations.extend(lint_violations);
+    if languages.contains(&VerifyLanguage::Rust) || !anti_tautology_ok {
+        state.record_step(
+            VerifyStep {
+                language: *languages.first().unwrap_or(&VerifyLanguage::Rust),
+                kind: "test_quality".to_string(),
+                label: "Test quality".to_string(),
+                command: "AST anti-tautology lint".to_string(),
+                passed: anti_tautology_ok,
+            },
+            Vec::new(),
+            format!(
+                "Anti-tautology test lint clean: {anti_tautology_ok} ({violation_count} violation(s))"
+            ),
+        );
+    }
+
+    if let Some(policy) = match load_repo_policy(&target_root)? {
+        Some(p) => Some(p),
+        None => load_repo_policy(workspace_root)?,
+    } {
+        let p_violations = lint_policy_in_diff(
+            workspace_root,
+            &target_root,
+            &policy,
+            opts.task_id.as_deref(),
+            opts.base_ref.as_deref(),
+            opts.scan_all_policy,
+        )?;
+        let policy_ok = p_violations.is_empty();
+        let p_diags: Vec<String> = p_violations
+            .iter()
+            .map(|v| {
+                format!(
+                    "[{}] {}:{}: {} — Remediation: {}",
+                    v.rule_id, v.file, v.line, v.detail, v.remediation
+                )
+            })
+            .collect();
+        let p_count = p_violations.len();
+        state.policy_violations = p_violations;
+        state.record_step(
+            VerifyStep {
+                language: *languages.first().unwrap_or(&VerifyLanguage::Rust),
+                kind: "policy".to_string(),
+                label: "Policy rules".to_string(),
+                command: "anvil.json policy lint".to_string(),
+                passed: policy_ok,
+            },
+            p_diags,
+            format!("Policy rules (`anvil.json`) passed: {policy_ok} ({p_count} violation(s))"),
+        );
+    }
+
     if languages.iter().any(|l| *l != VerifyLanguage::Rust) {
         state.unverified_assumptions.push(
-            "AST anti-tautology test lint currently scans Rust (*.rs) test functions only; Python/TypeScript test bodies were not AST-linted.".to_string(),
+            "Rust tests received full Tree-sitter AST checks; Python/TypeScript test bodies received zero-assertion heuristic checks (source-read/mock AST checks are Rust-only)."
+                .to_string(),
         );
     }
 
@@ -270,13 +334,15 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
     let clippy_ok = step_group_ok(&state.steps, "lint");
     let test_ok = step_group_ok(&state.steps, "test");
     let anti_tautology_ok = state.lint_violations.is_empty();
+    let policy_ok = state.policy_violations.is_empty();
 
     // Single post-run walk feeds both lockfile-free source digest and full workspace tree digest.
     let (source_after, tree_after_opt) = compute_repo_blake3s(&target_root, &head_sha, true)?;
     let tree_after = tree_after_opt.unwrap_or_default();
     let mid_run_mutated = source_before != source_after;
 
-    let checks_passed = format_ok && check_ok && clippy_ok && test_ok && anti_tautology_ok;
+    let checks_passed =
+        format_ok && check_ok && clippy_ok && test_ok && anti_tautology_ok && policy_ok;
     let (clean_stamp, stamped_head, stamp_status) = if checks_passed && !mid_run_mutated {
         (true, Some(head_sha.clone()), StampStatus::Clean)
     } else if !checks_passed {
@@ -305,12 +371,14 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         clippy_ok,
         test_ok,
         anti_tautology_ok,
+        policy_ok,
         tests_passed: state.tests_passed,
         tests_failed: state.tests_failed,
         tests_ignored: state.tests_ignored,
         failing_tests: state.failing_tests,
         diagnostics,
         lint_violations: state.lint_violations,
+        policy_violations: state.policy_violations,
         steps: state.steps,
     };
 
@@ -631,25 +699,6 @@ fn run_rust_checks(
         format!(
             "cargo {} ({scope_label}) passed: {clippy_ok}",
             clippy_args.join(" ")
-        ),
-    );
-
-    let lint_violations =
-        lint_tests_in_diff(target_root, opts.base_ref.as_deref(), opts.scan_all_tests)?;
-    let anti_tautology_ok = lint_violations.is_empty();
-    let violation_count = lint_violations.len();
-    state.lint_violations.extend(lint_violations);
-    state.record_step(
-        VerifyStep {
-            language: VerifyLanguage::Rust,
-            kind: "test_quality".to_string(),
-            label: "Test quality".to_string(),
-            command: "AST anti-tautology lint".to_string(),
-            passed: anti_tautology_ok,
-        },
-        Vec::new(),
-        format!(
-            "AST anti-tautology lint clean: {anti_tautology_ok} ({violation_count} violation(s))"
         ),
     );
 
@@ -1437,6 +1486,19 @@ fn build_blocker(checks: &CheckSummary, mid_run_mutated: bool) -> Blocker {
             action_needed:
                 "Replace source-reading, assertionless, or self-mocking tests with real behavioral tests."
                     .to_string(),
+        };
+    } else if !checks.policy_ok {
+        let first = checks.policy_violations.first();
+        let evidence = first
+            .map(|v| format!("[{}] {}:{} - {}", v.rule_id, v.file, v.line, v.detail))
+            .unwrap_or_else(|| "anvil.json policy violation detected".to_string());
+        let action_needed = first
+            .map(|v| v.remediation.clone())
+            .unwrap_or_else(|| "Fix policy violations reported by `anvil.json`.".to_string());
+        return Blocker {
+            condition: "policy_guard_failed".to_string(),
+            evidence,
+            action_needed,
         };
     } else {
         "test"

@@ -1,0 +1,82 @@
+{
+  "markdown_guard": {
+    "enabled": true,
+    "allow_new_globs": [
+      "README.md",
+      "REVIEW.md",
+      "AGENTS.md",
+      "docs/architecture/**",
+      ".agents/rules/*.md",
+      ".agents/skills/*/SKILL.md"
+    ],
+    "governance_paths": [
+      "AGENTS.md",
+      "REVIEW.md",
+      "anvil.json",
+      ".agents/rules/**",
+      ".agents/skills/**"
+    ]
+  },
+  "comment_guard": {
+    "forbid_suppressions": true,
+    "allow_suppression_globs": [],
+    "forbid_skipped_tests": true,
+    "forbid_inline_comments": false,
+    "allow_comment_prefixes": [
+      "TODO(",
+      "SAFETY:"
+    ]
+  },
+  "structural_rules": [
+    {
+      "id": "no-anyhow-in-libs",
+      "files": [
+        "crates/anvil-*/src/**",
+        "crates/anvil-*/Cargo.toml"
+      ],
+      "exclude": [
+        "crates/anvil-cli/**"
+      ],
+      "forbid_imports": [
+        "anyhow"
+      ],
+      "remediation": "Library crates must use typed thiserror enums; anyhow is permitted only in crates/anvil-cli."
+    },
+    {
+      "id": "keep-tui-feature-isolated",
+      "files": [
+        "crates/anvil-*/src/**",
+        "crates/anvil-cli/src/**"
+      ],
+      "exclude": [
+        "crates/anvil-cli/src/tui/**"
+      ],
+      "forbid_imports": [
+        "ratatui",
+        "crossterm"
+      ],
+      "remediation": "ratatui and crossterm are gated behind the default-on `tui` feature and belong strictly under crates/anvil-cli/src/tui/."
+    },
+    {
+      "id": "anvil-intent-root-dag",
+      "files": [
+        "crates/anvil-intent/src/**",
+        "crates/anvil-intent/Cargo.toml"
+      ],
+      "exclude": [],
+      "forbid_imports": [
+        "anvil_git",
+        "anvil-git",
+        "anvil_ctx",
+        "anvil-ctx",
+        "anvil_verify",
+        "anvil-verify",
+        "anvil_review",
+        "anvil-review",
+        "anvil_mcp",
+        "anvil-mcp"
+      ],
+      "remediation": "anvil-intent sits at the root of the workspace crate DAG and must not depend on higher-level anvil-* crates."
+    }
+  ]
+}

@@ -413,10 +413,7 @@ impl App {
                 &ws,
                 VerifyOptions {
                     task_id,
-                    package: None,
-                    lang: None,
-                    base_ref: None,
-                    scan_all_tests: false,
+                    ..Default::default()
                 },
             )
             .map_err(|e| e.to_string());

@@ -1,17 +1,14 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::process::Command;
 
 use anvil_ctx::{new_rust_parser, visit_ast};
-use anvil_git::{
-    diff_changed_line_ranges, git_ls_files, parse_unified_diff, resolve_merge_base_target,
-};
 use anvil_intent::safe_rel_path;
 use tree_sitter::Node;
 
-use crate::error::{Result, VerifyError};
+use crate::diff_scope::{collect_diff_scope, range_overlaps};
+use crate::error::Result;
 use crate::model::{LintViolationKind, TestLintViolation};
 
 /// Scans added/modified test functions in the current Git diff (or all tests when `scan_all` is true).
@@ -20,11 +17,8 @@ pub fn lint_tests_in_diff(
     base_ref: Option<&str>,
     scan_all: bool,
 ) -> Result<Vec<TestLintViolation>> {
-    let changed_ranges = if scan_all {
-        rust_paths_map(&git_ls_files(repo_root, false)?)
-    } else {
-        collect_diff_line_ranges(repo_root, base_ref)?
-    };
+    let scope = collect_diff_scope(repo_root, base_ref, scan_all)?;
+    let changed_ranges = scope.changed_ranges;
 
     if changed_ranges.is_empty() {
         return Ok(Vec::new());
@@ -44,60 +38,246 @@ pub fn lint_tests_in_diff(
             continue;
         }
         let source = fs::read_to_string(&abs_path)?;
-        let Some(tree) = parser.parse(&source, None) else {
-            continue;
-        };
-        let bytes = source.as_bytes();
-        let file_mocks = collect_file_mock_symbols(tree.root_node(), bytes);
-        let asserting_helpers = collect_asserting_helpers(tree.root_node(), bytes);
-        let test_fns = collect_test_functions(tree.root_node(), bytes);
-
-        for tfn in test_fns {
-            if !scan_all
-                && !ranges.is_empty()
-                && !ranges
-                    .iter()
-                    .any(|(s, e)| tfn.start_line <= *e && tfn.end_line >= *s)
-            {
+        if rel_path.ends_with(".rs") {
+            let Some(tree) = parser.parse(&source, None) else {
                 continue;
-            }
-
-            if let Some(detail) = detect_source_file_read(tfn.node, bytes) {
-                violations.push(TestLintViolation {
-                    file: rel_path.clone(),
-                    test_name: tfn.name.clone(),
-                    line: tfn.start_line,
-                    kind: LintViolationKind::SourceFileRead,
-                    detail,
-                });
-            }
-
-            if !tfn.has_should_panic && !has_assertion(tfn.node, bytes, &asserting_helpers) {
-                violations.push(TestLintViolation {
-                    file: rel_path.clone(),
-                    test_name: tfn.name.clone(),
-                    line: tfn.start_line,
-                    kind: LintViolationKind::ZeroAssertions,
-                    detail: format!(
-                        "test `{}` contains zero assertions (no assert*! macro or #[should_panic])",
-                        tfn.name
-                    ),
-                });
-            }
-
-            if let Some(detail) = detect_mock_under_test(tfn.node, &tfn.name, bytes, &file_mocks) {
-                violations.push(TestLintViolation {
-                    file: rel_path.clone(),
-                    test_name: tfn.name.clone(),
-                    line: tfn.start_line,
-                    kind: LintViolationKind::MocksSymbolUnderTest,
-                    detail,
-                });
-            }
+            };
+            lint_rust_tests(
+                &rel_path,
+                &source,
+                tree.root_node(),
+                &ranges,
+                scan_all,
+                &mut violations,
+            );
+        } else if is_python_test_path(&rel_path) {
+            lint_python_tests(&rel_path, &source, &ranges, scan_all, &mut violations);
+        } else if is_ts_js_test_path(&rel_path) {
+            lint_ts_js_tests(&rel_path, &source, &ranges, scan_all, &mut violations);
         }
     }
 
     Ok(violations)
+}
+
+fn lint_rust_tests(
+    rel_path: &str,
+    source: &str,
+    root: Node<'_>,
+    ranges: &[(usize, usize)],
+    scan_all: bool,
+    violations: &mut Vec<TestLintViolation>,
+) {
+    let bytes = source.as_bytes();
+    let file_mocks = collect_file_mock_symbols(root, bytes);
+    let asserting_helpers = collect_asserting_helpers(root, bytes);
+    let test_fns = collect_test_functions(root, bytes);
+
+    for tfn in test_fns {
+        if !scan_all && !range_overlaps(tfn.start_line, tfn.end_line, ranges) {
+            continue;
+        }
+
+        if let Some(detail) = detect_source_file_read(tfn.node, bytes) {
+            violations.push(TestLintViolation {
+                file: rel_path.to_string(),
+                test_name: tfn.name.clone(),
+                line: tfn.start_line,
+                kind: LintViolationKind::SourceFileRead,
+                detail,
+            });
+        }
+
+        if !tfn.has_should_panic && !has_assertion(tfn.node, bytes, &asserting_helpers) {
+            violations.push(TestLintViolation {
+                file: rel_path.to_string(),
+                test_name: tfn.name.clone(),
+                line: tfn.start_line,
+                kind: LintViolationKind::ZeroAssertions,
+                detail: format!(
+                    "test `{}` contains zero assertions (no assert*! macro or #[should_panic])",
+                    tfn.name
+                ),
+            });
+        }
+
+        if let Some(detail) = detect_mock_under_test(tfn.node, &tfn.name, bytes, &file_mocks) {
+            violations.push(TestLintViolation {
+                file: rel_path.to_string(),
+                test_name: tfn.name.clone(),
+                line: tfn.start_line,
+                kind: LintViolationKind::MocksSymbolUnderTest,
+                detail,
+            });
+        }
+    }
+}
+
+fn is_python_test_path(rel_path: &str) -> bool {
+    if !rel_path.ends_with(".py") {
+        return false;
+    }
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    name.starts_with("test_")
+        || name.ends_with("_test.py")
+        || rel_path.starts_with("tests/")
+        || rel_path.contains("/tests/")
+}
+
+fn is_ts_js_test_path(rel_path: &str) -> bool {
+    [
+        ".test.ts",
+        ".spec.ts",
+        ".test.tsx",
+        ".spec.tsx",
+        ".test.js",
+        ".spec.js",
+        ".test.jsx",
+        ".spec.jsx",
+        ".test.mts",
+        ".spec.mts",
+    ]
+    .iter()
+    .any(|ext| rel_path.ends_with(ext))
+}
+
+fn lint_python_tests(
+    rel_path: &str,
+    source: &str,
+    ranges: &[(usize, usize)],
+    scan_all: bool,
+    violations: &mut Vec<TestLintViolation>,
+) {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim_start();
+        let def_rest = trimmed
+            .strip_prefix("async def ")
+            .or_else(|| trimmed.strip_prefix("def "));
+        let Some(rest) = def_rest else {
+            i += 1;
+            continue;
+        };
+        if !rest.starts_with("test_") {
+            i += 1;
+            continue;
+        }
+        let test_name = rest.split('(').next().unwrap_or("test").trim().to_string();
+        let start_line = i + 1;
+        let base_indent = raw.len() - trimmed.len();
+        let has_xfail = i > 0
+            && lines[..i]
+                .iter()
+                .rev()
+                .take_while(|l| l.trim_start().starts_with('@'))
+                .any(|l| l.contains("xfail") || l.contains("expectedFailure"));
+
+        let mut end_idx = i + 1;
+        while end_idx < lines.len() {
+            let l = lines[end_idx];
+            let t = l.trim_start();
+            if !t.is_empty() && !t.starts_with('#') && (l.len() - t.len()) <= base_indent {
+                break;
+            }
+            end_idx += 1;
+        }
+        let end_line = end_idx;
+
+        if !has_xfail && (scan_all || range_overlaps(start_line, end_line, ranges)) {
+            let has_assert = lines[i + 1..end_idx].iter().any(|l| {
+                let code = l.split('#').next().unwrap_or("").trim();
+                code.starts_with("assert ")
+                    || code.starts_with("assert(")
+                    || code.contains(".assert")
+                    || code.contains("pytest.raises")
+                    || code.contains("assertRaises")
+            });
+            if !has_assert {
+                violations.push(TestLintViolation {
+                    file: rel_path.to_string(),
+                    test_name: test_name.clone(),
+                    line: start_line,
+                    kind: LintViolationKind::ZeroAssertions,
+                    detail: format!(
+                        "Python test `{test_name}` contains zero assertions (no assert/pytest.raises/self.assert*)"
+                    ),
+                });
+            }
+        }
+        i = end_idx;
+    }
+}
+
+fn lint_ts_js_tests(
+    rel_path: &str,
+    source: &str,
+    ranges: &[(usize, usize)],
+    scan_all: bool,
+    violations: &mut Vec<TestLintViolation>,
+) {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        let is_test_call = (trimmed.starts_with("test(") || trimmed.starts_with("it("))
+            && !trimmed.starts_with("test.skip")
+            && !trimmed.starts_with("it.skip");
+        if !is_test_call {
+            i += 1;
+            continue;
+        }
+        let start_line = i + 1;
+        let test_name = extract_first_quoted(trimmed).unwrap_or_else(|| "<anonymous>".to_string());
+        let mut depth = 0i32;
+        let mut seen_open = false;
+        let mut end_idx = i;
+        while end_idx < lines.len() {
+            for ch in lines[end_idx].chars() {
+                if ch == '{' {
+                    depth += 1;
+                    seen_open = true;
+                } else if ch == '}' && seen_open {
+                    depth -= 1;
+                }
+            }
+            if seen_open && depth <= 0 {
+                break;
+            }
+            end_idx += 1;
+        }
+        let end_line = (end_idx + 1).min(lines.len());
+        if seen_open && (scan_all || range_overlaps(start_line, end_line, ranges)) {
+            let body = lines[i..=end_idx.min(lines.len() - 1)].join("\n");
+            let has_assert =
+                body.contains("expect(") || body.contains("assert(") || body.contains("assert.");
+            if !has_assert {
+                violations.push(TestLintViolation {
+                    file: rel_path.to_string(),
+                    test_name: test_name.clone(),
+                    line: start_line,
+                    kind: LintViolationKind::ZeroAssertions,
+                    detail: format!(
+                        "TypeScript/JS test `{test_name}` contains zero assertions (no expect()/assert)"
+                    ),
+                });
+            }
+        }
+        i = end_idx + 1;
+    }
+}
+
+fn extract_first_quoted(s: &str) -> Option<String> {
+    for quote in ['"', '\'', '`'] {
+        if let Some(start) = s.find(quote) {
+            let rest = &s[start + 1..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
 }
 
 struct TestFnInfo<'a> {
@@ -106,56 +286,6 @@ struct TestFnInfo<'a> {
     end_line: usize,
     has_should_panic: bool,
     node: Node<'a>,
-}
-
-fn rust_paths_map(paths: &[String]) -> BTreeMap<String, Vec<(usize, usize)>> {
-    let mut map = BTreeMap::new();
-    for rel in paths {
-        if rel.ends_with(".rs") && !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
-            map.insert(rel.clone(), vec![(1, usize::MAX)]);
-        }
-    }
-    map
-}
-
-fn collect_diff_line_ranges(
-    repo_root: &Path,
-    base_ref: Option<&str>,
-) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
-    if let Some(r) = base_ref
-        && (r.is_empty()
-            || r.starts_with('-')
-            || r.contains('\0')
-            || r.chars().any(char::is_whitespace))
-    {
-        return Err(VerifyError::Command(format!("invalid base_ref `{r}`")));
-    }
-
-    let diff_target = resolve_merge_base_target(repo_root, base_ref)?;
-    let mut ranges: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-
-    if !diff_target.is_empty() {
-        let diff_out = Command::new("git")
-            .args(["diff", "-U0", &diff_target, "--", "*.rs"])
-            .current_dir(repo_root)
-            .output()?;
-        if diff_out.status.success() {
-            let parsed = parse_unified_diff(&String::from_utf8_lossy(&diff_out.stdout));
-            for (path, file_ranges) in diff_changed_line_ranges(&parsed) {
-                if path.ends_with(".rs") {
-                    ranges.insert(path, file_ranges);
-                }
-            }
-        }
-    }
-
-    for rel in git_ls_files(repo_root, true)? {
-        if rel.ends_with(".rs") && !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
-            ranges.entry(rel).or_default().push((1, usize::MAX));
-        }
-    }
-
-    Ok(ranges)
 }
 
 fn txt<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {

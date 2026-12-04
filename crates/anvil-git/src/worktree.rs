@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anvil_intent::{
-    GlobMatcher, IntentStore, TaskStatus, Timestamp, UpdateTaskInput, lexical_clean, safe_rel_path,
-    validate_task_id, write_atomic,
+    AttentionState, GlobMatcher, IntentStore, RepoPolicy, TaskStatus, Timestamp, UpdateTaskInput,
+    lexical_clean, load_repo_policy, safe_rel_path, validate_task_id, write_atomic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -384,14 +384,106 @@ pub fn audit_snapshot_against_lease(
     Ok(dirty)
 }
 
-/// Audits all dirty/untracked/staged files inside the worktree against the task's `owned_paths` lease.
+/// Audits all dirty/untracked/staged files inside the worktree against the task's `owned_paths` lease
+/// and optional `anvil.json` Markdown/governance policies.
 pub fn audit_worktree_leases(
     workspace_root: impl AsRef<Path>,
     task_id: &str,
 ) -> Result<Vec<String>> {
-    let lease = get_lease(workspace_root.as_ref(), task_id)?;
+    let root = workspace_root.as_ref();
+    let lease = get_lease(root, task_id)?;
     let snapshot = git_status_snapshot(&lease.worktree_path)?;
-    audit_snapshot_against_lease(&lease, &snapshot)
+    let dirty = audit_snapshot_against_lease(&lease, &snapshot)?;
+
+    let policy = match load_repo_policy(root)? {
+        Some(p) => Some(p),
+        None => load_repo_policy(&lease.worktree_path)?,
+    };
+    if let Some(ref pol) = policy {
+        let gov_hits = audit_markdown_and_governance(&lease, &snapshot, pol)?;
+        if !gov_hits.is_empty()
+            && let Ok(store) = IntentStore::open(root)
+            && let Ok(task) = store.get_task(task_id)
+        {
+            let msg = format!("Governance file(s) modified: {}", gov_hits.join(", "));
+            if task.attention != AttentionState::NeedsHuman
+                || task.attention_msg.as_deref() != Some(msg.as_str())
+            {
+                let _ = store.flag_task_attention(task_id, AttentionState::NeedsHuman, Some(msg));
+            }
+        }
+    }
+
+    Ok(dirty)
+}
+
+fn is_markdown_path(norm: &str) -> bool {
+    let lower = norm.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+fn is_literal_lease_entry(pat: &str) -> bool {
+    !pat.contains(['*', '?', '[', '{'])
+}
+
+fn file_exists_in_head(worktree_root: &Path, norm_rel: &str) -> bool {
+    let spec = format!("HEAD:{norm_rel}");
+    run_git_raw(worktree_root, &["cat-file", "-e", &spec]).is_ok_and(|out| out.status.success())
+}
+
+/// Checks dirty worktree paths against `RepoPolicy.markdown_guard`, rejecting unsolicited new Markdown
+/// and returning any modified governance paths.
+pub fn audit_markdown_and_governance(
+    lease: &WorktreeLease,
+    snapshot: &GitStatusSnapshot,
+    policy: &RepoPolicy,
+) -> Result<Vec<String>> {
+    let dirty = snapshot.dirty_paths();
+    let untracked: std::collections::BTreeSet<String> = snapshot
+        .untracked
+        .iter()
+        .map(|p| p.replace('\\', "/"))
+        .collect();
+
+    if policy.markdown_guard.enabled {
+        let allow_matcher = GlobMatcher::compile(&policy.markdown_guard.allow_new_globs)?;
+        let exact_leases: Vec<String> = lease
+            .owned_paths
+            .iter()
+            .filter(|p| is_literal_lease_entry(p))
+            .cloned()
+            .collect();
+        let exact_matcher = GlobMatcher::compile(&exact_leases)?;
+
+        for path in &dirty {
+            let norm = path.replace('\\', "/");
+            if !is_markdown_path(&norm) {
+                continue;
+            }
+            let is_new =
+                untracked.contains(&norm) || !file_exists_in_head(&lease.worktree_path, &norm);
+            if is_new && !allow_matcher.is_match(&norm) && !exact_matcher.is_match(&norm) {
+                return Err(GitError::PolicyViolation {
+                    rule: "markdown_guard".to_string(),
+                    path: norm,
+                    detail: "unsolicited new Markdown file outside allow_new_globs and without an exact path lease".to_string(),
+                });
+            }
+        }
+    }
+
+    if policy.markdown_guard.governance_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let gov_matcher = GlobMatcher::compile(&policy.markdown_guard.governance_paths)?;
+    let mut gov_hits = Vec::new();
+    for path in &dirty {
+        let norm = path.replace('\\', "/");
+        if gov_matcher.is_match(&norm) {
+            gov_hits.push(norm);
+        }
+    }
+    Ok(gov_hits)
 }
 
 /// Runs a command inside `task_id`'s worktree and optionally enforces `owned_paths` afterwards.

@@ -446,3 +446,55 @@ fn timestamp_rfc3339_and_glob_matcher_behave_accurately() {
     assert!(GlobMatcher::compile_one("crates/[unclosed").is_err());
     assert!(GlobMatcher::compile_one("crates/{a,b").is_err());
 }
+
+#[test]
+fn repo_policy_validates_schema_rejects_exec_keys_and_symlinks() {
+    use anvil_intent::{load_repo_policy, parse_repo_policy_str};
+
+    let empty_dir = TempDir::new().unwrap();
+    assert!(load_repo_policy(empty_dir.path()).unwrap().is_none());
+
+    let valid = parse_repo_policy_str(
+        r#"{
+            "markdown_guard": { "enabled": true, "allow_new_globs": ["docs/**"], "governance_paths": ["AGENTS.md"] },
+            "comment_guard": { "forbid_suppressions": true, "forbid_skipped_tests": true },
+            "structural_rules": [{
+                "id": "no-anyhow",
+                "files": ["crates/**"],
+                "forbid_imports": ["anyhow"],
+                "remediation": "Use thiserror."
+            }]
+        }"#,
+    )
+    .unwrap();
+    assert!(valid.markdown_guard.enabled);
+    assert_eq!(valid.structural_rules[0].id, "no-anyhow");
+
+    // Reject executable keys, duplicate IDs, missing remediation, and bad globs.
+    assert!(parse_repo_policy_str(r#"{"command": ["sh"]}"#).is_err());
+    assert!(parse_repo_policy_str(r#"{"verify_commands": {}}"#).is_err());
+    assert!(parse_repo_policy_str(r#"{"unknown_key": true}"#).is_err());
+    assert!(
+        parse_repo_policy_str(
+            r#"{"structural_rules": [{"id": "dup", "files": ["**"], "forbid_imports": ["a"], "remediation": "x"}, {"id": "dup", "files": ["**"], "forbid_imports": ["b"], "remediation": "y"}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_repo_policy_str(
+            r#"{"structural_rules": [{"id": "empty-rem", "files": ["**"], "forbid_imports": ["a"], "remediation": "  "}]}"#
+        )
+        .is_err()
+    );
+    assert!(parse_repo_policy_str(r#"{"markdown_guard": {"allow_new_globs": ["[bad"]}}"#).is_err());
+
+    #[cfg(unix)]
+    {
+        let out = TempDir::new().unwrap();
+        std::fs::write(out.path().join("p.json"), "{}").unwrap();
+        let sym_ws = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(out.path().join("p.json"), sym_ws.path().join("anvil.json"))
+            .unwrap();
+        assert!(load_repo_policy(sym_ws.path()).is_err());
+    }
+}

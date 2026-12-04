@@ -236,10 +236,7 @@ pub fn refine_task(
             root,
             VerifyOptions {
                 task_id: Some(task_id.to_string()),
-                package: None,
-                lang: None,
-                base_ref: None,
-                scan_all_tests: false,
+                ..Default::default()
             },
         )?;
         history.push(format!(

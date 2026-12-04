@@ -84,6 +84,29 @@ pub struct TestLintViolation {
     pub detail: String,
 }
 
+/// Category of deterministic `anvil.json` policy violation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyViolationKind {
+    ForbiddenImport,
+    ForbiddenPattern,
+    LintSuppression,
+    SkippedTest,
+    InlineComment,
+    UnsolicitedMarkdown,
+}
+
+/// Single deterministic policy violation emitted with self-teaching remediation guidance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyViolation {
+    pub rule_id: String,
+    pub file: String,
+    pub line: usize,
+    pub kind: PolicyViolationKind,
+    pub detail: String,
+    pub remediation: String,
+}
+
 /// Individual check step executed during verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyStep {
@@ -94,8 +117,12 @@ pub struct VerifyStep {
     pub passed: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Aggregated check summary inside a verification report.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckSummary {
     pub scope: String,
     #[serde(default)]
@@ -104,6 +131,8 @@ pub struct CheckSummary {
     pub clippy_ok: bool,
     pub test_ok: bool,
     pub anti_tautology_ok: bool,
+    #[serde(default = "default_true")]
+    pub policy_ok: bool,
     pub tests_passed: i64,
     pub tests_failed: i64,
     pub tests_ignored: i64,
@@ -111,7 +140,31 @@ pub struct CheckSummary {
     pub diagnostics: Vec<String>,
     pub lint_violations: Vec<TestLintViolation>,
     #[serde(default)]
+    pub policy_violations: Vec<PolicyViolation>,
+    #[serde(default)]
     pub steps: Vec<VerifyStep>,
+}
+
+impl Default for CheckSummary {
+    fn default() -> Self {
+        Self {
+            scope: String::new(),
+            languages: Vec::new(),
+            check_ok: false,
+            clippy_ok: false,
+            test_ok: false,
+            anti_tautology_ok: false,
+            policy_ok: true,
+            tests_passed: 0,
+            tests_failed: 0,
+            tests_ignored: 0,
+            failing_tests: Vec::new(),
+            diagnostics: Vec::new(),
+            lint_violations: Vec::new(),
+            policy_violations: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
 }
 
 /// Epistemic verification report stamped with `HEAD` and workspace `blake3` digest.
@@ -140,4 +193,5 @@ pub struct VerifyOptions {
     pub lang: Option<String>,
     pub base_ref: Option<String>,
     pub scan_all_tests: bool,
+    pub scan_all_policy: bool,
 }

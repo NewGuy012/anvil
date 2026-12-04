@@ -98,6 +98,8 @@ enum Commands {
         base_ref: Option<String>,
         #[arg(long)]
         scan_all_tests: bool,
+        #[arg(long)]
+        scan_all_policy: bool,
         /// Inspect persisted stamp validity without re-running checks.
         #[arg(long)]
         status_only: bool,
@@ -750,6 +752,7 @@ fn run() -> Result<ExitCode> {
             lang,
             base_ref,
             scan_all_tests,
+            scan_all_policy,
             status_only,
         } => {
             let report = if status_only {
@@ -763,6 +766,7 @@ fn run() -> Result<ExitCode> {
                         lang,
                         base_ref,
                         scan_all_tests,
+                        scan_all_policy,
                     },
                 )?
             };

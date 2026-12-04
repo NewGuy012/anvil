@@ -504,3 +504,65 @@ fn unified_diff_merge_base_hunk_hash_and_lease_checked_patch_application() {
         assert!(worktree_list(root).is_err());
     }
 }
+
+#[test]
+fn markdown_guard_blocks_unsolicited_md_and_governance_edit_flags_needs_human() {
+    let repo = init_test_repo();
+    let root = repo.path();
+
+    fs::write(
+        root.join("anvil.json"),
+        serde_json::json!({
+            "markdown_guard": {
+                "enabled": true,
+                "allow_new_globs": ["docs/architecture/**"],
+                "governance_paths": ["AGENTS.md", "anvil.json"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("AGENTS.md"), "# Rules\n").unwrap();
+    fs::create_dir_all(root.join("docs/architecture")).unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "add policy and governance"]);
+
+    let store = IntentStore::open(root).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("MD-1".to_string()),
+            title: "Policy audit test".to_string(),
+            owned_paths: vec!["**".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    let lease = worktree_open(root, &task.id, None, vec!["**".to_string()], None).unwrap();
+
+    // Unsolicited new Markdown file outside allow_new_globs and without exact literal lease fails audit.
+    fs::write(lease.worktree_path.join("NOTES.md"), "# unsolicited\n").unwrap();
+    let err = audit_worktree_leases(root, &task.id).unwrap_err();
+    assert!(matches!(err, GitError::PolicyViolation { .. }), "got {err}");
+    fs::remove_file(lease.worktree_path.join("NOTES.md")).unwrap();
+
+    // New doc under allow_new_globs passes audit.
+    fs::create_dir_all(lease.worktree_path.join("docs/architecture")).unwrap();
+    fs::write(
+        lease.worktree_path.join("docs/architecture/design.md"),
+        "# Living doc\n",
+    )
+    .unwrap();
+    audit_worktree_leases(root, &task.id).unwrap();
+
+    // Editing a governance file flags the task as needs_human.
+    fs::write(lease.worktree_path.join("AGENTS.md"), "# Modified rules\n").unwrap();
+    audit_worktree_leases(root, &task.id).unwrap();
+    let updated = store.get_task(&task.id).unwrap();
+    assert_eq!(updated.attention, anvil_intent::AttentionState::NeedsHuman);
+    assert!(
+        updated
+            .attention_msg
+            .as_deref()
+            .unwrap_or("")
+            .contains("AGENTS.md")
+    );
+}

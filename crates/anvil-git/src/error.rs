@@ -33,6 +33,13 @@ pub enum GitError {
         owned_paths: Vec<String>,
     },
 
+    #[error("policy violation ({rule}) at '{path}': {detail}")]
+    PolicyViolation {
+        rule: String,
+        path: String,
+        detail: String,
+    },
+
     #[error("patch conflict: {0}")]
     PatchConflict(String),
 }

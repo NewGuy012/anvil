@@ -163,6 +163,7 @@ pub struct VerifyParams {
     pub lang: Option<String>,
     pub base_ref: Option<String>,
     pub scan_all_tests: Option<bool>,
+    pub scan_all_policy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

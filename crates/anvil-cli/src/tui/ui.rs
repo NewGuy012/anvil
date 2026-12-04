@@ -1126,6 +1126,23 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
             }
             right_lines.push(Line::from(""));
         }
+        if !v.checks.policy_violations.is_empty() {
+            right_lines.push(Line::from(Span::styled(
+                "Policy Guard Violations",
+                Style::default().fg(ERR_FG).add_modifier(Modifier::BOLD),
+            )));
+            for pv in &v.checks.policy_violations {
+                right_lines.push(Line::from(format!(
+                    "  • [{}] {}:{} — {}",
+                    pv.rule_id, pv.file, pv.line, pv.detail
+                )));
+                right_lines.push(Line::from(Span::styled(
+                    format!("    Fix: {}", pv.remediation),
+                    Style::default().fg(WARN_FG),
+                )));
+            }
+            right_lines.push(Line::from(""));
+        }
         if !v.checks.diagnostics.is_empty() {
             right_lines.push(Line::from(Span::styled(
                 "Diagnostics",

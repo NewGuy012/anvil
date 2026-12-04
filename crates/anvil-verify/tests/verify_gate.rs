@@ -569,3 +569,190 @@ sys.exit(0)
         ty_fail.checks.diagnostics
     );
 }
+
+#[test]
+fn verify_enforces_structural_rules_suppression_skip_comment_and_markdown_policies() {
+    let dir = init_cargo_git_project();
+    let root = dir.path();
+
+    fs::write(
+        root.join("anvil.json"),
+        serde_json::json!({
+            "markdown_guard": {
+                "enabled": true,
+                "allow_new_globs": ["docs/**"],
+                "governance_paths": ["AGENTS.md"]
+            },
+            "comment_guard": {
+                "forbid_suppressions": true,
+                "forbid_skipped_tests": true,
+                "forbid_inline_comments": true,
+                "allow_comment_prefixes": ["SAFETY:"]
+            },
+            "structural_rules": [
+                {
+                    "id": "no-badmod-import",
+                    "files": ["src/**"],
+                    "exclude": ["src/owned.rs"],
+                    "forbid_imports": ["std::sync"],
+                    "remediation": "Avoid std::sync in this module; pass state explicitly."
+                },
+                {
+                    "id": "hot-path-no-clone",
+                    "files": ["src/*.hot.rs"],
+                    "forbid_patterns": [".clone()"],
+                    "remediation": "Hot path runs every tick; borrow instead of cloning."
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "add anvil.json"]);
+
+    // Baseline clean repo passes policy checks.
+    let clean = verify_run(root, VerifyOptions::default()).unwrap();
+    assert!(clean.clean_stamp, "blocker={:?}", clean.blocker);
+    assert!(clean.checks.policy_ok);
+
+    // Trigger import wall, hot-path pattern, suppression, skipped test, inline comment, and unsolicited md.
+    fs::write(
+        root.join("src/unowned.rs"),
+        "use std::sync::Mutex;\n// workaround comment\n#[allow(dead_code)]\npub fn bad(m: Mutex<i32>) -> i32 { *m.lock().unwrap() }\npub fn unowned_fn(y: i32) -> i32 { y + 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/tick.hot.rs"),
+        "pub fn tick(s: &str) -> String {\n    s.to_string().clone()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod owned;\npub mod unowned;\npub fn calculate_sum(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/behavior.rs"),
+        "use dummy_crate::calculate_sum;\n\n#[test]\nfn calculates_real_sum() {\n    assert_eq!(calculate_sum(2, 3), 5);\n}\n\n#[test]\n#[ignore]\nfn skipped_case() {\n    assert_eq!(1, 1);\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("SCRATCH.md"), "# temp\n").unwrap();
+
+    let failed = verify_run(root, VerifyOptions::default()).unwrap();
+    assert!(!failed.clean_stamp);
+    assert!(!failed.checks.policy_ok);
+    let kinds: Vec<_> = failed
+        .checks
+        .policy_violations
+        .iter()
+        .map(|v| v.kind)
+        .collect();
+    assert!(kinds.contains(&anvil_verify::PolicyViolationKind::ForbiddenImport));
+    assert!(kinds.contains(&anvil_verify::PolicyViolationKind::ForbiddenPattern));
+    assert!(kinds.contains(&anvil_verify::PolicyViolationKind::LintSuppression));
+    assert!(kinds.contains(&anvil_verify::PolicyViolationKind::SkippedTest));
+    assert!(kinds.contains(&anvil_verify::PolicyViolationKind::InlineComment));
+    assert!(kinds.contains(&anvil_verify::PolicyViolationKind::UnsolicitedMarkdown));
+    assert_eq!(
+        failed.blocker.as_ref().map(|b| b.condition.as_str()),
+        Some("policy_guard_failed")
+    );
+    assert!(
+        failed
+            .checks
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("Hot path runs every tick")),
+        "expected self-teaching remediation in diagnostics: {:?}",
+        failed.checks.diagnostics
+    );
+
+    // Fix violations, keeping a doc comment (`///`) and allowed prefix (`// SAFETY:`).
+    fs::remove_file(root.join("SCRATCH.md")).unwrap();
+    fs::remove_file(root.join("src/tick.hot.rs")).unwrap();
+    fs::write(
+        root.join("src/unowned.rs"),
+        "/// Public helper doc.\n// SAFETY: pure integer arithmetic.\npub fn unowned_fn(y: i32) -> i32 {\n    y + 2\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/behavior.rs"),
+        "use dummy_crate::calculate_sum;\n\n#[test]\nfn calculates_real_sum() {\n    assert_eq!(calculate_sum(2, 3), 5);\n}\n",
+    )
+    .unwrap();
+
+    let fixed = verify_run(root, VerifyOptions::default()).unwrap();
+    assert!(fixed.clean_stamp, "blocker={:?}", fixed.blocker);
+    assert!(fixed.checks.policy_ok);
+    assert!(fixed.checks.policy_violations.is_empty());
+}
+
+#[test]
+fn verify_catches_python_and_typescript_zero_assertion_tests() {
+    // 1. TypeScript assertionless test + @ts-ignore check.
+    let ts_dir = TempDir::new().unwrap();
+    let ts_root = ts_dir.path();
+    run_git(ts_root, &["init", "-b", "main"]);
+    run_git(ts_root, &["config", "user.name", "Anvil Test"]);
+    run_git(ts_root, &["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(ts_root.join("app")).unwrap();
+    fs::write(ts_root.join(".gitignore"), "node_modules/\n.anvil/\n").unwrap();
+    fs::write(
+        ts_root.join("package.json"),
+        "{\"name\":\"ts-taut\",\"version\":\"0.1.0\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_root.join("tsconfig.json"),
+        "{\"compilerOptions\":{\"strict\":true,\"target\":\"ESNext\",\"module\":\"ESNext\",\"noEmit\":true}}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_root.join("types.d.ts"),
+        "declare module \"bun:test\" {\n  export function test(name: string, fn: () => void): void;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_root.join("app/empty.test.ts"),
+        "import { test } from \"bun:test\";\n\ntest(\"no assertions\", () => {\n  const x = 1 + 1;\n  void x;\n});\n",
+    )
+    .unwrap();
+    run_git(ts_root, &["add", "."]);
+    run_git(ts_root, &["commit", "-m", "init ts"]);
+
+    let ts_rep = verify_run(
+        ts_root,
+        VerifyOptions {
+            scan_all_tests: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!ts_rep.clean_stamp);
+    assert!(!ts_rep.checks.anti_tautology_ok);
+    assert!(
+        ts_rep
+            .checks
+            .lint_violations
+            .iter()
+            .any(|v| v.kind == LintViolationKind::ZeroAssertions && v.test_name == "no assertions")
+    );
+
+    // 2. Python assertionless test check via lint_tests_in_diff.
+    let py_dir = TempDir::new().unwrap();
+    let py_root = py_dir.path();
+    run_git(py_root, &["init", "-b", "main"]);
+    run_git(py_root, &["config", "user.name", "Anvil Test"]);
+    run_git(py_root, &["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(py_root.join("tests")).unwrap();
+    fs::write(
+        py_root.join("tests/test_empty.py"),
+        "def test_nothing():\n    x = 1 + 1\n    return x\n",
+    )
+    .unwrap();
+    let py_viols = anvil_verify::lint_tests_in_diff(py_root, None, false).unwrap();
+    assert_eq!(py_viols.len(), 1);
+    assert_eq!(py_viols[0].kind, LintViolationKind::ZeroAssertions);
+    assert_eq!(py_viols[0].test_name, "test_nothing");
+}

@@ -3,6 +3,7 @@
 pub mod error;
 pub mod glob;
 pub mod model;
+pub mod policy;
 pub mod review_store;
 pub mod router;
 pub mod store;
@@ -17,6 +18,11 @@ pub use model::{
     RecordVerifyRunInput, ReviewJob, ReviewJobStatus, ReviewVerdict, RiskLevel, ScaleRoute, Task,
     TaskCard, TaskMode, TaskStats, TaskStatus, TaskTier, UpdateTaskInput, VerifyRunRecord,
     WalkthroughFile,
+};
+pub use policy::{
+    CommentGuardConfig, MAX_POLICY_BYTES, MarkdownGuardConfig, RepoPolicy, StructuralRule,
+    load_repo_policy, parse_repo_policy_str, read_bounded_file, reject_if_symlink,
+    validate_repo_policy,
 };
 pub use router::{route_task, suggest_tier};
 pub use store::{

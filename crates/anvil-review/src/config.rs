@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
-use anvil_intent::{FindingConfidence, FindingSeverity, TaskTier};
+use anvil_intent::{
+    FindingConfidence, FindingSeverity, TaskTier, read_bounded_file, reject_if_symlink,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -103,32 +104,10 @@ pub fn load_worker_config(workspace_root: &Path) -> Result<WorkerConfig> {
     Ok(WorkerConfig::default())
 }
 
-fn reject_if_symlink(path: &Path, label: &str) -> Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(ReviewError::InvalidInput(format!(
-            "{label} '{}' cannot be a symlink",
-            path.display()
-        ))),
-        Ok(meta) => Ok(Some(meta)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
-    let Some(meta) = reject_if_symlink(path, "worker config")? else {
+    let Some(raw) = read_bounded_file(path, MAX_REVIEW_MD_BYTES, "worker config")? else {
         return Ok(None);
     };
-    if !meta.is_file() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(path)?;
-    if raw.len() > MAX_REVIEW_MD_BYTES {
-        return Err(ReviewError::InvalidInput(format!(
-            "worker config '{}' exceeds {MAX_REVIEW_MD_BYTES} byte limit",
-            path.display()
-        )));
-    }
     let cfg = serde_json::from_str::<WorkerConfig>(&raw).map_err(|e| {
         ReviewError::InvalidInput(format!("invalid worker config '{}': {e}", path.display()))
     })?;
@@ -138,20 +117,10 @@ fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
 /// Loads unified review settings and Markdown guidelines from root `REVIEW.md`.
 pub fn load_review_config(workspace_root: &Path) -> Result<(ReviewConfig, Option<String>)> {
     let review_md_path = workspace_root.join("REVIEW.md");
-    let Some(meta) = reject_if_symlink(&review_md_path, "REVIEW.md")? else {
+    let Some(content) = read_bounded_file(&review_md_path, MAX_REVIEW_MD_BYTES, "REVIEW.md")?
+    else {
         return Ok((ReviewConfig::default(), None));
     };
-    if !meta.is_file() {
-        return Ok((ReviewConfig::default(), None));
-    }
-
-    let content = fs::read_to_string(&review_md_path)?;
-    if content.len() > MAX_REVIEW_MD_BYTES {
-        return Err(ReviewError::InvalidInput(format!(
-            "REVIEW.md exceeds {MAX_REVIEW_MD_BYTES} byte limit ({} bytes)",
-            content.len()
-        )));
-    }
 
     parse_review_md(&content)
 }

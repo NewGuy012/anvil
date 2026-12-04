@@ -558,6 +558,12 @@ const TOOLS: &[ToolDef] = &[
                 false,
                 "Scan all tests in the repository instead of only diff-modified tests.",
             ),
+            field(
+                "scan_all_policy",
+                FieldKind::Bool,
+                false,
+                "Scan all tracked files against anvil.json structural/comment rules instead of only diff-modified files.",
+            ),
         ],
     },
     ToolDef {
@@ -1009,6 +1015,7 @@ impl AnvilMcpServer {
                         lang: p.lang,
                         base_ref: p.base_ref,
                         scan_all_tests: p.scan_all_tests.unwrap_or(false),
+                        scan_all_policy: p.scan_all_policy.unwrap_or(false),
                     },
                 )?)
             }),

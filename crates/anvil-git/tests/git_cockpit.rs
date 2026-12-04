@@ -341,8 +341,11 @@ fn unified_diff_merge_base_hunk_hash_and_lease_checked_patch_application() {
         "    let x = 10;\n    x * 2",
     )
     .expect("apply patch cleanly");
-    let updated = fs::read_to_string(lease.worktree_path.join("crates/alpha/src/lib.rs")).unwrap();
-    assert!(updated.contains("let x = 10;\n    x * 2"));
+    let after_lines = read_lines_slice(&lease.worktree_path, "crates/alpha/src/lib.rs", 1, Some(4), 0)
+        .unwrap()
+        .expect("patched snippet");
+    assert_eq!(after_lines.lines[1].1, "    let x = 10;");
+    assert_eq!(after_lines.lines[2].1, "    x * 2");
 
     // Installed post-commit hook dispatches `review enqueue`.
     hooks_install(root, None, false).unwrap();

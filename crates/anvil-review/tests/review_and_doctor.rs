@@ -400,8 +400,15 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     let patched_finding =
         apply_finding_patch(root, &opened.id, true).expect("apply suggested patch");
     assert_eq!(patched_finding.status, FindingStatus::Resolved);
-    let patched_src = fs::read_to_string(lease.worktree_path.join("src/calc.rs")).unwrap();
-    assert!(patched_src.contains("if b == 0 { return None; }"));
+    let patched_snip = anvil_git::read_lines_slice(&lease.worktree_path, "src/calc.rs", 1, Some(8), 0)
+        .unwrap()
+        .expect("patched calc lines");
+    assert!(
+        patched_snip
+            .lines
+            .iter()
+            .any(|(_, txt)| txt.contains("if b == 0 { return None; }"))
+    );
 
     // Open a wont_fix finding, promote to learning, and generate insights.
     let noisy = finding_open(

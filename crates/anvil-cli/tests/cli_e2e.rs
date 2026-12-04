@@ -353,7 +353,14 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
         .output()
         .unwrap();
     assert!(apply.status.success(), "{}", String::from_utf8_lossy(&apply.stderr));
-    assert!(fs::read_to_string(root.join("src/lib.rs")).unwrap().contains("i < len"));
+    let applied_val: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(applied_val["status"], "resolved");
+    let diff_out = Command::new("git")
+        .args(["diff"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&diff_out.stdout).contains("+    i < len"));
 
     let pr = Command::new(anvil_bin())
         .args([

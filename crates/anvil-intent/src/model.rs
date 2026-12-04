@@ -538,6 +538,8 @@ pub struct ReviewJob {
     pub summary_md: Option<String>,
     pub walkthrough_layers: Vec<WalkthroughFile>,
     pub mermaid_diagram: Option<String>,
+    #[serde(default)]
+    pub statechart_mermaid: Option<String>,
     pub nitpicks: Vec<String>,
     pub prompt_hash: Option<String>,
     pub error_msg: Option<String>,
@@ -568,6 +570,7 @@ pub struct CompleteReviewJobInput {
     pub summary_md: Option<String>,
     pub walkthrough_layers: Vec<WalkthroughFile>,
     pub mermaid_diagram: Option<String>,
+    pub statechart_mermaid: Option<String>,
     pub nitpicks: Vec<String>,
     pub panel_models: Option<Vec<String>>,
     pub agent_backend: Option<String>,

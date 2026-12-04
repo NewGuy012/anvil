@@ -1,29 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anvil_intent::{
-    FindingConfidence, FindingSeverity, TaskTier, read_bounded_file, reject_if_symlink,
-};
+pub use anvil_intent::{AgentBackendSpec, VerifyCommandSpec, WorkerConfig, load_worker_config};
+use anvil_intent::{FindingConfidence, FindingSeverity, TaskTier, read_bounded_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{Result, ReviewError};
 
 pub const MAX_REVIEW_MD_BYTES: usize = 24_000;
-
-/// External agent CLI runner specification configured in `REVIEW.md` frontmatter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentBackendSpec {
-    pub name: String,
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-}
 
 /// Custom user-defined review type stored under `REVIEW.md` frontmatter `custom_types`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,57 +46,6 @@ impl Default for ReviewConfig {
             ignore_paths: Vec::new(),
         }
     }
-}
-
-/// Local untracked execution configuration loaded from `.anvil/worker.json` or `~/.config/anvil/worker.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WorkerConfig {
-    pub auto_run_worker: bool,
-    pub panel_agents: Vec<AgentBackendSpec>,
-}
-
-/// Loads executable worker settings from untracked `.anvil/worker.json` (or user config fallback).
-pub fn load_worker_config(workspace_root: &Path) -> Result<WorkerConfig> {
-    let anvil_dir = workspace_root.join(".anvil");
-    reject_if_symlink(&anvil_dir, "worker config directory")?;
-    let local_path = anvil_dir.join("worker.json");
-    if let Some(cfg) = read_worker_config_file(&local_path)? {
-        return Ok(cfg);
-    }
-
-    if let Some(explicit) = std::env::var_os("ANVIL_WORKER_CONFIG").filter(|v| !v.is_empty())
-        && let Some(cfg) = read_worker_config_file(Path::new(&explicit))?
-    {
-        return Ok(cfg);
-    }
-
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        let p = Path::new(&xdg).join("anvil").join("worker.json");
-        if let Some(cfg) = read_worker_config_file(&p)? {
-            return Ok(cfg);
-        }
-    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let p = Path::new(&home)
-            .join(".config")
-            .join("anvil")
-            .join("worker.json");
-        if let Some(cfg) = read_worker_config_file(&p)? {
-            return Ok(cfg);
-        }
-    }
-
-    Ok(WorkerConfig::default())
-}
-
-fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
-    let Some(raw) = read_bounded_file(path, MAX_REVIEW_MD_BYTES, "worker config")? else {
-        return Ok(None);
-    };
-    let cfg = serde_json::from_str::<WorkerConfig>(&raw).map_err(|e| {
-        ReviewError::InvalidInput(format!("invalid worker config '{}': {e}", path.display()))
-    })?;
-    Ok(Some(cfg))
 }
 
 /// Loads unified review settings and Markdown guidelines from root `REVIEW.md`.

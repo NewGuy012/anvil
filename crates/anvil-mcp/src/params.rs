@@ -162,6 +162,8 @@ pub struct VerifyParams {
     pub package: Option<String>,
     pub lang: Option<String>,
     pub base_ref: Option<String>,
+    pub profile: Option<String>,
+    pub update_baselines: Option<bool>,
     pub scan_all_tests: Option<bool>,
     pub scan_all_policy: Option<bool>,
 }

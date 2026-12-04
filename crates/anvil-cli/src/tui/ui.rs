@@ -1090,6 +1090,11 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(Color::White),
             ),
             kv_line(
+                "Profile",
+                v.profile.to_string(),
+                Style::default().fg(INFO_FG),
+            ),
+            kv_line(
                 "Scope",
                 v.checks.scope.clone(),
                 Style::default().fg(TEXT_SOFT),
@@ -1160,6 +1165,38 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Span::styled("  ✓ ", Style::default().fg(OK_FG)),
                 Span::styled(f.clone(), Style::default().fg(Color::White)),
             ]));
+        }
+        if !v.artifacts.is_empty() {
+            right_lines.push(Line::from(""));
+            right_lines.push(section_heading("Stamped Artifacts"));
+            for art in &v.artifacts {
+                let short_hash = &art.blake3[..12.min(art.blake3.len())];
+                right_lines.push(Line::from(format!(
+                    "  • {} ({}) — blake3:{} ({} B)",
+                    art.name, art.rel_path, short_hash, art.size_bytes
+                )));
+            }
+        }
+        if !v.benchmarks.is_empty() {
+            right_lines.push(Line::from(""));
+            right_lines.push(section_heading("Benchmarks"));
+            for b in &v.benchmarks {
+                let delta = b
+                    .delta_pct
+                    .map_or_else(String::new, |d| format!(" ({d:+.2}%)"));
+                let (sym, style) = if b.passed {
+                    ("✓", Style::default().fg(OK_FG))
+                } else {
+                    ("✗", Style::default().fg(ERR_FG))
+                };
+                right_lines.push(Line::from(vec![
+                    Span::styled(format!("  {sym} "), style),
+                    Span::raw(format!(
+                        "{} ({}): {:.3} {}{delta}",
+                        b.step, b.metric_name, b.value, b.unit
+                    )),
+                ]));
+            }
         }
         if !v.inferences.is_empty() {
             right_lines.push(Line::from(""));
@@ -1514,6 +1551,16 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             for dline in diag.lines() {
                 lines.push(Line::from(Span::styled(
                     format!("  {dline}"),
+                    Style::default().fg(TEXT_SOFT),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        if let Some(ref sc) = job.statechart_mermaid {
+            lines.push(section_heading("User-POV Statechart"));
+            for sline in sc.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {sline}"),
                     Style::default().fg(TEXT_SOFT),
                 )));
             }

@@ -376,6 +376,9 @@ fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
         verified_facts: vec!["All checks passed".to_string()],
         inferences: vec![],
         unverified_assumptions: vec![],
+        profile: Default::default(),
+        artifacts: vec![],
+        benchmarks: vec![],
         blocker: None,
     };
     fs::write(

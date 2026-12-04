@@ -1,7 +1,12 @@
 use std::path::Path;
 
-use anvil_git::{compute_lines_blake3, resolve_task_root, try_head_sha};
-use anvil_intent::{Finding, FindingStatus, IntentError, IntentStore, OpenFindingInput, Task};
+use anvil_git::{
+    compute_diff, compute_lines_blake3, default_base_ref, resolve_task_root, try_head_sha,
+};
+use anvil_intent::{
+    Finding, FindingStatus, GlobMatcher, IntentError, IntentStore, OpenFindingInput, Task,
+    TaskTier, load_repo_policy,
+};
 use anvil_verify::{StampStatus, verify_status};
 
 use crate::error::{Result, ReviewError};
@@ -66,7 +71,9 @@ pub fn task_close(
     let root = workspace_root.as_ref();
     let target_root = resolve_task_root(root, Some(id));
     let head_sha = try_head_sha(&target_root)?;
+    let store = IntentStore::open(root)?;
     if !force {
+        let task = store.get_task(id)?;
         let status = verify_status(root, Some(id))?;
         if !status.clean_stamp || status.stamp_status != StampStatus::Clean {
             return Err(ReviewError::Intent(IntentError::InvalidInput(format!(
@@ -74,7 +81,43 @@ pub fn task_close(
                 status.stamp_status
             ))));
         }
+        if task.tier == TaskTier::Arch
+            && let Some(policy) = load_repo_policy(&target_root)?
+        {
+            let required_steps: Vec<_> = policy
+                .verify_steps
+                .iter()
+                .filter(|s| s.kind == "formal" || s.kind == "runtime")
+                .collect();
+            if !required_steps.is_empty() {
+                let mut touched: Vec<String> = task.owned_paths.clone();
+                if let Ok(base_ref) = default_base_ref(&target_root)
+                    && let Ok(diff) = compute_diff(&target_root, base_ref.as_deref(), false)
+                {
+                    touched.extend(diff.changed_files);
+                }
+                for step in required_steps {
+                    let triggered = if step.trigger_paths.is_empty() {
+                        true
+                    } else {
+                        let matcher = GlobMatcher::compile(&step.trigger_paths)?;
+                        touched.iter().any(|p| matcher.is_match(p))
+                    };
+                    if triggered
+                        && !status
+                            .checks
+                            .steps
+                            .iter()
+                            .any(|s| s.label == step.name && s.kind == step.kind && s.passed)
+                    {
+                        return Err(ReviewError::Intent(IntentError::InvalidInput(format!(
+                            "cannot close Arch task '{id}': required {} verify_step `{}` did not pass in current HEAD verify stamp (run `anvil verify --profile release` or pass --force)",
+                            step.kind, step.name
+                        ))));
+                    }
+                }
+            }
+        }
     }
-    let store = IntentStore::open(root)?;
     Ok(store.close_task(id, head_sha, evidence, force)?)
 }

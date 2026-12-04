@@ -17,6 +17,7 @@ pub struct ReviewWalkthroughSummary {
     pub summary_md: Option<String>,
     pub walkthrough_layers: Vec<WalkthroughFile>,
     pub mermaid_diagram: Option<String>,
+    pub statechart_mermaid: Option<String>,
 }
 
 /// Transcript-free 3-section PR summary bundle extracted strictly from Intent, Git diff, Verification, and Findings.
@@ -124,6 +125,7 @@ fn walkthrough_from_job(job: ReviewJob) -> ReviewWalkthroughSummary {
         summary_md: job.summary_md,
         walkthrough_layers: job.walkthrough_layers,
         mermaid_diagram: job.mermaid_diagram,
+        statechart_mermaid: job.statechart_mermaid,
     }
 }
 
@@ -177,6 +179,11 @@ fn build_outcome(
         if let Some(ref diag) = wt.mermaid_diagram {
             lines.push(format!("\n```mermaid\n{diag}\n```"));
         }
+        if let Some(ref sc) = wt.statechart_mermaid {
+            lines.push(format!(
+                "\n### User-POV Statechart\n\n```mermaid\n{sc}\n```"
+            ));
+        }
     }
 
     lines.join("\n")
@@ -218,6 +225,7 @@ fn build_verification(
         "- HEAD `{}` stamp: `{}` (`clean_stamp={}`)",
         verify.head_sha, stamp_label, verify.clean_stamp
     ));
+    lines.push(format!("- Profile: `{}`", verify.profile));
     let formatted_steps = format_verify_steps(verify, true);
     let step_details = if formatted_steps.is_empty() {
         String::new()
@@ -234,6 +242,29 @@ fn build_verification(
         verify.checks.tests_failed,
         verify.checks.anti_tautology_ok
     ));
+    if !verify.artifacts.is_empty() {
+        lines.push("- Stamped artifacts:".to_string());
+        for art in &verify.artifacts {
+            let short_hash = &art.blake3[..12.min(art.blake3.len())];
+            lines.push(format!(
+                "  - `{}` (`{}`): `blake3:{short_hash}`, {} bytes",
+                art.name, art.rel_path, art.size_bytes
+            ));
+        }
+    }
+    if !verify.benchmarks.is_empty() {
+        lines.push("- Benchmarks:".to_string());
+        for b in &verify.benchmarks {
+            let delta = b
+                .delta_pct
+                .map_or_else(String::new, |d| format!(" ({d:+.2}% vs baseline)"));
+            let status = if b.passed { "pass" } else { "FAIL" };
+            lines.push(format!(
+                "  - `{}` (`{}`): {:.3} {}{delta} [{status}]",
+                b.step, b.metric_name, b.value, b.unit
+            ));
+        }
+    }
     lines.push(format!(
         "- Adversarial findings ledger: {open_findings} open, {resolved_findings} resolved"
     ));
@@ -259,6 +290,17 @@ fn build_risk(
     }
     for assumption in &verify.unverified_assumptions {
         lines.push(format!("- Unverified assumption: {assumption}"));
+    }
+    for b in &verify.benchmarks {
+        if !b.passed {
+            let delta = b
+                .delta_pct
+                .map_or_else(String::new, |d| format!(" ({d:+.2}%)"));
+            lines.push(format!(
+                "- Benchmark regression/threshold failure on `{}` ({}): {:.3} {}{delta}.",
+                b.step, b.metric_name, b.value, b.unit
+            ));
+        }
     }
     if lines.is_empty() {
         let surface = if changed_files.is_empty() {

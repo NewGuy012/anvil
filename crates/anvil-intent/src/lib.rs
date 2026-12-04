@@ -20,9 +20,10 @@ pub use model::{
     WalkthroughFile,
 };
 pub use policy::{
-    CommentGuardConfig, MAX_POLICY_BYTES, MarkdownGuardConfig, RepoPolicy, StructuralRule,
-    load_repo_policy, parse_repo_policy_str, read_bounded_file, reject_if_symlink,
-    validate_repo_policy,
+    AgentBackendSpec, BenchmarkSpec, CommentGuardConfig, CustomVerifyStep, MAX_POLICY_BYTES,
+    MAX_WORKER_CONFIG_BYTES, MarkdownGuardConfig, RepoPolicy, StructuralRule, VerifyCommandSpec,
+    VerifyProfile, WorkerConfig, load_repo_policy, load_worker_config, parse_repo_policy_str,
+    read_bounded_file, reject_if_symlink, validate_repo_policy,
 };
 pub use router::{route_task, suggest_tier};
 pub use store::{

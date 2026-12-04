@@ -875,3 +875,147 @@ fn init_workspace_installs_git_hooks_and_runs_doctor() {
         assert!(anvil_review::load_worker_config(sym_anvil_ws.path()).is_err());
     }
 }
+
+#[test]
+fn statechart_artifacts_benchmarks_in_pr_bundle_and_arch_close_gate() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "user.name", "Anvil Tester"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join(".gitignore"), "/target/\n.anvil/\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"arch_gate_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ping() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        root.join("tests/basic.rs"),
+        "use arch_gate_fixture::ping;\n#[test]\nfn ping_returns_one() {\n    assert_eq!(ping(), 1);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("anvil.json"),
+        r#"{
+            "verify_steps": [
+                {
+                    "name": "browser-e2e",
+                    "kind": "runtime",
+                    "profiles": ["standard", "release"],
+                    "artifact_paths": ["shots/ui.txt"],
+                    "benchmark": {
+                        "metric_name": "render_ms",
+                        "unit": "ms",
+                        "stdout_prefix": "RENDER_MS=",
+                        "max_value": 100.0
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "initial fixture"]);
+
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    fs::write(
+        root.join(".anvil/worker.json"),
+        r#"{
+            "verify_commands": {
+                "browser-e2e": {
+                    "command": ["/bin/sh", "-c", "mkdir -p \"$ANVIL_ARTIFACT_DIR/shots\" && printf 'frame' > \"$ANVIL_ARTIFACT_DIR/shots/ui.txt\" && printf 'RENDER_MS=12.5\n'"],
+                    "timeout_secs": 15
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let store = IntentStore::open(root).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("ARCH-1".to_string()),
+            title: "Verify runtime and statechart flow".to_string(),
+            tier: Some(TaskTier::Arch),
+            owned_paths: vec!["src/lib.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Quick profile passes basic checks, but does NOT satisfy Arch required runtime verify_step.
+    let quick = anvil_verify::verify_run(
+        root,
+        anvil_verify::VerifyOptions {
+            task_id: Some(task.id.clone()),
+            profile: anvil_verify::VerifyProfile::Quick,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(quick.clean_stamp);
+    let close_err = task_close(root, "ARCH-1", "quick only", false).unwrap_err();
+    assert!(
+        close_err.to_string().contains("browser-e2e"),
+        "expected missing runtime step error, got: {close_err}"
+    );
+
+    // Standard profile satisfies the runtime step and stamps artifact + benchmark.
+    let std_verify = anvil_verify::verify_run(
+        root,
+        anvil_verify::VerifyOptions {
+            task_id: Some(task.id.clone()),
+            profile: anvil_verify::VerifyProfile::Standard,
+            update_baselines: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(std_verify.clean_stamp);
+
+    let ingested = ingest_review_output(
+        root,
+        IngestReviewInput {
+            job_id: None,
+            task_id: Some("ARCH-1".to_string()),
+            commit_sha: None,
+            base_ref: None,
+            review_type: Some("standard".to_string()),
+            agent_backend: None,
+            prompt_hash: None,
+            duration_ms: Some(50),
+            panel_outputs: vec![
+                r#"{
+                    "verdict": "pass",
+                    "effort_score": 2,
+                    "risk_level": "low",
+                    "summary_md": "All transitions verified.",
+                    "statechart_mermaid": "stateDiagram-v2\n[*] --> Idle\nIdle --> Done: verify",
+                    "findings": [],
+                    "nitpicks": []
+                }"#
+                .to_string(),
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ingested.job.statechart_mermaid.as_deref(),
+        Some("stateDiagram-v2\n[*] --> Idle\nIdle --> Done: verify")
+    );
+
+    let bundle = pr_bundle_with_walkthrough(root, Some("ARCH-1"), None, true).unwrap();
+    assert!(bundle.outcome.contains("### User-POV Statechart"));
+    assert!(bundle.outcome.contains("Idle --> Done: verify"));
+    assert!(bundle.verification.contains("Stamped artifacts:"));
+    assert!(bundle.verification.contains("shots/ui.txt"));
+    assert!(bundle.verification.contains("Benchmarks:"));
+    assert!(bundle.verification.contains("render_ms"));
+
+    let closed = task_close(root, "ARCH-1", "runtime + statechart verified", false).unwrap();
+    assert_eq!(closed.status.as_str(), "done");
+}

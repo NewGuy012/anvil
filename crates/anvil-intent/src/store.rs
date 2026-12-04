@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     summary_md TEXT,
     walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
     mermaid_diagram TEXT,
+    statechart_mermaid TEXT,
     nitpicks_json TEXT NOT NULL DEFAULT '[]',
     prompt_hash TEXT,
     error_msg TEXT,
@@ -152,7 +153,7 @@ pub(crate) const FINDING_COLS: &str = "id, task_id, severity, file, line, mechan
     reviewer_model, status, resolved_sha, resolution_note, created_at, resolved_at, \
     line_end, category, confidence, hunk_hash, suggested_patch, commit_sha, review_job_id";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Local-first system of record backed by `.anvil/state.db` and `.anvil/events.jsonl`.
 #[derive(Debug, Clone)]
@@ -1171,6 +1172,18 @@ impl IntentStore {
 fn migrate_schema(conn: &Connection) -> Result<()> {
     let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if ver < SCHEMA_VERSION {
+        let mut stmt = conn.prepare("PRAGMA table_info(review_jobs)")?;
+        let has_statechart = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|c| c == "statechart_mermaid");
+        drop(stmt);
+        if !has_statechart {
+            conn.execute(
+                "ALTER TABLE review_jobs ADD COLUMN statechart_mermaid TEXT",
+                [],
+            )?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())

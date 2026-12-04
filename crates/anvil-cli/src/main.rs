@@ -12,7 +12,7 @@ use anvil_git::{
 use anvil_intent::{
     AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
     FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
-    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, route_task,
+    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, VerifyProfile, route_task,
 };
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
@@ -96,6 +96,12 @@ enum Commands {
         lang: Option<String>,
         #[arg(long)]
         base_ref: Option<String>,
+        /// Verification profile (`quick`, `standard`, `release`).
+        #[arg(long, default_value_t = VerifyProfile::Standard)]
+        profile: VerifyProfile,
+        /// Record passing benchmark values as updated baselines.
+        #[arg(long)]
+        update_baselines: bool,
         #[arg(long)]
         scan_all_tests: bool,
         #[arg(long)]
@@ -751,6 +757,8 @@ fn run() -> Result<ExitCode> {
             package,
             lang,
             base_ref,
+            profile,
+            update_baselines,
             scan_all_tests,
             scan_all_policy,
             status_only,
@@ -765,6 +773,8 @@ fn run() -> Result<ExitCode> {
                         package,
                         lang,
                         base_ref,
+                        profile,
+                        update_baselines,
                         scan_all_tests,
                         scan_all_policy,
                     },

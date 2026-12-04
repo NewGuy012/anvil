@@ -5,7 +5,8 @@ use std::process::Command;
 use anvil_git::worktree_open;
 use anvil_intent::{CreateTaskInput, IntentStore};
 use anvil_verify::{
-    LintViolationKind, StampStatus, VerifyLanguage, VerifyOptions, verify_run, verify_status,
+    LintViolationKind, StampStatus, VerifyLanguage, VerifyOptions, VerifyProfile, verify_run,
+    verify_status,
 };
 use tempfile::TempDir;
 
@@ -755,4 +756,202 @@ fn verify_catches_python_and_typescript_zero_assertion_tests() {
     assert_eq!(py_viols.len(), 1);
     assert_eq!(py_viols[0].kind, LintViolationKind::ZeroAssertions);
     assert_eq!(py_viols[0].test_name, "test_nothing");
+}
+
+#[test]
+fn tiered_verify_profiles_collect_artifacts_benchmarks_and_formal_assumptions() {
+    let dir = init_cargo_git_project();
+    let root = dir.path();
+
+    fs::write(
+        root.join("anvil.json"),
+        r#"{
+            "verify_steps": [
+                {
+                    "name": "runtime-smoke",
+                    "kind": "runtime",
+                    "profiles": ["standard", "release"],
+                    "artifact_paths": ["evidence/smoke.txt"],
+                    "benchmark": {
+                        "metric_name": "p95_ms",
+                        "unit": "ms",
+                        "stdout_prefix": "BENCH_P95=",
+                        "max_value": 200.0,
+                        "max_regression_pct": 20.0
+                    }
+                },
+                {
+                    "name": "tla-model",
+                    "kind": "formal",
+                    "profiles": ["release"],
+                    "trigger_paths": ["src/**"]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    run_git(root, &["add", "anvil.json"]);
+    run_git(root, &["commit", "-m", "add declarative verify_steps"]);
+
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    fs::write(
+        root.join(".anvil/worker.json"),
+        r#"{
+            "verify_commands": {
+                "runtime-smoke": {
+                    "command": ["/bin/sh", "-c", "mkdir -p \"$ANVIL_ARTIFACT_DIR/evidence\" && printf 'runtime-proof' > \"$ANVIL_ARTIFACT_DIR/evidence/smoke.txt\" && printf 'BENCH_P95=100.0\n'"],
+                    "timeout_secs": 15
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // 1. Quick profile skips standard/release custom steps.
+    let quick = verify_run(
+        root,
+        VerifyOptions {
+            profile: VerifyProfile::Quick,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(quick.clean_stamp);
+    assert_eq!(quick.profile, VerifyProfile::Quick);
+    assert!(quick.artifacts.is_empty());
+    assert!(quick.benchmarks.is_empty());
+    assert!(
+        !quick
+            .checks
+            .steps
+            .iter()
+            .any(|s| s.label == "runtime-smoke")
+    );
+
+    // 2. Standard profile runs runtime-smoke, stamps artifact with blake3, and saves baseline.
+    let std_run = verify_run(
+        root,
+        VerifyOptions {
+            profile: VerifyProfile::Standard,
+            update_baselines: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(std_run.clean_stamp);
+    assert_eq!(std_run.artifacts.len(), 1);
+    assert_eq!(std_run.artifacts[0].name, "evidence/smoke.txt");
+    assert_eq!(
+        std_run.artifacts[0].size_bytes,
+        "runtime-proof".len() as u64
+    );
+    assert!(root.join(&std_run.artifacts[0].rel_path).exists());
+    assert_eq!(std_run.benchmarks.len(), 1);
+    assert!(std_run.benchmarks[0].passed);
+    assert!((std_run.benchmarks[0].value - 100.0).abs() < 1e-6);
+    assert!(root.join(".anvil/verify/benchmarks.json").exists());
+    assert!(
+        !std_run
+            .unverified_assumptions
+            .iter()
+            .any(|a| a.contains("tla-model"))
+    );
+
+    // 3. Benchmark regression > max_regression_pct fails verification stamp cleanly.
+    fs::write(
+        root.join(".anvil/worker.json"),
+        r#"{
+            "verify_commands": {
+                "runtime-smoke": {
+                    "command": ["/bin/sh", "-c", "mkdir -p \"$ANVIL_ARTIFACT_DIR/evidence\" && printf 'ok' > \"$ANVIL_ARTIFACT_DIR/evidence/smoke.txt\" && printf 'BENCH_P95=150.0\n'"],
+                    "timeout_secs": 15
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let regressed = verify_run(
+        root,
+        VerifyOptions {
+            profile: VerifyProfile::Standard,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!regressed.clean_stamp);
+    assert_eq!(
+        regressed.blocker.as_ref().map(|b| b.condition.as_str()),
+        Some("custom_verify_step_failed")
+    );
+    assert_eq!(regressed.benchmarks.len(), 1);
+    assert!(!regressed.benchmarks[0].passed);
+    assert!(regressed.benchmarks[0].delta_pct.unwrap() > 49.0);
+
+    // 4. Release profile runs custom step and records formal step missing local command under unverified_assumptions.
+    run_git(root, &["checkout", "-b", "feat/formal"]);
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod owned;\npub mod unowned;\npub fn calculate_sum(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "src/lib.rs"]);
+    run_git(root, &["commit", "-m", "touch src on feature branch"]);
+    fs::write(
+        root.join(".anvil/worker.json"),
+        r#"{
+            "verify_commands": {
+                "runtime-smoke": {
+                    "command": ["/bin/sh", "-c", "mkdir -p \"$ANVIL_ARTIFACT_DIR/evidence\" && printf 'ok' > \"$ANVIL_ARTIFACT_DIR/evidence/smoke.txt\" && printf 'BENCH_P95=105.0\n'"],
+                    "timeout_secs": 15
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let rel_run = verify_run(
+        root,
+        VerifyOptions {
+            base_ref: Some("main".to_string()),
+            profile: VerifyProfile::Release,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rel_run.clean_stamp);
+    assert!(
+        rel_run
+            .unverified_assumptions
+            .iter()
+            .any(|a| a.contains("tla-model"))
+    );
+
+    // 5. Timeout enforcement kills slow verification step without hanging.
+    fs::write(
+        root.join(".anvil/worker.json"),
+        r#"{
+            "verify_commands": {
+                "runtime-smoke": {
+                    "command": ["/bin/sh", "-c", "sleep 4"],
+                    "timeout_secs": 1
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let timed_out = verify_run(
+        root,
+        VerifyOptions {
+            profile: VerifyProfile::Standard,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!timed_out.clean_stamp);
+    assert!(
+        timed_out
+            .checks
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("timed out"))
+    );
 }

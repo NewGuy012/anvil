@@ -50,6 +50,8 @@ pub struct RawReviewOutput {
     #[serde(default)]
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
+    pub statechart_mermaid: Option<String>,
+    #[serde(default)]
     pub findings: Vec<RawFindingOutput>,
     #[serde(default)]
     pub nitpicks: Vec<String>,
@@ -187,6 +189,7 @@ pub fn ingest_review_output(
     let mut risk_level: Option<RiskLevel> = None;
     let mut summaries = Vec::new();
     let mut mermaid_diagram: Option<String> = None;
+    let mut statechart_mermaid: Option<String> = None;
     let mut seen_layers = BTreeSet::new();
     let mut walkthrough_layers = Vec::new();
     let mut nitpicks = Vec::new();
@@ -219,6 +222,12 @@ pub fn ingest_review_output(
             && !m.trim().is_empty()
         {
             mermaid_diagram = Some(m.trim().to_string());
+        }
+        if statechart_mermaid.is_none()
+            && let Some(sc) = panel.statechart_mermaid
+            && !sc.trim().is_empty()
+        {
+            statechart_mermaid = Some(sc.trim().to_string());
         }
         for layer in panel.walkthrough_layers {
             if seen_layers.insert(layer.path.clone()) {
@@ -416,6 +425,7 @@ pub fn ingest_review_output(
         summary_md,
         walkthrough_layers,
         mermaid_diagram,
+        statechart_mermaid,
         nitpicks,
         panel_models: Some(panel_list),
         agent_backend: input.agent_backend,

@@ -8,10 +8,12 @@ pub mod policy_lint;
 pub mod runner;
 
 pub use anti_tautology::lint_tests_in_diff;
+pub use anvil_intent::VerifyProfile;
 pub use error::{Result, VerifyError};
 pub use model::{
-    Blocker, CheckSummary, LintViolationKind, PolicyViolation, PolicyViolationKind, StampStatus,
-    TestLintViolation, VerifyLanguage, VerifyOptions, VerifyReport, VerifyStep,
+    BenchmarkResult, Blocker, CheckSummary, LintViolationKind, PolicyViolation,
+    PolicyViolationKind, StampStatus, TestLintViolation, VerifiedArtifact, VerifyLanguage,
+    VerifyOptions, VerifyReport, VerifyStep,
 };
 pub use policy_lint::lint_policy_in_diff;
 pub use runner::{compute_tree_blake3, detect_languages, verify_run, verify_status};

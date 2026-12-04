@@ -1,15 +1,18 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{IntentError, Result};
 use crate::glob::GlobMatcher;
-use crate::store::validate_task_id;
+use crate::store::{validate_rel_path_syntax, validate_task_id};
 
 pub const MAX_POLICY_BYTES: usize = 64_000;
+pub const MAX_WORKER_CONFIG_BYTES: usize = 24_000;
 
 /// Checks `symlink_metadata` and fails closed if `path` is a symlink.
 pub fn reject_if_symlink(path: &Path, label: &str) -> Result<Option<fs::Metadata>> {
@@ -41,6 +44,51 @@ pub fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<O
         )));
     }
     Ok(Some(raw))
+}
+
+/// Execution profile controlling which declarative custom verification steps trigger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyProfile {
+    Quick,
+    #[default]
+    Standard,
+    Release,
+}
+
+impl VerifyProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Standard => "standard",
+            Self::Release => "release",
+        }
+    }
+}
+
+impl fmt::Display for VerifyProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for VerifyProfile {
+    type Err = IntentError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quick" => Ok(Self::Quick),
+            "standard" => Ok(Self::Standard),
+            "release" => Ok(Self::Release),
+            other => Err(IntentError::InvalidInput(format!(
+                "invalid verify profile '{other}' (expected: quick, standard, release)"
+            ))),
+        }
+    }
+}
+
+fn default_standard_profiles() -> Vec<VerifyProfile> {
+    vec![VerifyProfile::Standard, VerifyProfile::Release]
 }
 
 /// Policy controlling unsolicited Markdown creation and human-gated governance paths.
@@ -78,14 +126,129 @@ pub struct StructuralRule {
     pub remediation: String,
 }
 
+/// Declarative benchmark threshold parsed from custom step stdout without external regex crates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BenchmarkSpec {
+    pub metric_name: String,
+    pub unit: String,
+    pub stdout_prefix: String,
+    #[serde(default)]
+    pub max_value: Option<f64>,
+    #[serde(default)]
+    pub max_regression_pct: Option<f64>,
+}
+
+/// Declarative custom verification contract stored in repo-tracked `anvil.json`.
+/// Executable argv bindings live separately in untracked `.anvil/worker.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomVerifyStep {
+    pub name: String,
+    pub kind: String,
+    #[serde(default = "default_standard_profiles")]
+    pub profiles: Vec<VerifyProfile>,
+    #[serde(default)]
+    pub trigger_paths: Vec<String>,
+    #[serde(default)]
+    pub artifact_paths: Vec<String>,
+    #[serde(default)]
+    pub benchmark: Option<BenchmarkSpec>,
+}
+
 /// Declarative repository policy loaded from optional root `anvil.json`.
 /// Executable commands belong strictly in untracked `.anvil/worker.json` or `~/.config/anvil/worker.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RepoPolicy {
     pub markdown_guard: MarkdownGuardConfig,
     pub comment_guard: CommentGuardConfig,
     pub structural_rules: Vec<StructuralRule>,
+    pub verify_steps: Vec<CustomVerifyStep>,
+}
+
+/// External agent CLI runner specification configured in untracked `worker.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentBackendSpec {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Local untracked execution binding for a declarative `anvil.json` `verify_steps` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyCommandSpec {
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Local untracked execution configuration loaded from `.anvil/worker.json` or `~/.config/anvil/worker.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerConfig {
+    pub auto_run_worker: bool,
+    pub panel_agents: Vec<AgentBackendSpec>,
+    pub verify_commands: BTreeMap<String, VerifyCommandSpec>,
+}
+
+/// Loads executable worker & verify-step command bindings from untracked `.anvil/worker.json`
+/// (or `$ANVIL_WORKER_CONFIG` / `$XDG_CONFIG_HOME/anvil/worker.json` / `~/.config/anvil/worker.json`).
+pub fn load_worker_config(workspace_root: &Path) -> Result<WorkerConfig> {
+    let anvil_dir = workspace_root.join(".anvil");
+    reject_if_symlink(&anvil_dir, "worker config directory")?;
+    let local_path = anvil_dir.join("worker.json");
+    if let Some(cfg) = read_worker_config_file(&local_path)? {
+        return Ok(cfg);
+    }
+
+    if let Some(explicit) = std::env::var_os("ANVIL_WORKER_CONFIG").filter(|v| !v.is_empty())
+        && let Some(cfg) = read_worker_config_file(Path::new(&explicit))?
+    {
+        return Ok(cfg);
+    }
+
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let p = Path::new(&xdg).join("anvil").join("worker.json");
+        if let Some(cfg) = read_worker_config_file(&p)? {
+            return Ok(cfg);
+        }
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let p = Path::new(&home)
+            .join(".config")
+            .join("anvil")
+            .join("worker.json");
+        if let Some(cfg) = read_worker_config_file(&p)? {
+            return Ok(cfg);
+        }
+    }
+
+    Ok(WorkerConfig::default())
+}
+
+fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
+    let Some(raw) = read_bounded_file(path, MAX_WORKER_CONFIG_BYTES, "worker config")? else {
+        return Ok(None);
+    };
+    let cfg = serde_json::from_str::<WorkerConfig>(&raw).map_err(|e| {
+        IntentError::InvalidInput(format!("invalid worker config '{}': {e}", path.display()))
+    })?;
+    for (name, spec) in &cfg.verify_commands {
+        if spec.command.is_empty() || spec.command[0].trim().is_empty() {
+            return Err(IntentError::InvalidInput(format!(
+                "verify_commands['{name}'] in '{}' must specify a non-empty command argv",
+                path.display()
+            )));
+        }
+    }
+    Ok(Some(cfg))
 }
 
 /// Loads and validates optional repo-tracked `anvil.json` from `workspace_root`.
@@ -139,13 +302,13 @@ fn reject_exec_keys_in_repo_policy(val: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Validates globs, rule identifiers, and required remediation fields in a `RepoPolicy`.
+/// Validates globs, rule identifiers, step contracts, and benchmark bounds in a `RepoPolicy`.
 pub fn validate_repo_policy(policy: &RepoPolicy) -> Result<()> {
     GlobMatcher::compile(&policy.markdown_guard.allow_new_globs)?;
     GlobMatcher::compile(&policy.markdown_guard.governance_paths)?;
     GlobMatcher::compile(&policy.comment_guard.allow_suppression_globs)?;
 
-    let mut seen_ids = BTreeSet::new();
+    let mut seen_rule_ids = BTreeSet::new();
     for rule in &policy.structural_rules {
         let id = rule.id.trim();
         validate_task_id(id).map_err(|_| {
@@ -154,7 +317,7 @@ pub fn validate_repo_policy(policy: &RepoPolicy) -> Result<()> {
                 rule.id
             ))
         })?;
-        if !seen_ids.insert(id.to_string()) {
+        if !seen_rule_ids.insert(id.to_string()) {
             return Err(IntentError::InvalidInput(format!(
                 "duplicate structural_rule id '{id}'"
             )));
@@ -184,5 +347,64 @@ pub fn validate_repo_policy(policy: &RepoPolicy) -> Result<()> {
             )));
         }
     }
+
+    let mut seen_step_names = BTreeSet::new();
+    for step in &policy.verify_steps {
+        let name = step.name.trim();
+        validate_task_id(name).map_err(|_| {
+            IntentError::InvalidInput(format!(
+                "invalid verify_steps name '{}': must be 1..64 ASCII [A-Za-z0-9._-] chars",
+                step.name
+            ))
+        })?;
+        if !seen_step_names.insert(name.to_string()) {
+            return Err(IntentError::InvalidInput(format!(
+                "duplicate verify_steps name '{name}'"
+            )));
+        }
+        if !matches!(
+            step.kind.as_str(),
+            "runtime" | "formal" | "property" | "benchmark"
+        ) {
+            return Err(IntentError::InvalidInput(format!(
+                "verify_steps '{name}' has invalid kind '{}' (expected: runtime, formal, property, benchmark)",
+                step.kind
+            )));
+        }
+        if step.profiles.is_empty() {
+            return Err(IntentError::InvalidInput(format!(
+                "verify_steps '{name}' must enable at least one profile"
+            )));
+        }
+        GlobMatcher::compile(&step.trigger_paths)?;
+        for ap in &step.artifact_paths {
+            validate_rel_path_syntax(ap)?;
+        }
+        if let Some(ref b) = step.benchmark {
+            if b.metric_name.trim().is_empty()
+                || b.unit.trim().is_empty()
+                || b.stdout_prefix.trim().is_empty()
+            {
+                return Err(IntentError::InvalidInput(format!(
+                    "verify_steps '{name}' benchmark requires non-empty metric_name, unit, and stdout_prefix"
+                )));
+            }
+            if let Some(mv) = b.max_value
+                && (!mv.is_finite() || mv < 0.0)
+            {
+                return Err(IntentError::InvalidInput(format!(
+                    "verify_steps '{name}' benchmark max_value must be finite and >= 0"
+                )));
+            }
+            if let Some(mr) = b.max_regression_pct
+                && (!mr.is_finite() || mr < 0.0)
+            {
+                return Err(IntentError::InvalidInput(format!(
+                    "verify_steps '{name}' benchmark max_regression_pct must be finite and >= 0"
+                )));
+            }
+        }
+    }
+
     Ok(())
 }

@@ -553,6 +553,18 @@ const TOOLS: &[ToolDef] = &[
                 "Base ref for AST anti-tautology diff scanning.",
             ),
             field(
+                "profile",
+                FieldKind::Str,
+                false,
+                "Verification tier profile (`quick`, `standard`, `release`; default `standard`).",
+            ),
+            field(
+                "update_baselines",
+                FieldKind::Bool,
+                false,
+                "Persist benchmark measurements as updated baselines in `.anvil/verify/benchmarks.json`.",
+            ),
+            field(
                 "scan_all_tests",
                 FieldKind::Bool,
                 false,
@@ -1007,6 +1019,15 @@ impl AnvilMcpServer {
                 Ok(json!({ "closed": true, "task_id": p.task_id }))
             }),
             "verify_run" => run_json::<VerifyParams, _, _>(args, |p| {
+                let profile = p
+                    .profile
+                    .as_deref()
+                    .map(|raw| {
+                        raw.parse::<anvil_verify::VerifyProfile>()
+                            .map_err(anvil_verify::VerifyError::Intent)
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
                 Ok(verify_run(
                     root,
                     VerifyOptions {
@@ -1014,6 +1035,8 @@ impl AnvilMcpServer {
                         package: p.package,
                         lang: p.lang,
                         base_ref: p.base_ref,
+                        profile,
+                        update_baselines: p.update_baselines.unwrap_or(false),
                         scan_all_tests: p.scan_all_tests.unwrap_or(false),
                         scan_all_policy: p.scan_all_policy.unwrap_or(false),
                     },

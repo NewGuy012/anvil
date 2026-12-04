@@ -205,6 +205,7 @@ Return ONLY valid JSON matching this schema (no narrative outside JSON):\n\
   \"summary_md\": \"Concise walkthrough overview (no chat filler)\",\n\
   \"walkthrough_layers\": [{\"path\": \"...\", \"layer\": \"Data/Model | Core | API/MCP | CLI/TUI | Tests\", \"summary\": \"...\"}],\n\
   \"mermaid_diagram\": \"Optional Mermaid sequenceDiagram or flowchart LR when cross-module flow changed, else null\",\n\
+  \"statechart_mermaid\": \"Optional Mermaid stateDiagram-v2 showing user-facing states/transitions when state changed, else null\",\n\
   \"findings\": [{\n\
     \"severity\": \"critical | high | medium | low | info\",\n\
     \"category\": \"bug | security | concurrency | error_handling | performance | test_gap | design\",\n\

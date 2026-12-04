@@ -229,7 +229,7 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
         FindingConfidence, ReviewJobStatus, ReviewVerdict, RiskLevel, WalkthroughFile,
     };
 
-    // 1. Fresh DB initializes WAL mode and stamps PRAGMA user_version = 1.
+    // 1. Fresh DB initializes WAL mode and stamps PRAGMA user_version = 2.
     let dir = TempDir::new().expect("tempdir");
     let store = IntentStore::open(dir.path()).expect("open store");
     store.quick_check().expect("quick_check clean");
@@ -238,7 +238,7 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 1);
+        assert_eq!(ver, 2);
     }
 
     // 2. Full review_jobs, extended findings, comments, and learnings roundtrip.
@@ -306,6 +306,7 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
                 summary: "Adds review_jobs table".to_string(),
             }],
             mermaid_diagram: Some("sequenceDiagram\nA->>B: review".to_string()),
+            statechart_mermaid: Some("stateDiagram-v2\n[*] --> Active".to_string()),
             nitpicks: vec!["Consider helper rename".to_string()],
             panel_models: None,
             agent_backend: None,
@@ -317,6 +318,15 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
     assert_eq!(completed.effort_score, Some(4));
     assert_eq!(completed.risk_level, Some(RiskLevel::High));
     assert_eq!(completed.walkthrough_layers.len(), 1);
+    assert_eq!(
+        completed.statechart_mermaid.as_deref(),
+        Some("stateDiagram-v2\n[*] --> Active")
+    );
+    let fetched = store.get_review_job(&completed.id).expect("get review job");
+    assert_eq!(
+        fetched.statechart_mermaid.as_deref(),
+        Some("stateDiagram-v2\n[*] --> Active")
+    );
 
     let f = store
         .open_finding(OpenFindingInput {
@@ -497,4 +507,168 @@ fn repo_policy_validates_schema_rejects_exec_keys_and_symlinks() {
             .unwrap();
         assert!(load_repo_policy(sym_ws.path()).is_err());
     }
+}
+
+#[test]
+fn verify_steps_worker_config_and_schema_v2_migration_behave_safely() {
+    use anvil_intent::{
+        CompleteReviewJobInput, IntentStore, ReviewJobStatus, ReviewVerdict, VerifyProfile,
+        load_worker_config, parse_repo_policy_str,
+    };
+    use std::str::FromStr;
+
+    assert_eq!(
+        VerifyProfile::from_str("quick").unwrap(),
+        VerifyProfile::Quick
+    );
+    assert_eq!(
+        VerifyProfile::from_str("standard").unwrap(),
+        VerifyProfile::Standard
+    );
+    assert_eq!(
+        VerifyProfile::from_str("release").unwrap(),
+        VerifyProfile::Release
+    );
+    assert!(VerifyProfile::from_str("nightly").is_err());
+
+    let policy = parse_repo_policy_str(
+        r#"{
+            "verify_steps": [
+                {
+                    "name": "smoke-ui",
+                    "kind": "runtime",
+                    "profiles": ["standard", "release"],
+                    "artifact_paths": ["shots/ui.png"],
+                    "benchmark": {
+                        "metric_name": "p95_ms",
+                        "unit": "ms",
+                        "stdout_prefix": "BENCH_P95=",
+                        "max_value": 250.0,
+                        "max_regression_pct": 15.0
+                    }
+                },
+                {
+                    "name": "tlaplus-model",
+                    "kind": "formal",
+                    "profiles": ["release"],
+                    "trigger_paths": ["src/consensus/**"]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(policy.verify_steps.len(), 2);
+    assert_eq!(policy.verify_steps[0].kind, "runtime");
+
+    // Declarative policy must reject executable `command` inside verify_steps, duplicate names, and path traversal.
+    assert!(
+        parse_repo_policy_str(
+            r#"{"verify_steps":[{"name":"bad","kind":"runtime","command":["sh","-c","id"]}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_repo_policy_str(
+            r#"{"verify_steps":[{"name":"dup","kind":"runtime"},{"name":"dup","kind":"formal"}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_repo_policy_str(
+            r#"{"verify_steps":[{"name":"esc","kind":"runtime","artifact_paths":["../out.png"]}]}"#
+        )
+        .is_err()
+    );
+    assert!(parse_repo_policy_str(r#"{"panel_agents":[],"auto_run_worker":true}"#).is_err());
+
+    // WorkerConfig validates local `verify_commands` cleanly.
+    let ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(ws.path().join(".anvil")).unwrap();
+    std::fs::write(
+        ws.path().join(".anvil/worker.json"),
+        r#"{
+            "auto_run_worker": false,
+            "verify_commands": {
+                "smoke-ui": { "command": ["/bin/sh", "-c", "echo ok"], "timeout_secs": 30 }
+            }
+        }"#,
+    )
+    .unwrap();
+    let worker = load_worker_config(ws.path()).unwrap();
+    assert_eq!(worker.verify_commands["smoke-ui"].timeout_secs, Some(30));
+
+    std::fs::write(
+        ws.path().join(".anvil/worker.json"),
+        r#"{"verify_commands":{"empty":{"command":[]}}}"#,
+    )
+    .unwrap();
+    assert!(load_worker_config(ws.path()).is_err());
+
+    // Pre-migration v1 DB opens safely in read-only mode, then migrates to v2 with statechart_mermaid.
+    let v1_ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(v1_ws.path().join(".anvil")).unwrap();
+    let db_path = v1_ws.path().join(".anvil/state.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+            CREATE TABLE tasks (id TEXT PRIMARY KEY);
+            CREATE TABLE review_jobs (
+                id TEXT PRIMARY KEY,
+                task_id TEXT,
+                commit_sha TEXT,
+                base_ref TEXT,
+                review_type TEXT NOT NULL,
+                panel_models_json TEXT NOT NULL DEFAULT '[]',
+                agent_backend TEXT,
+                status TEXT NOT NULL,
+                verdict TEXT,
+                effort_score INTEGER,
+                risk_level TEXT,
+                summary_md TEXT,
+                walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
+                mermaid_diagram TEXT,
+                nitpicks_json TEXT NOT NULL DEFAULT '[]',
+                prompt_hash TEXT,
+                error_msg TEXT,
+                duration_ms INTEGER,
+                created_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            INSERT INTO review_jobs (id, review_type, status, verdict, created_at)
+            VALUES ('REV-OLD', 'standard', 'completed', 'pass', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    let ro = IntentStore::open_readonly(v1_ws.path()).unwrap();
+    let legacy_jobs = ro.list_review_jobs(None, None).unwrap();
+    assert_eq!(legacy_jobs.len(), 1);
+    assert_eq!(legacy_jobs[0].id, "REV-OLD");
+    assert_eq!(legacy_jobs[0].status, ReviewJobStatus::Completed);
+    assert!(legacy_jobs[0].statechart_mermaid.is_none());
+    drop(ro);
+
+    let rw = IntentStore::open(v1_ws.path()).unwrap();
+    let updated = rw
+        .complete_review_job(CompleteReviewJobInput {
+            id: "REV-OLD".to_string(),
+            verdict: ReviewVerdict::Pass,
+            effort_score: Some(2),
+            risk_level: None,
+            summary_md: Some("Migrated".to_string()),
+            walkthrough_layers: vec![],
+            mermaid_diagram: None,
+            statechart_mermaid: Some("stateDiagram-v2\n[*] --> Ready".to_string()),
+            nitpicks: vec![],
+            panel_models: None,
+            agent_backend: None,
+            prompt_hash: None,
+            duration_ms: Some(12),
+        })
+        .unwrap();
+    assert_eq!(
+        updated.statechart_mermaid.as_deref(),
+        Some("stateDiagram-v2\n[*] --> Ready")
+    );
 }

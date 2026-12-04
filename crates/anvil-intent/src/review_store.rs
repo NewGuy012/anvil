@@ -13,7 +13,25 @@ use crate::time::Timestamp;
 const REVIEW_JOB_COLS: &str = "id, task_id, commit_sha, base_ref, review_type, \
     panel_models_json, agent_backend, status, verdict, effort_score, risk_level, \
     summary_md, walkthrough_layers_json, mermaid_diagram, nitpicks_json, prompt_hash, \
-    error_msg, duration_ms, created_at, finished_at";
+    error_msg, duration_ms, created_at, finished_at, statechart_mermaid";
+
+const LEGACY_REVIEW_JOB_COLS: &str = "id, task_id, commit_sha, base_ref, review_type, \
+    panel_models_json, agent_backend, status, verdict, effort_score, risk_level, \
+    summary_md, walkthrough_layers_json, mermaid_diagram, nitpicks_json, prompt_hash, \
+    error_msg, duration_ms, created_at, finished_at, NULL";
+
+fn select_review_job_cols(conn: &rusqlite::Connection) -> Result<&'static str> {
+    let mut stmt = conn.prepare("PRAGMA table_info(review_jobs)")?;
+    let has_statechart = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|c| c == "statechart_mermaid");
+    Ok(if has_statechart {
+        REVIEW_JOB_COLS
+    } else {
+        LEGACY_REVIEW_JOB_COLS
+    })
+}
 
 const LEARNING_COLS: &str = "id, path_glob, pattern, rationale, source_finding_id, \
     hit_count, active, created_at";
@@ -156,6 +174,7 @@ impl IntentStore {
                 summary_md: None,
                 walkthrough_layers: Vec::new(),
                 mermaid_diagram: None,
+                statechart_mermaid: None,
                 nitpicks: Vec::new(),
                 prompt_hash: input.prompt_hash,
                 error_msg: None,
@@ -199,6 +218,7 @@ impl IntentStore {
             job.summary_md = input.summary_md;
             job.walkthrough_layers = input.walkthrough_layers;
             job.mermaid_diagram = input.mermaid_diagram;
+            job.statechart_mermaid = input.statechart_mermaid;
             job.nitpicks = input.nitpicks;
             if let Some(models) = input.panel_models {
                 job.panel_models = models;
@@ -218,7 +238,8 @@ impl IntentStore {
                     status = 'completed', verdict = ?2, effort_score = ?3, risk_level = ?4,
                     summary_md = ?5, walkthrough_layers_json = ?6, mermaid_diagram = ?7,
                     nitpicks_json = ?8, panel_models_json = ?9, agent_backend = ?10,
-                    prompt_hash = ?11, error_msg = NULL, duration_ms = ?12, finished_at = ?13
+                    prompt_hash = ?11, error_msg = NULL, duration_ms = ?12, finished_at = ?13,
+                    statechart_mermaid = ?14
                  WHERE id = ?1",
                 params![
                     &job.id,
@@ -234,6 +255,7 @@ impl IntentStore {
                     &job.prompt_hash,
                     job.duration_ms,
                     now.to_rfc3339(),
+                    &job.statechart_mermaid,
                 ],
             )?;
             Ok((job.task_id.clone(), job))
@@ -315,8 +337,9 @@ impl IntentStore {
             return Ok(Vec::new());
         }
         let conn = self.connect()?;
+        let cols = select_review_job_cols(&conn)?;
         let sql = format!(
-            "SELECT {REVIEW_JOB_COLS} FROM review_jobs
+            "SELECT {cols} FROM review_jobs
              WHERE (?1 IS NULL OR task_id = ?1)
                AND (?2 IS NULL OR status = ?2)
              ORDER BY created_at DESC, id DESC"
@@ -336,8 +359,9 @@ impl IntentStore {
             return Ok(None);
         }
         let conn = self.connect()?;
+        let cols = select_review_job_cols(&conn)?;
         let sql = format!(
-            "SELECT {REVIEW_JOB_COLS} FROM review_jobs
+            "SELECT {cols} FROM review_jobs
              WHERE status = 'completed' AND (?1 IS NULL OR task_id = ?1)
              ORDER BY created_at DESC, id DESC LIMIT 1"
         );
@@ -462,7 +486,8 @@ fn row_to_finding_comment(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingCo
 }
 
 fn get_review_job_with_conn(conn: &rusqlite::Connection, id: &str) -> Result<ReviewJob> {
-    let sql = format!("SELECT {REVIEW_JOB_COLS} FROM review_jobs WHERE id = ?1");
+    let cols = select_review_job_cols(conn)?;
+    let sql = format!("SELECT {cols} FROM review_jobs WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_review_job)
         .optional()?
         .ok_or_else(|| IntentError::ReviewJobNotFound(id.to_string()))
@@ -478,6 +503,7 @@ fn row_to_review_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewJob> {
     let nitpicks_json: String = row.get(14)?;
     let created_str: String = row.get(18)?;
     let finished_str: Option<String> = row.get(19)?;
+    let statechart_mermaid: Option<String> = row.get(20)?;
 
     let panel_models: Vec<String> = parse_json_col(5, &panel_json)?;
     let walkthrough_layers: Vec<WalkthroughFile> = parse_json_col(12, &layers_json)?;
@@ -504,6 +530,7 @@ fn row_to_review_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewJob> {
         summary_md: row.get(11)?,
         walkthrough_layers,
         mermaid_diagram: row.get(13)?,
+        statechart_mermaid,
         nitpicks,
         prompt_hash: row.get(15)?,
         error_msg: row.get(16)?,

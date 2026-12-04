@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use anvil_intent::Timestamp;
+use anvil_intent::{Timestamp, VerifyProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::error::VerifyError;
@@ -167,8 +167,32 @@ impl Default for CheckSummary {
     }
 }
 
-/// Epistemic verification report stamped with `HEAD` and workspace `blake3` digest.
+/// Stamped verification artifact copied into `.anvil/verify/artifacts/` and hashed with `blake3`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedArtifact {
+    pub name: String,
+    pub step: String,
+    pub rel_path: String,
+    pub blake3: String,
+    pub size_bytes: u64,
+}
+
+/// Measured numeric benchmark metric evaluated against baseline / max bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkResult {
+    pub step: String,
+    pub metric_name: String,
+    pub unit: String,
+    pub value: f64,
+    #[serde(default)]
+    pub baseline: Option<f64>,
+    #[serde(default)]
+    pub delta_pct: Option<f64>,
+    pub passed: bool,
+}
+
+/// Epistemic verification report stamped with `HEAD` and workspace `blake3` digest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerifyReport {
     pub task_id: Option<String>,
     pub target_root: String,
@@ -178,7 +202,13 @@ pub struct VerifyReport {
     pub clean_stamp: bool,
     pub stamp_status: StampStatus,
     pub timestamp: Timestamp,
+    #[serde(default)]
+    pub profile: VerifyProfile,
     pub checks: CheckSummary,
+    #[serde(default)]
+    pub artifacts: Vec<VerifiedArtifact>,
+    #[serde(default)]
+    pub benchmarks: Vec<BenchmarkResult>,
     pub verified_facts: Vec<String>,
     pub inferences: Vec<String>,
     pub unverified_assumptions: Vec<String>,
@@ -194,4 +224,6 @@ pub struct VerifyOptions {
     pub base_ref: Option<String>,
     pub scan_all_tests: bool,
     pub scan_all_policy: bool,
+    pub profile: VerifyProfile,
+    pub update_baselines: bool,
 }

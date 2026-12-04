@@ -9,7 +9,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::error::{CtxError, Result};
 use crate::fence::{xml_escape_attr, xml_escape_text};
-use crate::packer::{collect_rust_files, extract_file_symbols};
+use crate::packer::{collect_rust_files, extract_file_symbols, safe_rel_path};
 
 /// Supported AST languages for CodeRabbit-style enclosing context extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,10 +190,11 @@ pub fn build_review_context(
     let mut referenced_set: BTreeSet<String> = BTreeSet::new();
 
     for (rel_path, ranges) in changed_ranges {
+        let safe_rel = safe_rel_path(root, Path::new(rel_path))?;
         let Some(lang) = SourceLanguage::from_path(rel_path) else {
             continue;
         };
-        let abs = root.join(rel_path);
+        let abs = root.join(&safe_rel);
         if !abs.is_file() {
             continue;
         }
@@ -235,11 +236,12 @@ pub fn build_review_context(
                 || rel_path.ends_with("_test.rs");
 
             let adapter = adapter_for(SourceLanguage::Rust);
-            let callers = if opts.include_blast_radius || (opts.include_neighbor_tests && is_test_file) {
-                adapter.find_callers(&source, &modified_names_set)?
-            } else {
-                Vec::new()
-            };
+            let callers =
+                if opts.include_blast_radius || (opts.include_neighbor_tests && is_test_file) {
+                    adapter.find_callers(&source, &modified_names_set)?
+                } else {
+                    Vec::new()
+                };
 
             if is_test_file && opts.include_neighbor_tests {
                 let stem_hit = modified_stems.iter().any(|stem| source.contains(stem));
@@ -344,7 +346,10 @@ fn render_review_xml(
 
     xml.push_str("  <neighbor_tests>\n");
     for test_path in neighbor_test_files {
-        let line = format!("    <test_file path=\"{}\" />\n", xml_escape_attr(test_path));
+        let line = format!(
+            "    <test_file path=\"{}\" />\n",
+            xml_escape_attr(test_path)
+        );
         if max_bytes.is_some_and(|cap| xml.len() + line.len() + 48 > cap) {
             break;
         }

@@ -9,7 +9,7 @@ use anvil_verify::{VerifyOptions, verify_run};
 use serde::{Deserialize, Serialize};
 
 use crate::compact::compact_findings;
-use crate::config::{AgentBackendSpec, load_review_config};
+use crate::config::{AgentBackendSpec, load_review_config, load_worker_config};
 use crate::error::{Result, ReviewError};
 use crate::ingest::{IngestReviewInput, ReviewIngestReport, ingest_review_output};
 use crate::packet::{ReviewPackOptions, build_review_packet};
@@ -47,6 +47,7 @@ pub fn enqueue_commit_review(
     if !config.auto_enqueue_on_commit {
         return Ok(None);
     }
+    let worker_cfg = load_worker_config(root).unwrap_or_default();
 
     let tasks = store.list_tasks(Default::default())?;
     let active_task = tasks
@@ -54,12 +55,12 @@ pub fn enqueue_commit_review(
         .find(|t| branch.is_some_and(|b| t.branch.as_deref() == Some(b)));
 
     let task_id = active_task.as_ref().map(|t| t.id.clone());
-    let review_type = if config.panel_agents.len() > 1 {
+    let review_type = if worker_cfg.panel_agents.len() > 1 {
         "panel".to_string()
     } else {
         "standard".to_string()
     };
-    let panel_models: Vec<String> = config
+    let panel_models: Vec<String> = worker_cfg
         .panel_agents
         .iter()
         .map(|a| a.model.clone().unwrap_or_else(|| a.name.clone()))
@@ -71,7 +72,7 @@ pub fn enqueue_commit_review(
         base_ref: None,
         review_type,
         panel_models,
-        agent_backend: config.panel_agents.first().map(|a| a.name.clone()),
+        agent_backend: worker_cfg.panel_agents.first().map(|a| a.name.clone()),
         prompt_hash: None,
     })?;
 
@@ -89,7 +90,7 @@ pub fn run_review_job(
 ) -> Result<WorkerRunResult> {
     let root = workspace_root.as_ref();
     let store = IntentStore::open(root)?;
-    let (config, _) = load_review_config(root)?;
+    let worker_cfg = load_worker_config(root)?;
 
     let job = match job_id {
         Some(id) => store.get_review_job(id)?,
@@ -115,26 +116,26 @@ pub fn run_review_job(
                     task_id: tid,
                     commit_sha: sha,
                     base_ref: None,
-                    review_type: if config.panel_agents.len() > 1 {
+                    review_type: if worker_cfg.panel_agents.len() > 1 {
                         "panel".to_string()
                     } else {
                         "standard".to_string()
                     },
-                    panel_models: config
+                    panel_models: worker_cfg
                         .panel_agents
                         .iter()
                         .map(|a| a.model.clone().unwrap_or_else(|| a.name.clone()))
                         .collect(),
                     agent_backend: backend_override
                         .map(str::to_string)
-                        .or_else(|| config.panel_agents.first().map(|a| a.name.clone())),
+                        .or_else(|| worker_cfg.panel_agents.first().map(|a| a.name.clone())),
                     prompt_hash: None,
                 })?
             }
         }
     };
 
-    let backends = select_backends(&config.panel_agents, backend_override)?;
+    let backends = select_backends(&worker_cfg.panel_agents, backend_override)?;
     let backend_label = backends
         .iter()
         .map(|b| b.name.as_str())
@@ -313,12 +314,12 @@ fn select_backends(
             return Ok(vec![builtin]);
         }
         return Err(ReviewError::InvalidInput(format!(
-            "unknown reviewer backend '{trimmed}'; configure it in REVIEW.md frontmatter `panel_agents`"
+            "unknown reviewer backend '{trimmed}'; configure it in `.anvil/worker.json` `panel_agents`"
         )));
     }
     if configured.is_empty() {
         return Err(ReviewError::InvalidInput(
-            "no `panel_agents` configured in REVIEW.md (use `anvil review pack` + `anvil review ingest` in Antigravity, or pass `--backend`)".to_string(),
+            "no `panel_agents` configured in `.anvil/worker.json` (use `anvil review pack` + `anvil review ingest` in Antigravity, or pass `--backend`)".to_string(),
         ));
     }
     Ok(configured.to_vec())
@@ -361,26 +362,71 @@ fn builtin_backend_preset(name: &str) -> Option<AgentBackendSpec> {
 }
 
 fn invoke_agent_cli(spec: &AgentBackendSpec, cwd: &Path, prompt: &str) -> Result<String> {
+    let timeout = Duration::from_secs(spec.timeout_secs.unwrap_or(180).clamp(5, 900));
+    run_process_with_stdin_timeout(
+        &spec.name,
+        &spec.command,
+        &spec.args,
+        cwd,
+        &[],
+        prompt,
+        timeout,
+    )
+}
+
+fn invoke_fixer_cli(cmd: &[String], cwd: &Path, task_id: &str, payload: &str) -> Result<()> {
+    if cmd.is_empty() || cmd[0].trim().is_empty() {
+        return Err(ReviewError::InvalidInput("empty fixer command".to_string()));
+    }
+    let timeout = Duration::from_secs(600);
+    run_process_with_stdin_timeout(
+        &cmd[0],
+        &cmd[0],
+        &cmd[1..],
+        cwd,
+        &[
+            ("ANVIL_TASK_ID", task_id),
+            ("ANVIL_WORKTREE", &cwd.display().to_string()),
+        ],
+        payload,
+        timeout,
+    )?;
+    Ok(())
+}
+
+fn run_process_with_stdin_timeout(
+    label: &str,
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    stdin_payload: &str,
+    timeout: Duration,
+) -> Result<String> {
     use std::io::Read;
 
-    if spec.command.trim().is_empty() {
+    if command.trim().is_empty() {
         return Err(ReviewError::WorkerFailed(format!(
-            "backend '{}' has empty command",
-            spec.name
+            "worker '{label}' has empty command"
         )));
     }
-    let mut child = Command::new(&spec.command)
-        .args(&spec.args)
+    let mut cmd = Command::new(command);
+    cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .spawn()
-        .map_err(|e| {
-            ReviewError::WorkerFailed(format!("failed spawning '{}': {e}", spec.command))
-        })?;
+        .map_err(|e| ReviewError::WorkerFailed(format!("failed spawning '{command}': {e}")))?;
 
-    let mut stdin = child.stdin.take();
+    let mut stdin_pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| ReviewError::WorkerFailed("missing child stdin".to_string()))?;
     let mut stdout_pipe = child
         .stdout
         .take()
@@ -390,85 +436,62 @@ fn invoke_agent_cli(spec: &AgentBackendSpec, cwd: &Path, prompt: &str) -> Result
         .take()
         .ok_or_else(|| ReviewError::WorkerFailed("missing child stderr".to_string()))?;
 
-    let timeout = Duration::from_secs(spec.timeout_secs.unwrap_or(180).clamp(5, 900));
     let deadline = Instant::now() + timeout;
+    let payload_bytes = stdin_payload.as_bytes().to_vec();
 
-    let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|s| -> Result<_> {
-        let out_handle = s.spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf);
-            buf
-        });
-        let err_handle = s.spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf);
-            buf
-        });
-
-        if let Some(mut sin) = stdin.take() {
-            sin.write_all(prompt.as_bytes())?;
-            drop(sin);
+    let in_handle = std::thread::spawn(move || -> std::io::Result<()> {
+        let res = stdin_pipe.write_all(&payload_bytes);
+        drop(stdin_pipe);
+        match res {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            other => other,
         }
+    });
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
 
-        let status = loop {
-            if let Some(st) = child
-                .try_wait()
-                .map_err(|e| ReviewError::WorkerFailed(e.to_string()))?
-            {
-                break st;
-            }
-            if Instant::now() >= deadline {
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(ReviewError::WorkerFailed(format!(
-                    "reviewer backend '{}' timed out after {}s",
-                    spec.name,
-                    timeout.as_secs()
-                )));
+                return Err(ReviewError::WorkerFailed(e.to_string()));
             }
-            std::thread::sleep(Duration::from_millis(25));
-        };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ReviewError::WorkerFailed(format!(
+                "worker '{label}' timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
 
-        let ob = out_handle.join().unwrap_or_default();
-        let eb = err_handle.join().unwrap_or_default();
-        Ok((status, ob, eb))
-    })?;
+    if let Ok(Err(e)) = in_handle.join() {
+        return Err(ReviewError::Io(e));
+    }
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(ReviewError::WorkerFailed(format!(
-            "backend '{}' exited with {:?}: {}",
-            spec.name,
+            "worker '{label}' exited with {:?}: {}",
             status.code(),
             stderr.trim()
         )));
     }
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
-}
-
-fn invoke_fixer_cli(cmd: &[String], cwd: &Path, task_id: &str, payload: &str) -> Result<()> {
-    if cmd.is_empty() || cmd[0].trim().is_empty() {
-        return Err(ReviewError::InvalidInput("empty fixer command".to_string()));
-    }
-    let mut child = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .current_dir(cwd)
-        .env("ANVIL_TASK_ID", task_id)
-        .env("ANVIL_WORKTREE", cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(ReviewError::WorkerFailed(format!(
-            "fixer command `{}` failed: {}",
-            cmd[0],
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(())
 }

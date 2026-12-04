@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{IntentError, Result};
 use crate::model::{
@@ -134,6 +134,11 @@ CREATE TABLE IF NOT EXISTS learnings (
     created_at TEXT NOT NULL,
     FOREIGN KEY(source_finding_id) REFERENCES findings(id) ON DELETE SET NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_findings_task_status ON findings(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_verify_runs_task ON verify_runs(task_id);
+CREATE INDEX IF NOT EXISTS idx_review_jobs_task_status ON review_jobs(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_finding_comments_finding ON finding_comments(finding_id);
 "#;
 
 const TASK_COLS: &str = "id, title, description, tier, mode, status, \
@@ -177,6 +182,7 @@ impl IntentStore {
             read_only: false,
         };
         let conn = store.connect()?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_schema(&conn)?;
         if !store.events_path.exists() {
@@ -195,6 +201,25 @@ impl IntentStore {
         })
     }
 
+    /// Runs `PRAGMA quick_check` on `.anvil/state.db` to detect corruption or unreadable databases.
+    pub fn quick_check(&self) -> Result<()> {
+        if !self.db_path.exists() {
+            return Err(IntentError::InvalidInput(format!(
+                "missing SQLite database at {}",
+                self.db_path.display()
+            )));
+        }
+        let conn = self.connect()?;
+        let status: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if status.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(IntentError::InvalidInput(format!(
+                "SQLite quick_check failed: {status}"
+            )))
+        }
+    }
+
     pub(crate) fn has_readable_db(&self) -> bool {
         !(self.read_only && !self.db_path.exists())
     }
@@ -209,10 +234,13 @@ impl IntentStore {
             return Ok(conn);
         }
         let conn = Connection::open(&self.db_path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         Ok(conn)
+    }
+
+    pub(crate) fn begin_immediate(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
+        Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
 
     pub(crate) fn ensure_writable(&self) -> Result<()> {
@@ -240,7 +268,9 @@ impl IntentStore {
 
     pub(crate) fn ensure_task_exists(tx: &rusqlite::Transaction<'_>, tid: &str) -> Result<()> {
         let exists: Option<String> = tx
-            .query_row("SELECT id FROM tasks WHERE id = ?1", params![tid], |r| r.get(0))
+            .query_row("SELECT id FROM tasks WHERE id = ?1", params![tid], |r| {
+                r.get(0)
+            })
             .optional()?;
         if exists.is_none() {
             return Err(IntentError::TaskNotFound(tid.to_string()));
@@ -276,10 +306,15 @@ impl IntentStore {
     }
 
     /// Appends a commit record event from Git post-commit hooks into `.anvil/events.jsonl`.
-    pub fn record_commit_event(&self, sha: &str, branch: Option<&str>, subject: &str) -> Result<()> {
+    pub fn record_commit_event(
+        &self,
+        sha: &str,
+        branch: Option<&str>,
+        subject: &str,
+    ) -> Result<()> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = Self::begin_immediate(&mut conn)?;
         let active_id = list_tasks_with_conn(&tx, &ListTasksFilter::default())?
             .into_iter()
             .find(|t| t.status == TaskStatus::InProgress || t.branch.as_deref() == branch)
@@ -298,11 +333,13 @@ impl IntentStore {
     pub fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
         self.ensure_writable()?;
         if input.title.trim().is_empty() {
-            return Err(IntentError::InvalidInput("task title cannot be empty".to_string()));
+            return Err(IntentError::InvalidInput(
+                "task title cannot be empty".to_string(),
+            ));
         }
 
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = Self::begin_immediate(&mut conn)?;
 
         let id = match input.id {
             Some(custom) => {
@@ -313,7 +350,9 @@ impl IntentStore {
         };
 
         let exists: Option<String> = tx
-            .query_row("SELECT id FROM tasks WHERE id = ?1", params![&id], |r| r.get(0))
+            .query_row("SELECT id FROM tasks WHERE id = ?1", params![&id], |r| {
+                r.get(0)
+            })
             .optional()?;
         if exists.is_some() {
             return Err(IntentError::InvalidInput(format!(
@@ -378,7 +417,8 @@ impl IntentStore {
             updated_at: now,
         };
 
-        let event = Self::prepare_event(&tx, "task_created", Some(&id), serde_json::to_value(&task)?)?;
+        let event =
+            Self::prepare_event(&tx, "task_created", Some(&id), serde_json::to_value(&task)?)?;
         tx.commit()?;
         self.write_event(&event)?;
         Ok(task)
@@ -423,7 +463,7 @@ impl IntentStore {
     ) -> Result<Task> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = Self::begin_immediate(&mut conn)?;
         let mut task = get_task_with_conn(&tx, id)?;
         mutate(&tx, &mut task)?;
         task.revision += 1;
@@ -460,7 +500,12 @@ impl IntentStore {
             ],
         )?;
 
-        let event = Self::prepare_event(&tx, event_kind, Some(&task.id), serde_json::to_value(&task)?)?;
+        let event = Self::prepare_event(
+            &tx,
+            event_kind,
+            Some(&task.id),
+            serde_json::to_value(&task)?,
+        )?;
         tx.commit()?;
         self.write_event(&event)?;
         Ok(task)
@@ -479,7 +524,9 @@ impl IntentStore {
             }
             if let Some(title) = input.title {
                 if title.trim().is_empty() {
-                    return Err(IntentError::InvalidInput("task title cannot be empty".into()));
+                    return Err(IntentError::InvalidInput(
+                        "task title cannot be empty".into(),
+                    ));
                 }
                 task.title = title;
             }
@@ -522,7 +569,9 @@ impl IntentStore {
     ) -> Result<Task> {
         let actor = actor.trim();
         if actor.is_empty() {
-            return Err(IntentError::InvalidInput("claim actor cannot be empty".into()));
+            return Err(IntentError::InvalidInput(
+                "claim actor cannot be empty".into(),
+            ));
         }
         self.with_task_tx(id, "task_claimed", |_, task| {
             let now = Utc::now();
@@ -555,15 +604,13 @@ impl IntentStore {
     pub fn sweep_expired_claims(&self) -> Result<Vec<Task>> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = Self::begin_immediate(&mut conn)?;
         let now = Utc::now();
         let mut swept = Vec::new();
         let mut events = Vec::new();
 
         for mut task in list_tasks_with_conn(&tx, &ListTasksFilter::default())? {
-            if task.claimed_by.is_some()
-                && task.claim_expires_at.is_some_and(|exp| exp <= now)
-            {
+            if task.claimed_by.is_some() && task.claim_expires_at.is_some_and(|exp| exp <= now) {
                 let prev = task.claimed_by.take().unwrap_or_default();
                 task.claim_expires_at = None;
                 task.attention = AttentionState::NeedsHuman;
@@ -608,7 +655,9 @@ impl IntentStore {
     ) -> Result<Task> {
         let note = note.trim();
         if note.is_empty() {
-            return Err(IntentError::InvalidInput("handoff note cannot be empty".into()));
+            return Err(IntentError::InvalidInput(
+                "handoff note cannot be empty".into(),
+            ));
         }
         self.with_task_tx(id, "task_handoff", |_, task| {
             task.claimed_by = None;
@@ -721,7 +770,7 @@ impl IntentStore {
     pub fn record_verify_run(&self, input: RecordVerifyRunInput) -> Result<VerifyRunRecord> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = Self::begin_immediate(&mut conn)?;
 
         if let Some(ref tid) = input.task_id {
             Self::ensure_task_exists(&tx, tid)?;
@@ -758,7 +807,12 @@ impl IntentStore {
                     verify_runs = verify_runs + 1,
                     updated_at = ?4
                  WHERE id = ?1",
-                params![tid, &input.head_sha, i64::from(input.clean_stamp), now.to_rfc3339()],
+                params![
+                    tid,
+                    &input.head_sha,
+                    i64::from(input.clean_stamp),
+                    now.to_rfc3339()
+                ],
             )?;
         }
 
@@ -796,9 +850,12 @@ impl IntentStore {
                 "finding file and mechanism cannot be empty".to_string(),
             ));
         }
+        let clean_file = validate_rel_path_syntax(&input.file)?
+            .to_string_lossy()
+            .replace('\\', "/");
 
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = Self::begin_immediate(&mut conn)?;
 
         if let Some(ref tid) = input.task_id {
             Self::ensure_task_exists(&tx, tid)?;
@@ -821,7 +878,7 @@ impl IntentStore {
                 input.severity.as_str(),
                 category.as_str(),
                 confidence.as_str(),
-                &input.file,
+                &clean_file,
                 input.line.map(i64::from),
                 input.line_end.map(i64::from),
                 &input.mechanism,
@@ -848,7 +905,7 @@ impl IntentStore {
             severity: input.severity,
             category,
             confidence,
-            file: input.file,
+            file: clean_file,
             line: input.line,
             line_end: input.line_end,
             mechanism: input.mechanism,
@@ -923,7 +980,7 @@ impl IntentStore {
     ) -> Result<Finding> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = Self::begin_immediate(&mut conn)?;
         let cols = finding_columns(&tx)?;
         let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
         let mut finding = tx
@@ -970,7 +1027,7 @@ impl IntentStore {
         }
 
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = Self::begin_immediate(&mut conn)?;
 
         let cols = finding_columns(&tx)?;
         let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
@@ -1025,7 +1082,10 @@ impl IntentStore {
         let conn = self.connect()?;
         let tasks = list_tasks_with_conn(&conn, &ListTasksFilter::default())?;
         let total_tasks = tasks.len() as i64;
-        let tasks_done = tasks.iter().filter(|t| t.status == TaskStatus::Done).count() as i64;
+        let tasks_done = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .count() as i64;
 
         let (total_verify_runs, clean_verify_runs): (i64, i64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(clean_stamp), 0) FROM verify_runs",
@@ -1080,25 +1140,24 @@ impl IntentStore {
             })
             .collect();
 
-        let (pending_reviews, completed_reviews): (i64, i64) = if table_exists(&conn, "review_jobs")? {
-            conn.query_row(
-                "SELECT
+        let (pending_reviews, completed_reviews): (i64, i64) =
+            if table_exists(&conn, "review_jobs")? {
+                conn.query_row(
+                    "SELECT
                     COALESCE(SUM(CASE WHEN status IN ('pending', 'running') THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
                  FROM review_jobs",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?
-        } else {
-            (0, 0)
-        };
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+            } else {
+                (0, 0)
+            };
 
         let active_learnings: i64 = if table_exists(&conn, "learnings")? {
-            conn.query_row(
-                "SELECT COUNT(*) FROM learnings WHERE active = 1",
-                [],
-                |r| r.get(0),
-            )?
+            conn.query_row("SELECT COUNT(*) FROM learnings WHERE active = 1", [], |r| {
+                r.get(0)
+            })?
         } else {
             0
         };
@@ -1142,7 +1201,11 @@ fn task_columns(conn: &Connection) -> Result<&'static str> {
     let cols: HashSet<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<std::result::Result<_, _>>()?;
-    Ok(if cols.contains("revision") { TASK_COLS } else { LEGACY_TASK_COLS })
+    Ok(if cols.contains("revision") {
+        TASK_COLS
+    } else {
+        LEGACY_TASK_COLS
+    })
 }
 
 fn finding_columns(conn: &Connection) -> Result<&'static str> {
@@ -1176,14 +1239,32 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
     drop(stmt);
 
     for (col, ddl) in [
-        ("revision", "ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"),
+        (
+            "revision",
+            "ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
+        ),
         ("claimed_by", "ALTER TABLE tasks ADD COLUMN claimed_by TEXT"),
-        ("claim_expires_at", "ALTER TABLE tasks ADD COLUMN claim_expires_at TEXT"),
-        ("attention", "ALTER TABLE tasks ADD COLUMN attention TEXT NOT NULL DEFAULT 'none'"),
-        ("attention_msg", "ALTER TABLE tasks ADD COLUMN attention_msg TEXT"),
-        ("handoff_note", "ALTER TABLE tasks ADD COLUMN handoff_note TEXT"),
+        (
+            "claim_expires_at",
+            "ALTER TABLE tasks ADD COLUMN claim_expires_at TEXT",
+        ),
+        (
+            "attention",
+            "ALTER TABLE tasks ADD COLUMN attention TEXT NOT NULL DEFAULT 'none'",
+        ),
+        (
+            "attention_msg",
+            "ALTER TABLE tasks ADD COLUMN attention_msg TEXT",
+        ),
+        (
+            "handoff_note",
+            "ALTER TABLE tasks ADD COLUMN handoff_note TEXT",
+        ),
         ("closed_sha", "ALTER TABLE tasks ADD COLUMN closed_sha TEXT"),
-        ("close_evidence", "ALTER TABLE tasks ADD COLUMN close_evidence TEXT"),
+        (
+            "close_evidence",
+            "ALTER TABLE tasks ADD COLUMN close_evidence TEXT",
+        ),
     ] {
         if !existing.contains(col) {
             conn.execute(ddl, [])?;
@@ -1197,13 +1278,34 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
     drop(fstmt);
 
     for (col, ddl) in [
-        ("line_end", "ALTER TABLE findings ADD COLUMN line_end INTEGER"),
-        ("category", "ALTER TABLE findings ADD COLUMN category TEXT NOT NULL DEFAULT 'bug'"),
-        ("confidence", "ALTER TABLE findings ADD COLUMN confidence TEXT NOT NULL DEFAULT 'high'"),
-        ("hunk_hash", "ALTER TABLE findings ADD COLUMN hunk_hash TEXT"),
-        ("suggested_patch", "ALTER TABLE findings ADD COLUMN suggested_patch TEXT"),
-        ("commit_sha", "ALTER TABLE findings ADD COLUMN commit_sha TEXT"),
-        ("review_job_id", "ALTER TABLE findings ADD COLUMN review_job_id TEXT"),
+        (
+            "line_end",
+            "ALTER TABLE findings ADD COLUMN line_end INTEGER",
+        ),
+        (
+            "category",
+            "ALTER TABLE findings ADD COLUMN category TEXT NOT NULL DEFAULT 'bug'",
+        ),
+        (
+            "confidence",
+            "ALTER TABLE findings ADD COLUMN confidence TEXT NOT NULL DEFAULT 'high'",
+        ),
+        (
+            "hunk_hash",
+            "ALTER TABLE findings ADD COLUMN hunk_hash TEXT",
+        ),
+        (
+            "suggested_patch",
+            "ALTER TABLE findings ADD COLUMN suggested_patch TEXT",
+        ),
+        (
+            "commit_sha",
+            "ALTER TABLE findings ADD COLUMN commit_sha TEXT",
+        ),
+        (
+            "review_job_id",
+            "ALTER TABLE findings ADD COLUMN review_job_id TEXT",
+        ),
     ] {
         if !fcols.contains(col) {
             conn.execute(ddl, [])?;
@@ -1256,6 +1358,96 @@ pub fn validate_task_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates that a relative path string is non-empty, NUL-free, and free of traversal (`..`) or root prefixes.
+pub fn validate_rel_path_syntax(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(IntentError::InvalidInput(format!(
+            "invalid relative path '{raw}'"
+        )));
+    }
+    let normalized = raw.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if path.is_absolute() || normalized.starts_with('/') {
+        return Err(IntentError::InvalidInput(format!(
+            "absolute path '{raw}' is forbidden"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => clean.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(IntentError::InvalidInput(format!(
+                    "path traversal outside workspace is forbidden: '{raw}'"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(IntentError::InvalidInput("empty target path".to_string()));
+    }
+    Ok(clean)
+}
+
+/// Normalizes `candidate` relative to `root`, rejecting traversal outside `root` and any live/dangling symlinks.
+pub fn safe_rel_path(root: &Path, candidate: &Path) -> Result<PathBuf> {
+    let raw = candidate.to_string_lossy();
+    if raw.contains('\0') {
+        return Err(IntentError::InvalidInput(format!(
+            "invalid path containing NUL byte: '{raw}'"
+        )));
+    }
+    let canon_root = fs::canonicalize(root)?;
+    let clean = if candidate.is_absolute() {
+        let candidate_clean = lexical_clean(candidate);
+        let stripped = candidate_clean
+            .strip_prefix(&canon_root)
+            .or_else(|_| candidate_clean.strip_prefix(root))
+            .map_err(|_| {
+                IntentError::InvalidInput(format!(
+                    "absolute path '{}' lies outside root '{}'",
+                    candidate.display(),
+                    root.display()
+                ))
+            })?;
+        validate_rel_path_syntax(&stripped.to_string_lossy())?
+    } else {
+        validate_rel_path_syntax(&raw)?
+    };
+
+    let mut cursor = canon_root;
+    for comp in clean.components() {
+        cursor.push(comp);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(IntentError::InvalidInput(format!(
+                    "symlinks are forbidden inside repository paths: '{}'",
+                    candidate.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(clean)
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Atomically writes `contents` to `target` via a sibling temporary file, fsync, and rename.
 pub fn write_atomic(target: &Path, contents: &[u8], restricted: bool) -> std::io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1277,11 +1469,11 @@ pub fn write_atomic(target: &Path, contents: &[u8], restricted: bool) -> std::io
     }
     #[cfg(not(unix))]
     let _ = restricted;
-    let mut file = opts.open(&tmp)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, target) {
+    let res = {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(contents).and_then(|()| file.sync_all())
+    };
+    if let Err(e) = res.and_then(|()| fs::rename(&tmp, target)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }

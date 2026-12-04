@@ -246,6 +246,13 @@ fn anvil_logo_lines() -> [Line<'static>; 2] {
     ]
 }
 
+fn short_sha(sha: &str) -> &str {
+    match sha.char_indices().nth(7) {
+        Some((idx, _)) => &sha[..idx],
+        None => sha,
+    }
+}
+
 fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let repo_name = app
         .workspace_root
@@ -261,7 +268,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .repo_git
         .as_ref()
         .and_then(|g| g.head_sha.as_deref())
-        .map(|s| &s[..s.len().min(7)])
+        .map(short_sha)
         .unwrap_or("unborn");
 
     let left = Line::from(vec![
@@ -418,11 +425,7 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
     let stamp = app.verify_report.as_ref().map(|v| v.stamp_status);
 
     let (verdict, tone, summary, actions) = if task.status == TaskStatus::Done {
-        let sha = task
-            .closed_sha
-            .as_deref()
-            .map(|s| &s[..s.len().min(7)])
-            .unwrap_or("-");
+        let sha = task.closed_sha.as_deref().map(short_sha).unwrap_or("-");
         (
             "APPROVED",
             VerdictTone::Ready,
@@ -1053,7 +1056,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Line::from(""),
             kv_line(
                 "Commit",
-                &v.head_sha[..v.head_sha.len().min(7)],
+                short_sha(&v.head_sha),
                 Style::default().fg(Color::White),
             ),
             kv_line(
@@ -1201,7 +1204,7 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
         };
     };
 
-    let short_head = &v.head_sha[..v.head_sha.len().min(7)];
+    let short_head = short_sha(&v.head_sha);
     let total_steps = if v.checks.steps.is_empty() {
         4
     } else {
@@ -1572,7 +1575,7 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
     if let Some(ref sha) = f.resolved_sha {
         lines.push(kv_line(
             "Resolved SHA",
-            sha[..sha.len().min(7)].to_string(),
+            short_sha(sha),
             Style::default().fg(OK_FG),
         ));
     }

@@ -34,17 +34,16 @@ pub struct CustomReviewType {
     pub lenses: Vec<String>,
 }
 
-/// Repository review configuration parsed from optional `REVIEW.md` frontmatter.
+/// Declarative repository review configuration parsed from optional `REVIEW.md` frontmatter.
+/// Executable worker settings live strictly in untracked local `worker.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReviewConfig {
     pub auto_enqueue_on_commit: bool,
-    pub auto_run_worker: bool,
     pub min_severity: FindingSeverity,
     pub min_confidence: FindingConfidence,
     pub max_diff_bytes: usize,
     pub default_lenses: Vec<String>,
-    pub panel_agents: Vec<AgentBackendSpec>,
     pub custom_types: BTreeMap<String, CustomReviewType>,
     pub ignore_paths: Vec<String>,
 }
@@ -53,16 +52,79 @@ impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
             auto_enqueue_on_commit: true,
-            auto_run_worker: false,
             min_severity: FindingSeverity::Low,
             min_confidence: FindingConfidence::Medium,
             max_diff_bytes: 180_000,
             default_lenses: vec!["correctness".to_string(), "tests".to_string()],
-            panel_agents: Vec::new(),
             custom_types: BTreeMap::new(),
             ignore_paths: Vec::new(),
         }
     }
+}
+
+/// Local untracked execution configuration loaded from `.anvil/worker.json` or `~/.config/anvil/worker.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerConfig {
+    pub auto_run_worker: bool,
+    pub panel_agents: Vec<AgentBackendSpec>,
+}
+
+/// Loads executable worker settings from untracked `.anvil/worker.json` (or user config fallback).
+pub fn load_worker_config(workspace_root: &Path) -> Result<WorkerConfig> {
+    let local_path = workspace_root.join(".anvil").join("worker.json");
+    if let Some(cfg) = read_worker_config_file(&local_path)? {
+        return Ok(cfg);
+    }
+
+    if let Some(explicit) = std::env::var_os("ANVIL_WORKER_CONFIG").filter(|v| !v.is_empty())
+        && let Some(cfg) = read_worker_config_file(Path::new(&explicit))?
+    {
+        return Ok(cfg);
+    }
+
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let p = Path::new(&xdg).join("anvil").join("worker.json");
+        if let Some(cfg) = read_worker_config_file(&p)? {
+            return Ok(cfg);
+        }
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let p = Path::new(&home)
+            .join(".config")
+            .join("anvil")
+            .join("worker.json");
+        if let Some(cfg) = read_worker_config_file(&p)? {
+            return Ok(cfg);
+        }
+    }
+
+    Ok(WorkerConfig::default())
+}
+
+fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ReviewError::InvalidInput(format!(
+            "worker config '{}' cannot be a symlink",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)?;
+    if raw.len() > MAX_REVIEW_MD_BYTES {
+        return Err(ReviewError::InvalidInput(format!(
+            "worker config '{}' exceeds {MAX_REVIEW_MD_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let cfg = serde_json::from_str::<WorkerConfig>(&raw).map_err(|e| {
+        ReviewError::InvalidInput(format!("invalid worker config '{}': {e}", path.display()))
+    })?;
+    Ok(Some(cfg))
 }
 
 /// Loads unified review settings and Markdown guidelines from root `REVIEW.md`.
@@ -127,11 +189,9 @@ pub(crate) fn split_frontmatter(
 }
 
 pub(crate) fn unquote_yaml_scalar(raw: &str) -> std::result::Result<String, String> {
-    if let Some(rest) = raw.strip_prefix('"') {
-        let inner = rest
-            .strip_suffix('"')
-            .ok_or_else(|| "unclosed double quote in YAML frontmatter".to_string())?;
-        return Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+    if raw.starts_with('"') {
+        return serde_json::from_str::<String>(raw)
+            .map_err(|_| "unclosed or invalid double quote in YAML frontmatter".to_string());
     }
     if let Some(rest) = raw.strip_prefix('\'') {
         let inner = rest
@@ -148,7 +208,11 @@ fn parse_frontmatter_config(fm: &str) -> Result<ReviewConfig> {
         return Ok(ReviewConfig::default());
     }
     if trimmed.starts_with('{') {
-        return serde_json::from_str::<ReviewConfig>(trimmed)
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+            ReviewError::InvalidInput(format!("invalid REVIEW.md JSON config: {e}"))
+        })?;
+        reject_exec_keys_in_review_md(&val)?;
+        return serde_json::from_value::<ReviewConfig>(val)
             .map_err(|e| ReviewError::InvalidInput(format!("invalid REVIEW.md JSON config: {e}")));
     }
 
@@ -206,8 +270,21 @@ fn parse_frontmatter_config(fm: &str) -> Result<ReviewConfig> {
         }
     }
 
-    serde_json::from_value::<ReviewConfig>(Value::Object(map))
+    let val = Value::Object(map);
+    reject_exec_keys_in_review_md(&val)?;
+    serde_json::from_value::<ReviewConfig>(val)
         .map_err(|e| ReviewError::InvalidInput(format!("invalid REVIEW.md config: {e}")))
+}
+
+fn reject_exec_keys_in_review_md(val: &Value) -> Result<()> {
+    if let Some(obj) = val.as_object()
+        && (obj.contains_key("panel_agents") || obj.contains_key("auto_run_worker"))
+    {
+        return Err(ReviewError::InvalidInput(
+            "`panel_agents` and `auto_run_worker` are forbidden in repo-tracked REVIEW.md; configure executable workers in untracked `.anvil/worker.json` or `~/.config/anvil/worker.json`".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_frontmatter_value(raw: &str, allow_inline_list: bool) -> Result<Value> {

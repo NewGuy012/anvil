@@ -175,12 +175,19 @@ fn stats_aggregates_verify_runs_and_findings_per_task() {
     assert_eq!(stats.tasks[0].findings_resolved, 1);
 
     // Claims, optimistic revision, handoff, and gated close.
-    let claimed = store.claim_task(&t.id, "agent-a", 60, true, false).expect("claim task");
+    let claimed = store
+        .claim_task(&t.id, "agent-a", 60, true, false)
+        .expect("claim task");
     assert_eq!(claimed.claimed_by.as_deref(), Some("agent-a"));
     assert!(store.claim_task(&t.id, "agent-b", 60, true, false).is_err());
 
     let handed = store
-        .handoff_task(&t.id, "Ready for human review", AttentionState::NeedsHuman, Some("check API".into()))
+        .handoff_task(
+            &t.id,
+            "Ready for human review",
+            AttentionState::NeedsHuman,
+            Some("check API".into()),
+        )
         .expect("handoff");
     assert!(handed.claimed_by.is_none());
     assert_eq!(handed.attention, AttentionState::NeedsHuman);
@@ -389,4 +396,44 @@ fn review_jobs_comments_learnings_and_legacy_migration_work_end_to_end() {
     store.deactivate_learning(&learning.id).unwrap();
     assert!(store.list_learnings(true).unwrap().is_empty());
     assert_eq!(store.list_learnings(false).unwrap().len(), 1);
+
+    // Path traversal rejection in open_finding + concurrent IMMEDIATE writes + quick_check integrity.
+    for bad in ["../escape.rs", "/etc/passwd", "dir/../../secret"] {
+        assert!(
+            store
+                .open_finding(OpenFindingInput {
+                    severity: FindingSeverity::Low,
+                    file: bad.to_string(),
+                    mechanism: "invalid path".to_string(),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    let handles: Vec<_> = (0..4)
+        .map(|idx| {
+            let root = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let s = IntentStore::open(&root).unwrap();
+                s.create_task(CreateTaskInput {
+                    title: format!("Concurrent task {idx}"),
+                    ..Default::default()
+                })
+                .unwrap();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(store.list_tasks(Default::default()).unwrap().len(), 5);
+    assert!(store.quick_check().is_ok());
+    std::fs::write(dir.path().join(".anvil/state.db"), b"not a sqlite file").unwrap();
+    assert!(
+        IntentStore::open_readonly(dir.path())
+            .unwrap()
+            .quick_check()
+            .is_err()
+    );
 }

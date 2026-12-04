@@ -440,10 +440,8 @@ impl App {
         let next = match task.status {
             TaskStatus::Open => TaskStatus::InProgress,
             TaskStatus::InProgress => TaskStatus::InReview,
-            TaskStatus::InReview => TaskStatus::Done,
-            TaskStatus::Done => TaskStatus::Blocked,
-            TaskStatus::Blocked => TaskStatus::Open,
-            TaskStatus::Cancelled => TaskStatus::Open,
+            TaskStatus::InReview | TaskStatus::Done => TaskStatus::Blocked,
+            TaskStatus::Blocked | TaskStatus::Cancelled => TaskStatus::Open,
         };
         match IntentStore::open(&self.workspace_root).and_then(|s| {
             s.update_task(UpdateTaskInput {

@@ -103,7 +103,10 @@ pub fn try_head_sha(repo_path: impl AsRef<Path>) -> Result<Option<String>> {
 
 /// Returns the current `HEAD` commit SHA, failing if `HEAD` cannot be resolved.
 pub fn current_head_sha(repo_path: impl AsRef<Path>) -> Result<String> {
-    run_git_stdout(repo_path.as_ref(), &["rev-parse", "--verify", "HEAD^{commit}"])
+    run_git_stdout(
+        repo_path.as_ref(),
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+    )
 }
 
 /// Inspects `git status` for the repository or worktree at `repo_path`.
@@ -114,7 +117,9 @@ pub fn git_status_snapshot(repo_path: impl AsRef<Path>) -> Result<GitStatusSnaps
 
     let branch_out = run_git_raw(repo, &["symbolic-ref", "--short", "-q", "HEAD"])?;
     let branch = if branch_out.status.success() {
-        let b = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+        let b = String::from_utf8_lossy(&branch_out.stdout)
+            .trim()
+            .to_string();
         if b.is_empty() { None } else { Some(b) }
     } else {
         None
@@ -156,7 +161,13 @@ pub fn git_status_snapshot(repo_path: impl AsRef<Path>) -> Result<GitStatusSnaps
 
         let is_conflicted = matches!(
             (x, y),
-            ('D', 'D') | ('A', 'U') | ('U', 'D') | ('U', 'A') | ('D', 'U') | ('A', 'A') | ('U', 'U')
+            ('D', 'D')
+                | ('A', 'U')
+                | ('U', 'D')
+                | ('U', 'A')
+                | ('D', 'U')
+                | ('A', 'A')
+                | ('U', 'U')
         );
         if is_conflicted {
             conflicted.push(path);
@@ -172,10 +183,8 @@ pub fn git_status_snapshot(repo_path: impl AsRef<Path>) -> Result<GitStatusSnaps
         }
     }
 
-    let clean = staged.is_empty()
-        && modified.is_empty()
-        && untracked.is_empty()
-        && conflicted.is_empty();
+    let clean =
+        staged.is_empty() && modified.is_empty() && untracked.is_empty() && conflicted.is_empty();
 
     Ok(GitStatusSnapshot {
         branch,
@@ -247,7 +256,9 @@ pub fn compute_diff(
     let base_arg = format!("{resolved_base}^{{tree}}");
     let base_tree_out = run_git_raw(repo, &["rev-parse", "--verify", "-q", &base_arg])?;
     let base_tree = if base_tree_out.status.success() {
-        String::from_utf8_lossy(&base_tree_out.stdout).trim().to_string()
+        String::from_utf8_lossy(&base_tree_out.stdout)
+            .trim()
+            .to_string()
     } else {
         EMPTY_TREE_OID.to_string()
     };
@@ -262,7 +273,9 @@ pub fn compute_diff(
     let numstat_out = run_git_raw(repo, &numstat_args)?;
     if !numstat_out.status.success() {
         return Err(GitError::GitCommand(
-            String::from_utf8_lossy(&numstat_out.stderr).trim().to_string(),
+            String::from_utf8_lossy(&numstat_out.stderr)
+                .trim()
+                .to_string(),
         ));
     }
 
@@ -312,7 +325,9 @@ pub fn compute_diff(
     let patch_out = run_git_raw(repo, &patch_args)?;
     if !patch_out.status.success() {
         return Err(GitError::GitCommand(
-            String::from_utf8_lossy(&patch_out.stderr).trim().to_string(),
+            String::from_utf8_lossy(&patch_out.stderr)
+                .trim()
+                .to_string(),
         ));
     }
     let unified_diff = String::from_utf8_lossy(&patch_out.stdout).into_owned();

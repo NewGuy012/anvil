@@ -9,13 +9,13 @@ pub mod worktree;
 
 pub use diff::{
     DiffHunk, FileDiff, LineSnippet, apply_line_patch, compute_commit_diff, compute_lines_blake3,
-    compute_merge_base_diff, diff_changed_line_ranges, parse_unified_diff, read_lines_slice,
-    resolve_merge_base_target,
+    compute_merge_base_diff, diff_changed_line_ranges, hash_lines_slice, parse_unified_diff,
+    read_lines_slice, resolve_merge_base_target,
 };
 pub use error::{GitError, Result};
 pub use git_ops::{
-    DiffSummary, GitStatusSnapshot, compute_diff, current_head_sha, default_base_ref,
-    git_ls_files, git_status_snapshot, try_head_sha,
+    DiffSummary, GitStatusSnapshot, compute_diff, current_head_sha, default_base_ref, git_ls_files,
+    git_status_snapshot, try_head_sha,
 };
 pub use guard::{
     GuardBlockedReport, GuardDecision, GuardExecOutcome, OVERRIDE_ENV_VAR, OverrideToken,

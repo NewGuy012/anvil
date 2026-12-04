@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-use anvil_git::git_status_snapshot;
+use anvil_git::{git_status_snapshot, resolve_task_root};
 use anvil_intent::{AttentionState, IntentStore, ReviewJobStatus};
 use anvil_verify::{StampStatus, verify_status};
 use anyhow::Result;
@@ -72,7 +72,8 @@ pub fn render_statusline_from_str(
         ),
     };
 
-    let git_snap = git_status_snapshot(&workspace).ok();
+    let target_root = resolve_task_root(&workspace, task_id_opt.as_deref());
+    let git_snap = git_status_snapshot(&target_root).ok();
     let branch_or_wt = if worktree_label == "main-wt" {
         git_snap
             .as_ref()

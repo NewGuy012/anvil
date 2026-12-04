@@ -90,6 +90,28 @@ fn verify_emits_head_stamp_and_invalidates_on_subsequent_edit() {
     assert!(status_clean.clean_stamp);
     assert_eq!(status_clean.stamp_status, StampStatus::Clean);
 
+    // Task without its own stamp must return Missing (never fall back to global latest.json).
+    let unverified_task = verify_status(root, Some("NEVER-VERIFIED")).unwrap();
+    assert!(!unverified_task.clean_stamp);
+    assert_eq!(unverified_task.stamp_status, StampStatus::Missing);
+
+    // Scoped --package verification must not clobber global latest.json when already clean,
+    // and never mints latest.json on a clean repo without one.
+    fs::remove_file(root.join(".anvil/verify/latest.json")).unwrap();
+    let pkg_report = verify_run(
+        root,
+        VerifyOptions {
+            package: Some("dummy_crate".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("scoped package verify");
+    assert!(pkg_report.clean_stamp);
+    assert!(!root.join(".anvil/verify/latest.json").exists());
+
+    // Re-generate workspace latest.json and verify subsequent edit invalidates it.
+    verify_run(root, VerifyOptions::default()).unwrap();
+
     // Any subsequent edit invalidates the stamp immediately.
     fs::write(
         root.join("src/lib.rs"),

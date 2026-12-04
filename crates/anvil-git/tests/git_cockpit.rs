@@ -22,8 +22,16 @@ fn init_test_repo() -> TempDir {
     fs::create_dir_all(root.join("crates/alpha/src")).unwrap();
     fs::create_dir_all(root.join("crates/beta/src")).unwrap();
     fs::write(root.join("README.md"), "# test\n").unwrap();
-    fs::write(root.join("crates/alpha/src/lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
-    fs::write(root.join("crates/beta/src/lib.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+    fs::write(
+        root.join("crates/alpha/src/lib.rs"),
+        "pub fn alpha() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/beta/src/lib.rs"),
+        "pub fn beta() -> i32 { 2 }\n",
+    )
+    .unwrap();
     fs::write(root.join(".gitignore"), ".anvil/\n/target/\n").unwrap();
 
     run_git(root, &["add", "."]);
@@ -105,7 +113,11 @@ fn worktree_enforces_owned_paths_lease_and_audits_unleased_edits() {
     #[cfg(unix)]
     {
         let outside = repo.path().join("outside_secret.txt");
-        std::os::unix::fs::symlink(&outside, lease.worktree_path.join("crates/alpha/src/link.rs")).unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            lease.worktree_path.join("crates/alpha/src/link.rs"),
+        )
+        .unwrap();
         let sym_err = leased_write(root, &task.id, "crates/alpha/src/link.rs", b"pwned")
             .expect_err("dangling symlink write must fail");
         assert!(matches!(sym_err, GitError::InvalidPath(_, _)));
@@ -117,14 +129,23 @@ fn worktree_enforces_owned_paths_lease_and_audits_unleased_edits() {
     assert!(anvil_git::get_lease(root, "..").is_err());
 
     // Worktree exec runs inside the worktree and enforces post-run lease audit.
-    let code = worktree_exec(root, &task.id, &["git".into(), "status".into(), "--short".into()], true)
-        .expect("worktree exec on clean lease");
+    let code = worktree_exec(
+        root,
+        &task.id,
+        &["git".into(), "status".into(), "--short".into()],
+        true,
+    )
+    .expect("worktree exec on clean lease");
     assert_eq!(code, 0);
 
     // Even if an external tool edits an unleased file directly, audit detects it.
-    fs::write(lease.worktree_path.join("crates/beta/src/lib.rs"), "dirty\n").unwrap();
-    let audit_err = audit_worktree_leases(root, &task.id)
-        .expect_err("audit must reject unleased dirty file");
+    fs::write(
+        lease.worktree_path.join("crates/beta/src/lib.rs"),
+        "dirty\n",
+    )
+    .unwrap();
+    let audit_err =
+        audit_worktree_leases(root, &task.id).expect_err("audit must reject unleased dirty file");
     assert!(matches!(audit_err, GitError::PathLeaseViolation { .. }));
 
     // Prune skips dirty worktree, then cleans up merged/done worktree.
@@ -173,8 +194,18 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
         match outcome {
             GuardExecOutcome::Blocked(report) => {
                 assert!(report.blocked);
-                assert!(report.git_status.modified.contains(&"README.md".to_string()));
-                assert!(report.git_status.untracked.contains(&"untracked.txt".to_string()));
+                assert!(
+                    report
+                        .git_status
+                        .modified
+                        .contains(&"README.md".to_string())
+                );
+                assert!(
+                    report
+                        .git_status
+                        .untracked
+                        .contains(&"untracked.txt".to_string())
+                );
             }
             GuardExecOutcome::Executed { .. } => {
                 panic!("destructive command {:?} should have been blocked", args);
@@ -197,12 +228,8 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
     }
 
     // Invalid token still blocks.
-    let bad_override = check_git_command(
-        root,
-        &["stash".to_string()],
-        Some("wrong-token"),
-    )
-    .expect("check invalid token");
+    let bad_override = check_git_command(root, &["stash".to_string()], Some("wrong-token"))
+        .expect("check invalid token");
     assert!(matches!(bad_override, GuardDecision::Block(_)));
 
     // Valid short-lived human override token unlocks destructive command (only for workspace root).
@@ -217,20 +244,50 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
             & 0o777;
         assert_eq!(mode, 0o600);
     }
-    let valid_override = check_git_command(
-        root,
-        &["stash".to_string()],
-        Some(&token.token),
-    )
-    .expect("check valid token");
+    let valid_override = check_git_command(root, &["stash".to_string()], Some(&token.token))
+        .expect("check valid token");
     assert_eq!(valid_override, GuardDecision::AllowWithOverride);
+
+    // Cross-flag, push --prune, and git config alias bypasses are blocked; safe alias passes.
+    assert!(matches!(
+        check_git_command(root, &["--list-cmds".into(), "reset".into()], None).unwrap(),
+        GuardDecision::Block(_)
+    ));
+    assert!(matches!(
+        check_git_command(
+            root,
+            &["push".into(), "--prune".into(), "origin".into()],
+            None
+        )
+        .unwrap(),
+        GuardDecision::Block(_)
+    ));
+    run_git(root, &["config", "alias.wipe", "reset --hard"]);
+    run_git(root, &["config", "alias.shellpwn", "!echo pwn"]);
+    run_git(root, &["config", "alias.st", "status"]);
+    assert!(matches!(
+        check_git_command(root, &["wipe".into()], None).unwrap(),
+        GuardDecision::Block(_)
+    ));
+    assert!(matches!(
+        check_git_command(root, &["shellpwn".into()], None).unwrap(),
+        GuardDecision::Block(_)
+    ));
+    assert_eq!(
+        check_git_command(root, &["st".into()], None).unwrap(),
+        GuardDecision::Allow
+    );
 
     // Token planted in an external `-C` directory must not bypass workspace_root guard.
     let other_dir = TempDir::new().unwrap();
     let other_tok = issue_override_token(other_dir.path(), 60).unwrap();
     let cross_dir = check_git_command(
         root,
-        &["-C".into(), other_dir.path().to_string_lossy().into(), "stash".into()],
+        &[
+            "-C".into(),
+            other_dir.path().to_string_lossy().into(),
+            "stash".into(),
+        ],
         Some(&other_tok.token),
     )
     .expect("check cross-dir token");
@@ -267,7 +324,11 @@ fn unified_diff_merge_base_hunk_hash_and_lease_checked_patch_application() {
     let feat_sha = anvil_git::current_head_sha(root).unwrap();
 
     run_git(root, &["checkout", "main"]);
-    fs::write(root.join("crates/beta/src/lib.rs"), "pub fn beta() -> i32 { 99 }\n").unwrap();
+    fs::write(
+        root.join("crates/beta/src/lib.rs"),
+        "pub fn beta() -> i32 { 99 }\n",
+    )
+    .unwrap();
     run_git(root, &["add", "crates/beta/src/lib.rs"]);
     run_git(root, &["commit", "-m", "advance main"]);
 
@@ -293,9 +354,15 @@ fn unified_diff_merge_base_hunk_hash_and_lease_checked_patch_application() {
     )
     .unwrap();
 
-    let snippet = read_lines_slice(&lease.worktree_path, "crates/alpha/src/lib.rs", 2, Some(3), 1)
-        .unwrap()
-        .expect("snippet exists");
+    let snippet = read_lines_slice(
+        &lease.worktree_path,
+        "crates/alpha/src/lib.rs",
+        2,
+        Some(3),
+        1,
+    )
+    .unwrap()
+    .expect("snippet exists");
     assert_eq!(snippet.start_line, 1);
     assert_eq!(snippet.end_line, 4);
     assert!(read_lines_slice(&lease.worktree_path, "../escape", 1, None, 0).is_err());
@@ -341,11 +408,49 @@ fn unified_diff_merge_base_hunk_hash_and_lease_checked_patch_application() {
         "    let x = 10;\n    x * 2",
     )
     .expect("apply patch cleanly");
-    let after_lines = read_lines_slice(&lease.worktree_path, "crates/alpha/src/lib.rs", 1, Some(4), 0)
-        .unwrap()
-        .expect("patched snippet");
+    let after_lines = read_lines_slice(
+        &lease.worktree_path,
+        "crates/alpha/src/lib.rs",
+        1,
+        Some(4),
+        0,
+    )
+    .unwrap()
+    .expect("patched snippet");
     assert_eq!(after_lines.lines[1].1, "    let x = 10;");
     assert_eq!(after_lines.lines[2].1, "    x * 2");
+
+    // Lease JSON stores portable relative worktree_path while returning resolved usable path.
+    let raw_lease = fs::read_to_string(root.join(".anvil/leases/PATCH-1.json")).unwrap();
+    assert!(raw_lease.contains("\".anvil/worktrees/PATCH-1\""));
+
+    // apply_line_patch fails closed if lease JSON is corrupt or missing while task records a worktree.
+    fs::write(root.join(".anvil/leases/PATCH-1.json"), "{corrupt").unwrap();
+    assert!(
+        apply_line_patch(
+            root,
+            Some(&task.id),
+            "crates/alpha/src/lib.rs",
+            1,
+            Some(1),
+            None,
+            "pub fn nope() {}",
+        )
+        .is_err()
+    );
+    fs::remove_file(root.join(".anvil/leases/PATCH-1.json")).unwrap();
+    assert!(
+        apply_line_patch(
+            root,
+            Some(&task.id),
+            "crates/alpha/src/lib.rs",
+            1,
+            Some(1),
+            None,
+            "pub fn nope() {}",
+        )
+        .is_err()
+    );
 
     // Installed post-commit hook dispatches `review enqueue`.
     hooks_install(root, None, false).unwrap();

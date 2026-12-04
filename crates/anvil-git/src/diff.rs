@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
 use crate::git_ops::{default_base_ref, git_ls_files, run_git_raw, try_head_sha, validate_git_ref};
-use crate::worktree::{check_path_lease, get_lease, normalize_rel_path, resolve_task_root};
+use crate::worktree::{check_path_lease, get_lease, normalize_rel_path};
 
 /// Single unified diff hunk with 1-based line coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,12 +50,13 @@ pub fn parse_unified_diff(diff_text: &str) -> Vec<FileDiff> {
             file.hunks.push(h);
         }
     };
-    let flush_file = |out: &mut Vec<FileDiff>, cur: &mut Option<FileDiff>, hunk: &mut Option<DiffHunk>| {
-        flush_hunk(cur, hunk);
-        if let Some(f) = cur.take() {
-            out.push(f);
-        }
-    };
+    let flush_file =
+        |out: &mut Vec<FileDiff>, cur: &mut Option<FileDiff>, hunk: &mut Option<DiffHunk>| {
+            flush_hunk(cur, hunk);
+            if let Some(f) = cur.take() {
+                out.push(f);
+            }
+        };
 
     for line in diff_text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -169,7 +170,10 @@ pub fn diff_changed_line_ranges(files: &[FileDiff]) -> BTreeMap<String, Vec<(usi
 }
 
 /// Resolves the merge-base commit between `base_ref` (or `default_base_ref`) and `HEAD`.
-pub fn resolve_merge_base_target(repo_path: impl AsRef<Path>, base_ref: Option<&str>) -> Result<String> {
+pub fn resolve_merge_base_target(
+    repo_path: impl AsRef<Path>,
+    base_ref: Option<&str>,
+) -> Result<String> {
     let repo = repo_path.as_ref();
     if let Some(r) = base_ref {
         validate_git_ref(r)?;
@@ -235,8 +239,14 @@ pub fn compute_merge_base_diff(
             if files.iter().any(|f| f.path == rel) {
                 continue;
             }
-            let abs = repo.join(&rel);
-            if let Ok(bytes) = fs::read(&abs)
+            let Ok(safe_rel) = normalize_rel_path(repo, Path::new(&rel)) else {
+                continue;
+            };
+            let abs = repo.join(&safe_rel);
+            if let Ok(meta) = fs::symlink_metadata(&abs)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && let Ok(bytes) = fs::read(&abs)
                 && let Ok(text) = String::from_utf8(bytes)
             {
                 files.push(synthesize_added_file_diff(&rel, &text));
@@ -327,6 +337,25 @@ fn synthesize_added_file_diff(rel: &str, content: &str) -> FileDiff {
     }
 }
 
+/// Computes a deterministic `blake3` digest over 1-based inclusive slices `[start_line..=end_line]`.
+pub fn hash_lines_slice(lines: &[&str], start_line: u32, end_line: Option<u32>) -> Option<String> {
+    if start_line == 0 {
+        return None;
+    }
+    let end = end_line.unwrap_or(start_line).max(start_line);
+    let start_idx = (start_line as usize).saturating_sub(1);
+    let end_idx = (end as usize).min(lines.len());
+    if start_idx >= lines.len() || start_idx >= end_idx {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    for line in &lines[start_idx..end_idx] {
+        hasher.update(line.trim_end_matches('\r').as_bytes());
+        hasher.update(b"\n");
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
 /// Computes a deterministic `blake3` digest over 1-based inclusive file lines `[start_line..=end_line]`.
 pub fn compute_lines_blake3(
     root: impl AsRef<Path>,
@@ -345,18 +374,7 @@ pub fn compute_lines_blake3(
     }
     let content = fs::read_to_string(&abs)?;
     let lines: Vec<&str> = content.lines().collect();
-    let end = end_line.unwrap_or(start_line).max(start_line);
-    let start_idx = (start_line as usize).saturating_sub(1);
-    let end_idx = (end as usize).min(lines.len());
-    if start_idx >= lines.len() || start_idx >= end_idx {
-        return Ok(None);
-    }
-    let mut hasher = blake3::Hasher::new();
-    for line in &lines[start_idx..end_idx] {
-        hasher.update(line.trim_end_matches('\r').as_bytes());
-        hasher.update(b"\n");
-    }
-    Ok(Some(hasher.finalize().to_hex().to_string()))
+    Ok(hash_lines_slice(&lines, start_line, end_line))
 }
 
 /// Reads 1-based numbered source lines around `[start_line..=end_line]` safely inside `root`.
@@ -417,13 +435,25 @@ pub fn apply_line_patch(
         ));
     }
     let root = workspace_root.as_ref();
-    let target_root = resolve_task_root(root, task_id);
-
     let abs_target = match task_id {
-        Some(tid) if get_lease(root, tid).is_ok() => check_path_lease(root, tid, rel_path)?,
-        _ => {
-            let rel = normalize_rel_path(&target_root, Path::new(rel_path))?;
-            target_root.join(rel)
+        Some(tid) => match get_lease(root, tid) {
+            Ok(_) => check_path_lease(root, tid, rel_path)?,
+            Err(GitError::WorktreeNotFound(_)) => {
+                // Only fall back to workspace root when the task has no recorded worktree lease.
+                if let Ok(store) = anvil_intent::IntentStore::open_readonly(root)
+                    && let Ok(task) = store.get_task(tid)
+                    && task.worktree_path.is_some()
+                {
+                    return Err(GitError::WorktreeNotFound(tid.to_string()));
+                }
+                let rel = normalize_rel_path(root, Path::new(rel_path))?;
+                root.join(rel)
+            }
+            Err(e) => return Err(e),
+        },
+        None => {
+            let rel = normalize_rel_path(root, Path::new(rel_path))?;
+            root.join(rel)
         }
     };
     if !abs_target.is_file() {
@@ -432,9 +462,11 @@ pub fn apply_line_patch(
         )));
     }
 
+    let original = fs::read_to_string(&abs_target)?;
     let end = line_end.unwrap_or(line_start).max(line_start);
     if let Some(expected) = expected_hunk_hash {
-        let actual = compute_lines_blake3(&target_root, rel_path, line_start, Some(end))?;
+        let orig_lines: Vec<&str> = original.lines().collect();
+        let actual = hash_lines_slice(&orig_lines, line_start, Some(end));
         if actual.as_deref() != Some(expected) {
             return Err(GitError::PatchConflict(format!(
                 "hunk hash mismatch at {rel_path}:{line_start}-{end}; run `anvil finding compact` first"
@@ -442,7 +474,6 @@ pub fn apply_line_patch(
         }
     }
 
-    let original = fs::read_to_string(&abs_target)?;
     let trailing_nl = original.ends_with('\n');
     let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
     let start_idx = (line_start - 1) as usize;

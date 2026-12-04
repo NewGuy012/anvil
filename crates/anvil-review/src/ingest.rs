@@ -5,9 +5,9 @@ use anvil_git::{compute_lines_blake3, resolve_task_root, try_head_sha};
 use anvil_intent::{
     CompleteReviewJobInput, EnqueueReviewJobInput, Finding, FindingCategory, FindingConfidence,
     FindingSeverity, IntentStore, LearningRule, OpenFindingInput, ReviewJob, ReviewVerdict,
-    RiskLevel, WalkthroughFile,
+    RiskLevel, WalkthroughFile, validate_rel_path_syntax,
 };
-use globset::Glob;
+use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{confidence_rank, load_review_config, severity_rank};
@@ -104,16 +104,31 @@ pub fn extract_json_payload(raw_text: &str) -> Result<RawReviewOutput> {
         return Ok(parsed);
     }
 
-    // Try fenced code block ```json ... ``` or ``` ... ```
-    if let Some(start) = trimmed.find("```") {
-        let after_fence = &trimmed[start + 3..];
-        let body_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
-        let rest = &after_fence[body_start..];
-        if let Some(end) = rest.find("```") {
-            let block = rest[..end].trim();
-            if let Ok(parsed) = serde_json::from_str::<RawReviewOutput>(block) {
-                return Ok(parsed);
-            }
+    // Try all fenced code blocks (preferring ```json blocks).
+    let mut json_blocks = Vec::new();
+    let mut other_blocks = Vec::new();
+    let mut search = trimmed;
+    while let Some(start) = search.find("```") {
+        let after_fence = &search[start + 3..];
+        let Some(nl) = after_fence.find('\n') else {
+            break;
+        };
+        let lang = after_fence[..nl].trim().to_ascii_lowercase();
+        let rest = &after_fence[nl + 1..];
+        let Some(end) = rest.find("```") else {
+            break;
+        };
+        let block = rest[..end].trim();
+        if lang == "json" {
+            json_blocks.push(block);
+        } else {
+            other_blocks.push(block);
+        }
+        search = &rest[end + 3..];
+    }
+    for block in json_blocks.into_iter().chain(other_blocks) {
+        if let Ok(parsed) = serde_json::from_str::<RawReviewOutput>(block) {
+            return Ok(parsed);
         }
     }
 
@@ -143,6 +158,9 @@ pub fn ingest_review_output(
 
     let root = workspace_root.as_ref();
     let store = IntentStore::open(root)?;
+    if let Some(ref jid) = input.job_id {
+        store.get_review_job(jid)?;
+    }
     let (config, _) = load_review_config(root)?;
 
     let mut parsed_panels = Vec::with_capacity(input.panel_outputs.len());
@@ -233,13 +251,22 @@ pub fn ingest_review_output(
             let model = rf.reviewer_model.unwrap_or_else(|| default_model.clone());
             panel_models.insert(model.clone());
 
+            let file_trimmed = rf.file.trim();
+            let clean_file = if file_trimmed.is_empty() {
+                String::new()
+            } else {
+                validate_rel_path_syntax(file_trimmed)?
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            };
+
             let mut models = BTreeSet::new();
             models.insert(model);
             raw_candidates.push(NormalizedCandidate {
                 severity,
                 category,
                 confidence,
-                file: rf.file.trim().to_string(),
+                file: clean_file,
                 line: rf.line,
                 line_end: rf.line_end.or(rf.line),
                 mechanism: rf.mechanism.trim().to_string(),
@@ -255,6 +282,15 @@ pub fn ingest_review_output(
     let deduplicated_panel_clusters = pre_cluster_len.saturating_sub(clustered.len());
 
     let active_learnings = store.list_learnings(true)?;
+    let compiled_learnings: Vec<(&LearningRule, GlobMatcher, String)> = active_learnings
+        .iter()
+        .filter(|r| r.active)
+        .filter_map(|r| {
+            Glob::new(&r.path_glob)
+                .ok()
+                .map(|g| (r, g.compile_matcher(), r.pattern.to_ascii_lowercase()))
+        })
+        .collect();
     let existing_open = store.list_findings(task_id.as_deref(), true)?;
 
     let mut accepted = Vec::new();
@@ -265,7 +301,7 @@ pub fn ingest_review_output(
         if cand.file.is_empty() || cand.mechanism.is_empty() {
             continue;
         }
-        if let Some(rule) = matching_learning(&active_learnings, &cand.file, &cand.mechanism) {
+        if let Some(rule) = matching_learning(&compiled_learnings, &cand.file, &cand.mechanism) {
             store.increment_learning_hit(&rule.id)?;
             suppressed_by_learnings += 1;
             nitpicks.push(format!(
@@ -477,24 +513,17 @@ fn word_tokens(s: &str) -> BTreeSet<String> {
 }
 
 fn matching_learning<'a>(
-    learnings: &'a [LearningRule],
+    learnings: &[(&'a LearningRule, GlobMatcher, String)],
     file: &str,
     mechanism: &str,
 ) -> Option<&'a LearningRule> {
     let mech_lower = mechanism.to_ascii_lowercase();
-    for rule in learnings {
-        if !rule.active {
+    for (rule, matcher, pat_lower) in learnings {
+        if !matcher.is_match(file) {
             continue;
         }
-        let Ok(glob) = Glob::new(&rule.path_glob) else {
-            continue;
-        };
-        if !glob.compile_matcher().is_match(file) {
-            continue;
-        }
-        let pat_lower = rule.pattern.to_ascii_lowercase();
         if !pat_lower.is_empty()
-            && (mech_lower.contains(&pat_lower) || token_jaccard(&mech_lower, &pat_lower) >= 0.5)
+            && (mech_lower.contains(pat_lower) || token_jaccard(&mech_lower, pat_lower) >= 0.5)
         {
             return Some(rule);
         }

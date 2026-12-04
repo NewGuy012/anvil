@@ -186,41 +186,113 @@ impl TaskCard {
         let _ = writeln!(out, "tier: {}", self.tier);
         let _ = writeln!(out, "mode: {}", self.mode);
         let _ = writeln!(out, "revision: {}", self.revision);
-        let _ = writeln!(out, "claimed_by: {}", yaml_opt_str(self.claimed_by.as_deref()));
+        let _ = writeln!(
+            out,
+            "claimed_by: {}",
+            yaml_opt_str(self.claimed_by.as_deref())
+        );
         let claim_exp = self.claim_expires_at.map(|t| t.to_rfc3339());
-        let _ = writeln!(out, "claim_expires_at: {}", yaml_opt_str(claim_exp.as_deref()));
+        let _ = writeln!(
+            out,
+            "claim_expires_at: {}",
+            yaml_opt_str(claim_exp.as_deref())
+        );
         let _ = writeln!(out, "attention: {}", self.attention);
-        let _ = writeln!(out, "attention_msg: {}", yaml_opt_str(self.attention_msg.as_deref()));
-        let _ = writeln!(out, "handoff_note: {}", yaml_opt_str(self.handoff_note.as_deref()));
+        let _ = writeln!(
+            out,
+            "attention_msg: {}",
+            yaml_opt_str(self.attention_msg.as_deref())
+        );
+        let _ = writeln!(
+            out,
+            "handoff_note: {}",
+            yaml_opt_str(self.handoff_note.as_deref())
+        );
         let _ = writeln!(out, "scale_route:");
         let _ = writeln!(out, "  tier: {}", self.scale_route.tier);
         let _ = writeln!(out, "  mode: {}", self.scale_route.mode);
-        let _ = writeln!(out, "  ceremony_bypassed: {}", self.scale_route.ceremony_bypassed);
+        let _ = writeln!(
+            out,
+            "  ceremony_bypassed: {}",
+            self.scale_route.ceremony_bypassed
+        );
         let _ = writeln!(out, "  requires_spec: {}", self.scale_route.requires_spec);
         let _ = writeln!(out, "  requires_plan: {}", self.scale_route.requires_plan);
-        let _ = writeln!(out, "  requires_adversarial_review: {}", self.scale_route.requires_adversarial_review);
-        let _ = writeln!(out, "  allows_mutations: {}", self.scale_route.allows_mutations);
-        let _ = writeln!(out, "  verification_scope: {}", yaml_scalar(&self.scale_route.verification_scope));
-        write_yaml_list(&mut out, "  recommended_skills", &self.scale_route.recommended_skills, "  ");
-        write_yaml_list(&mut out, "  review_lenses", &self.scale_route.review_lenses, "  ");
-        let _ = writeln!(out, "  rationale: {}", yaml_scalar(&self.scale_route.rationale));
+        let _ = writeln!(
+            out,
+            "  requires_adversarial_review: {}",
+            self.scale_route.requires_adversarial_review
+        );
+        let _ = writeln!(
+            out,
+            "  allows_mutations: {}",
+            self.scale_route.allows_mutations
+        );
+        let _ = writeln!(
+            out,
+            "  verification_scope: {}",
+            yaml_scalar(&self.scale_route.verification_scope)
+        );
+        write_yaml_list(
+            &mut out,
+            "  recommended_skills",
+            &self.scale_route.recommended_skills,
+            "  ",
+        );
+        write_yaml_list(
+            &mut out,
+            "  review_lenses",
+            &self.scale_route.review_lenses,
+            "  ",
+        );
+        let _ = writeln!(
+            out,
+            "  rationale: {}",
+            yaml_scalar(&self.scale_route.rationale)
+        );
         let _ = writeln!(out, "description: {}", yaml_scalar(&self.description));
-        write_yaml_list(&mut out, "acceptance_criteria", &self.acceptance_criteria, "");
-        let _ = writeln!(out, "worktree_path: {}", yaml_opt_str(self.worktree_path.as_deref()));
+        write_yaml_list(
+            &mut out,
+            "acceptance_criteria",
+            &self.acceptance_criteria,
+            "",
+        );
+        let _ = writeln!(
+            out,
+            "worktree_path: {}",
+            yaml_opt_str(self.worktree_path.as_deref())
+        );
         let _ = writeln!(out, "branch: {}", yaml_opt_str(self.branch.as_deref()));
         write_yaml_list(&mut out, "owned_paths", &self.owned_paths, "");
-        let _ = writeln!(out, "last_verified_sha: {}", yaml_opt_str(self.last_verified_sha.as_deref()));
+        let _ = writeln!(
+            out,
+            "last_verified_sha: {}",
+            yaml_opt_str(self.last_verified_sha.as_deref())
+        );
         let _ = writeln!(
             out,
             "last_verify_passed: {}",
-            self.last_verify_passed.map_or_else(|| "null".to_string(), |b| b.to_string())
+            self.last_verify_passed
+                .map_or_else(|| "null".to_string(), |b| b.to_string())
         );
         let _ = writeln!(out, "verify_runs: {}", self.verify_runs);
         let _ = writeln!(out, "open_findings: {}", self.open_findings);
         let _ = writeln!(out, "resolved_findings: {}", self.resolved_findings);
-        let _ = writeln!(out, "closed_sha: {}", yaml_opt_str(self.closed_sha.as_deref()));
-        let _ = writeln!(out, "close_evidence: {}", yaml_opt_str(self.close_evidence.as_deref()));
-        let _ = writeln!(out, "updated_at: {}", yaml_scalar(&self.updated_at.to_rfc3339()));
+        let _ = writeln!(
+            out,
+            "closed_sha: {}",
+            yaml_opt_str(self.closed_sha.as_deref())
+        );
+        let _ = writeln!(
+            out,
+            "close_evidence: {}",
+            yaml_opt_str(self.close_evidence.as_deref())
+        );
+        let _ = writeln!(
+            out,
+            "updated_at: {}",
+            yaml_scalar(&self.updated_at.to_rfc3339())
+        );
         out
     }
 }

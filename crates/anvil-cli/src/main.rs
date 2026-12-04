@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anvil_cli::{statusline::render_statusline, tui::run_tui};
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
@@ -18,7 +19,7 @@ use anvil_review::{
     DoctorReport, IngestReviewInput, InitOptions, ReviewPackOptions, apply_finding_patch,
     build_review_packet, compact_findings, doctor_check, enqueue_commit_review, finding_comment,
     finding_comment_list, finding_list, finding_open, finding_resolve, generate_insights,
-    ingest_review_output, init_workspace_with_options, load_review_config,
+    ingest_review_output, init_workspace_with_options, load_worker_config,
     pr_bundle_with_walkthrough, refine_task, run_review_job, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
@@ -497,12 +498,23 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let ws = &cli.workspace;
 
     let Some(command) = cli.command else {
-        return run_tui(ws);
+        run_tui(ws)?;
+        return Ok(ExitCode::SUCCESS);
     };
 
     match command {
@@ -661,7 +673,7 @@ fn main() -> Result<()> {
             } => {
                 let code = worktree_exec(ws, &task_id, &command, audit)?;
                 if code != 0 {
-                    std::process::exit(code);
+                    return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
                 }
             }
             WorktreeCmd::Prune { dry_run } => {
@@ -678,7 +690,7 @@ fn main() -> Result<()> {
                         "anvil git-guard blocked `{}`: {}",
                         report.command, report.reason
                     );
-                    std::process::exit(2);
+                    return Ok(ExitCode::from(2));
                 }
                 GuardExecOutcome::Executed {
                     exit_code,
@@ -689,7 +701,7 @@ fn main() -> Result<()> {
                     io::stdout().write_all(&stdout)?;
                     io::stderr().write_all(&stderr)?;
                     if exit_code != 0 {
-                        std::process::exit(exit_code);
+                        return Ok(ExitCode::from(u8::try_from(exit_code).unwrap_or(1)));
                     }
                 }
             }
@@ -762,7 +774,7 @@ fn main() -> Result<()> {
             };
             print_json(&report)?;
             if !report.clean_stamp {
-                std::process::exit(1);
+                return Ok(ExitCode::FAILURE);
             }
         }
         Commands::Finding { action } => match action {
@@ -839,23 +851,18 @@ fn main() -> Result<()> {
             } => {
                 let job = enqueue_commit_review(ws, &sha, branch.as_deref(), &subject)?;
                 if let Some(ref j) = job {
-                    let (cfg, _) = load_review_config(ws)?;
-                    if run || (cfg.auto_run_worker && !cfg.panel_agents.is_empty()) {
+                    let worker_cfg = load_worker_config(ws)?;
+                    if run || (worker_cfg.auto_run_worker && !worker_cfg.panel_agents.is_empty()) {
                         if run {
                             let res = run_review_job(ws, Some(&j.id), None, None, false)?;
                             print_json(&res)?;
-                            return Ok(());
+                            return Ok(ExitCode::SUCCESS);
                         }
                         if let Ok(exe) = std::env::current_exe() {
                             let _ = std::process::Command::new(exe)
-                                .args([
-                                    "--workspace",
-                                    &ws.display().to_string(),
-                                    "review",
-                                    "run",
-                                    "--job",
-                                    &j.id,
-                                ])
+                                .arg("--workspace")
+                                .arg(ws)
+                                .args(["review", "run", "--job", &j.id])
                                 .stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())
@@ -984,7 +991,7 @@ fn main() -> Result<()> {
                 let rep = refine_task(ws, &task, max_iters, &fixer, backend.as_deref())?;
                 print_json(&rep)?;
                 if !rep.clean {
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
         },
@@ -1034,7 +1041,7 @@ fn main() -> Result<()> {
                 print_doctor_summary(&report);
             }
             if !report.ok {
-                std::process::exit(1);
+                return Ok(ExitCode::FAILURE);
             }
         }
         Commands::Statusline { task } => {
@@ -1132,7 +1139,7 @@ fn main() -> Result<()> {
         },
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_doctor_summary(report: &DoctorReport) {

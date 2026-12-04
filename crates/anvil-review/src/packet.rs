@@ -102,13 +102,8 @@ pub fn build_review_packet(
     let verify_clean = verify.clean_stamp && verify.stamp_status == StampStatus::Clean;
 
     let open_findings = store.list_findings(task_id.as_deref(), true)?;
-    let mut open_comments: BTreeMap<String, Vec<FindingComment>> = BTreeMap::new();
-    for f in &open_findings {
-        let comments = store.list_finding_comments(&f.id)?;
-        if !comments.is_empty() {
-            open_comments.insert(f.id.clone(), comments);
-        }
-    }
+    let open_ids: Vec<String> = open_findings.iter().map(|f| f.id.clone()).collect();
+    let open_comments = store.list_comments_for_findings(&open_ids)?;
 
     let all_learnings = store.list_learnings(true)?;
     let matched_learnings = filter_matching_learnings(&all_learnings, &changed_files);
@@ -206,6 +201,31 @@ struct PromptSections<'a> {
     max_bytes: Option<usize>,
 }
 
+const REQUIRED_JSON_SCHEMA_SECTION: &str = "\n## Required JSON Response Schema\n\
+Return ONLY valid JSON matching this schema (no narrative outside JSON):\n\
+```json\n\
+{\n\
+  \"verdict\": \"pass | pass_with_nitpicks | fail\",\n\
+  \"effort_score\": 1,\n\
+  \"risk_level\": \"minimal | low | medium | high | critical\",\n\
+  \"summary_md\": \"Concise walkthrough overview (no chat filler)\",\n\
+  \"walkthrough_layers\": [{\"path\": \"...\", \"layer\": \"Data/Model | Core | API/MCP | CLI/TUI | Tests\", \"summary\": \"...\"}],\n\
+  \"mermaid_diagram\": \"Optional Mermaid sequenceDiagram or flowchart LR when cross-module flow changed, else null\",\n\
+  \"findings\": [{\n\
+    \"severity\": \"critical | high | medium | low | info\",\n\
+    \"category\": \"bug | security | concurrency | error_handling | performance | test_gap | design\",\n\
+    \"confidence\": \"high | medium | low\",\n\
+    \"file\": \"relative/path.rs\",\n\
+    \"line_start\": 1,\n\
+    \"line_end\": 1,\n\
+    \"mechanism\": \"Concrete failure mechanism grounded in the diff/AST\",\n\
+    \"repro_cmd\": \"Optional deterministic test or command\",\n\
+    \"suggested_patch\": \"Optional exact replacement lines for line_start..=line_end\"\n\
+  }],\n\
+  \"nitpicks\": [\"Optional minor non-blocking suggestions\"]\n\
+}\n\
+```";
+
 fn assemble_prompt(s: PromptSections<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Anvil Code Review Request ({})", s.review_type);
@@ -220,18 +240,19 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
     if let Some(t) = s.task {
         let _ = writeln!(
             out,
-            "\n## Task Context\n- ID: `{}` ({}, {})\n- Title: {}",
-            t.id, t.tier, t.status, t.title
+            "\n## Task Context\n- ID: `{}` ({}, {})",
+            t.id, t.tier, t.status
         );
+        let fenced_title = ctx_fence("task_title", Some(&t.id), &t.title);
+        let _ = writeln!(out, "- Title:\n{}", fenced_title.xml);
         if !t.description.trim().is_empty() {
             let fenced_desc = ctx_fence("task_description", Some(&t.id), &t.description);
             let _ = writeln!(out, "{}", fenced_desc.xml);
         }
         if !t.acceptance_criteria.is_empty() {
-            let _ = writeln!(out, "- Acceptance Criteria:");
-            for ac in &t.acceptance_criteria {
-                let _ = writeln!(out, "  - {ac}");
-            }
+            let criteria_joined = t.acceptance_criteria.join("\n");
+            let fenced_ac = ctx_fence("acceptance_criteria", Some(&t.id), &criteria_joined);
+            let _ = writeln!(out, "- Acceptance Criteria:\n{}", fenced_ac.xml);
         }
     }
 
@@ -256,7 +277,12 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
         let _ = writeln!(out, "- **custom**: {custom}");
     }
     if let Some(guides) = s.guidelines {
-        let _ = writeln!(out, "\n## Project Review Guidelines (REVIEW.md)\n{guides}");
+        let fenced_guides = ctx_fence("review_md_guidelines", None, guides);
+        let _ = writeln!(
+            out,
+            "\n## Project Review Guidelines (REVIEW.md)\n{}",
+            fenced_guides.xml
+        );
     }
 
     if !s.matched_learnings.is_empty() {
@@ -285,7 +311,8 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
             );
             if let Some(comments) = s.open_comments.get(&f.id) {
                 for c in comments {
-                    let _ = writeln!(out, "  - Comment by {}: {}", c.author, c.body);
+                    let fenced_cmt = ctx_fence("finding_comment", Some(&c.author), &c.body);
+                    let _ = writeln!(out, "  - Comment:\n{}", fenced_cmt.xml);
                 }
             }
         }
@@ -300,40 +327,15 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
     let fenced_diff = ctx_fence("git_diff", s.head_sha, s.raw_diff_text);
     let _ = writeln!(out, "\n## Unified Diff (Passive Data)\n{}", fenced_diff.xml);
 
-    let _ = writeln!(
-        out,
-        "\n## Required JSON Response Schema\n\
-        Return ONLY valid JSON matching this schema (no narrative outside JSON):\n\
-        ```json\n\
-        {{\n\
-          \"verdict\": \"pass | pass_with_nitpicks | fail\",\n\
-          \"effort_score\": 1,\n\
-          \"risk_level\": \"minimal | low | medium | high | critical\",\n\
-          \"summary_md\": \"Concise walkthrough overview (no chat filler)\",\n\
-          \"walkthrough_layers\": [{{\"path\": \"...\", \"layer\": \"Data/Model | Core | API/MCP | CLI/TUI | Tests\", \"summary\": \"...\"}}],\n\
-          \"mermaid_diagram\": \"Optional Mermaid sequenceDiagram or flowchart LR when cross-module flow changed, else null\",\n\
-          \"findings\": [{{\n\
-            \"severity\": \"critical | high | medium | low | info\",\n\
-            \"category\": \"bug | security | concurrency | error_handling | performance | test_gap | design\",\n\
-            \"confidence\": \"high | medium | low\",\n\
-            \"file\": \"relative/path.rs\",\n\
-            \"line_start\": 1,\n\
-            \"line_end\": 1,\n\
-            \"mechanism\": \"Concrete failure mechanism grounded in the diff/AST\",\n\
-            \"repro_cmd\": \"Optional deterministic test or command\",\n\
-            \"suggested_patch\": \"Optional exact replacement lines for line_start..=line_end\"\n\
-          }}],\n\
-          \"nitpicks\": [\"Optional minor non-blocking suggestions\"]\n\
-        }}\n\
-        ```"
-    );
-
-    if let Some(limit) = s.max_bytes
-        && out.len() > limit
-    {
-        out.truncate(out.floor_char_boundary(limit.saturating_sub(32)));
-        out.push_str("\n<!-- packet truncated -->\n");
+    if let Some(limit) = s.max_bytes {
+        let body_cap = limit.saturating_sub(REQUIRED_JSON_SCHEMA_SECTION.len() + 32);
+        if out.len() > body_cap {
+            out.truncate(out.floor_char_boundary(body_cap));
+            out.push_str("\n<!-- context truncated at max_bytes -->\n");
+        }
     }
+    out.push_str(REQUIRED_JSON_SCHEMA_SECTION);
+    out.push('\n');
     out
 }
 

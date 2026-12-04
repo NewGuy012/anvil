@@ -114,6 +114,13 @@ fn doctor_passes_healthy_repo_and_flags_violations() {
     );
     assert!(dirty.warnings.iter().any(|w| w.check == "rotting_plans"));
 
+    // Corrupted .anvil/state.db fails doctor_check via PRAGMA quick_check.
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    fs::write(root.join(".anvil/state.db"), b"corrupt sqlite header").unwrap();
+    let corrupt_doc = doctor_check(root).unwrap();
+    assert!(corrupt_doc.errors.iter().any(|e| e.check == "intent_db"));
+    fs::remove_file(root.join(".anvil/state.db")).unwrap();
+
     // Fresh workspace scaffolded with `init_workspace` passes `doctor_check` with zero issues.
     let fresh = TempDir::new().unwrap();
     let init = init_workspace(fresh.path(), false).expect("init fresh workspace");
@@ -293,6 +300,51 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     assert!(packet.ast_context_xml.contains("divide"));
     assert!(packet.ast_context_xml.contains("src/caller.rs"));
 
+    // Prompt fences guidelines against breakout and preserves Required JSON Response Schema under tight max_bytes.
+    let bounded_pkt = build_review_packet(
+        root,
+        ReviewPackOptions {
+            task_id: Some(task.id.clone()),
+            max_bytes: Some(2_400),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        bounded_pkt
+            .prompt
+            .contains("## Required JSON Response Schema")
+    );
+    assert!(bounded_pkt.prompt.contains("\"findings\""));
+
+    // extract_json_payload handles preceding mermaid fences and ingest rejects path traversal.
+    let mixed_fence = "```mermaid\nflowchart LR\nA-->B\n```\n```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```";
+    assert_eq!(
+        anvil_review::extract_json_payload(mixed_fence)
+            .unwrap()
+            .verdict
+            .as_deref(),
+        Some("pass")
+    );
+    let traversal_ingest = ingest_review_output(
+        root,
+        IngestReviewInput {
+            task_id: Some(task.id.clone()),
+            panel_outputs: vec![
+                serde_json::json!({
+                    "findings": [{
+                        "severity": "high",
+                        "file": "../../etc/passwd",
+                        "mechanism": "traversal"
+                    }]
+                })
+                .to_string(),
+            ],
+            ..Default::default()
+        },
+    );
+    assert!(traversal_ingest.is_err());
+
     // Panel outputs from 2 reviewers: overlapping divide-by-zero finding + 1 suppressed learning + 1 nitpick.
     let out_claude = serde_json::json!({
         "reviewer_model": "claude",
@@ -454,6 +506,28 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     let insights_after = generate_insights(root, 1).unwrap();
     assert!(insights_after.candidate_learnings.is_empty());
 
+    // compact_findings rejects symlinked finding target files instead of reading outside the repo.
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("secret.rs");
+        fs::write(&secret, "pub fn secret() {}\n").unwrap();
+        symlink(&secret, lease.worktree_path.join("src/sym.rs")).unwrap();
+        let sym_f = finding_open(
+            root,
+            anvil_intent::OpenFindingInput {
+                task_id: Some(task.id.clone()),
+                severity: FindingSeverity::Low,
+                file: "src/sym.rs".to_string(),
+                mechanism: "symlink target".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(compact_findings(root, Some(&task.id), true).is_err());
+        finding_resolve(root, &sym_f.id, FindingStatus::WontFix, None, None).unwrap();
+    }
+
     // Legacy .anvil/review.json triggers a deprecation warning in doctor_check,
     // and malformed REVIEW.md frontmatter triggers a review_config error.
     fs::create_dir_all(root.join(".anvil")).unwrap();
@@ -524,7 +598,7 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
         fs::set_permissions(&fix_script, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let cfg = serde_json::json!({
+    let worker_cfg = serde_json::json!({
         "panel_agents": [{
             "name": "local-rev",
             "command": rev_script.to_string_lossy(),
@@ -533,12 +607,15 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
             "timeout_secs": 30
         }]
     });
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    fs::write(
+        root.join(".anvil/worker.json"),
+        serde_json::to_string_pretty(&worker_cfg).unwrap(),
+    )
+    .unwrap();
     fs::write(
         root.join("REVIEW.md"),
-        format!(
-            "---\n{}\n---\n- Require SAFE_GUARD marker on exported functions.\n",
-            serde_json::to_string_pretty(&cfg).unwrap()
-        ),
+        "- Require SAFE_GUARD marker on exported functions.\n",
     )
     .unwrap();
 
@@ -585,6 +662,34 @@ fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
     assert_eq!(rep.iterations, 2);
     assert_eq!(rep.final_verdict, Some(ReviewVerdict::Pass));
     assert_eq!(rep.remaining_open_findings, 0);
+
+    // Timeout enforcement does not deadlock even when worker sleeps without draining stdin.
+    let hang_script = bin_dir.path().join("hang_rev.sh");
+    fs::write(&hang_script, "#!/bin/sh\nsleep 15\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hang_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hang_cfg = serde_json::json!({
+        "panel_agents": [{
+            "name": "hang-rev",
+            "command": hang_script.to_string_lossy(),
+            "args": [],
+            "timeout_secs": 5
+        }]
+    });
+    fs::write(
+        root.join(".anvil/worker.json"),
+        serde_json::to_string_pretty(&hang_cfg).unwrap(),
+    )
+    .unwrap();
+    let timeout_err = run_review_job(root, None, Some(&task.id), None, true)
+        .expect_err("hanging worker must time out");
+    assert!(
+        timeout_err.to_string().contains("timed out"),
+        "{timeout_err}"
+    );
 }
 
 #[test]
@@ -603,7 +708,8 @@ fn unified_review_md_supports_yaml_json_frontmatter_and_rejects_bad_config() {
     assert_eq!(cfg_plain.min_confidence, FindingConfidence::Medium);
     assert!(guides_plain.unwrap().contains("Keep functions cohesive."));
 
-    // 2. YAML-subset frontmatter with inline lists, block lists, comments, and inline JSON objects.
+    // 2. YAML-subset frontmatter with inline lists, block lists, comments, and declarative settings;
+    // executable worker config loads from untracked `.anvil/worker.json` instead.
     let yaml_review = "\
 ---
 # Unified repository review configuration
@@ -615,13 +721,17 @@ default_lenses: [correctness, security]
 ignore_paths:
   - docs/assets/**
   - Cargo.lock
-panel_agents:
-  - {\"name\": \"local\", \"command\": \"echo\", \"args\": [\"ok\"]}
 ---
 # Repository Rules
 - Use `thiserror` in library crates.
 ";
     fs::write(root.join("REVIEW.md"), yaml_review).unwrap();
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    fs::write(
+        root.join(".anvil/worker.json"),
+        "{\"auto_run_worker\": true, \"panel_agents\": [{\"name\": \"local\", \"command\": \"echo\", \"args\": [\"ok\"]}]}\n",
+    )
+    .unwrap();
     let (cfg_yaml, guides_yaml) = load_review_config(root).unwrap();
     assert_eq!(cfg_yaml.min_severity, FindingSeverity::Medium);
     assert_eq!(cfg_yaml.min_confidence, FindingConfidence::High);
@@ -635,15 +745,19 @@ panel_agents:
         cfg_yaml.ignore_paths,
         vec!["docs/assets/**".to_string(), "Cargo.lock".to_string()]
     );
-    assert_eq!(cfg_yaml.panel_agents.len(), 1);
-    assert_eq!(cfg_yaml.panel_agents[0].name, "local");
+    let worker_cfg = anvil_review::load_worker_config(root).unwrap();
+    assert!(worker_cfg.auto_run_worker);
+    assert_eq!(worker_cfg.panel_agents.len(), 1);
+    assert_eq!(worker_cfg.panel_agents[0].name, "local");
     assert_eq!(
         guides_yaml.as_deref(),
         Some("# Repository Rules\n- Use `thiserror` in library crates.")
     );
     assert!(doctor_check(root).unwrap().ok);
 
-    // 3. Unknown frontmatter keys and unclosed delimiters fail cleanly.
+    // 3. Executable worker keys in REVIEW.md, unknown keys, and unclosed delimiters fail cleanly.
+    assert!(parse_review_md("---\npanel_agents: []\n---\n").is_err());
+    assert!(parse_review_md("---\nauto_run_worker: true\n---\n").is_err());
     assert!(parse_review_md("---\nunknown_option: true\n---\n").is_err());
     assert!(parse_review_md("---\nmin_severity: high\n# missing close").is_err());
 }

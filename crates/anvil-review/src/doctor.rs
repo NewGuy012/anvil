@@ -402,19 +402,19 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
 
     // 8. .anvil/state.db integrity if initialized
     if root.join(".anvil/state.db").exists() {
-        match IntentStore::open_readonly(root) {
-            Ok(_) => checks_passed += 1,
+        match IntentStore::open_readonly(root).and_then(|s| s.quick_check()) {
+            Ok(()) => checks_passed += 1,
             Err(e) => push_issue(
                 &mut errors,
                 IssueLevel::Error,
                 "intent_db",
                 ".anvil/state.db",
-                format!("Failed to open .anvil/state.db: {e}"),
+                format!("Failed .anvil/state.db integrity check: {e}"),
             ),
         }
     }
 
-    // 9. Optional unified REVIEW.md validation + deprecation check for legacy .anvil/review.json
+    // 9. Optional unified REVIEW.md + .anvil/worker.json validation + legacy .anvil/review.json deprecation
     if root.join("REVIEW.md").exists() {
         match crate::config::load_review_config(root) {
             Ok(_) => checks_passed += 1,
@@ -424,6 +424,18 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
                 "review_config",
                 "REVIEW.md",
                 format!("Invalid REVIEW.md configuration: {e}"),
+            ),
+        }
+    }
+    if root.join(".anvil/worker.json").exists() {
+        match crate::config::load_worker_config(root) {
+            Ok(_) => checks_passed += 1,
+            Err(e) => push_issue(
+                &mut errors,
+                IssueLevel::Error,
+                "worker_config",
+                ".anvil/worker.json",
+                format!("Invalid .anvil/worker.json configuration: {e}"),
             ),
         }
     }

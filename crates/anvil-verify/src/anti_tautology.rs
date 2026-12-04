@@ -7,6 +7,7 @@ use std::process::Command;
 use anvil_git::{
     diff_changed_line_ranges, git_ls_files, parse_unified_diff, resolve_merge_base_target,
 };
+use anvil_intent::safe_rel_path;
 use tree_sitter::{Node, Parser};
 
 use crate::error::{Result, VerifyError};
@@ -36,8 +37,13 @@ pub fn lint_tests_in_diff(
 
     let mut violations = Vec::new();
     for (rel_path, ranges) in changed_ranges {
-        let abs_path = repo_root.join(&rel_path);
-        if !abs_path.exists() {
+        let Ok(safe_rel) = safe_rel_path(repo_root, Path::new(&rel_path)) else {
+            continue;
+        };
+        let abs_path = repo_root.join(&safe_rel);
+        if !fs::symlink_metadata(&abs_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
             continue;
         }
         let source = fs::read_to_string(&abs_path)?;

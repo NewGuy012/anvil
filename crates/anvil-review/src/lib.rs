@@ -17,8 +17,8 @@ pub use compact::{
     finding_comment, finding_comment_list,
 };
 pub use config::{
-    AgentBackendSpec, CustomReviewType, ReviewConfig, lens_instructions, load_review_config,
-    parse_review_md, resolve_lenses,
+    AgentBackendSpec, CustomReviewType, ReviewConfig, WorkerConfig, lens_instructions,
+    load_review_config, load_worker_config, parse_review_md, resolve_lenses,
 };
 pub use doctor::{DoctorIssue, DoctorReport, IssueLevel, doctor_check};
 pub use error::{Result, ReviewError};

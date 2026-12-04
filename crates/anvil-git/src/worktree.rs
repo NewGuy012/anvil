@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use anvil_intent::{IntentStore, TaskStatus, UpdateTaskInput, validate_task_id, write_atomic};
+use anvil_intent::{
+    IntentStore, TaskStatus, UpdateTaskInput, safe_rel_path, validate_task_id, write_atomic,
+};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -55,11 +57,19 @@ pub fn worktree_open(
 
     let worktree_name = sanitize_worktree_name(task_id)?;
     let wt_dir = worktrees_dir(workspace_root);
+    if let Ok(meta) = fs::symlink_metadata(&wt_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(GitError::InvalidPath(
+            wt_dir.display().to_string(),
+            "worktrees directory cannot be a symlink".to_string(),
+        ));
+    }
     fs::create_dir_all(&wt_dir)?;
     fs::create_dir_all(leases_dir(workspace_root))?;
 
     let wt_path = wt_dir.join(&worktree_name);
-    if wt_path.exists() {
+    if fs::symlink_metadata(&wt_path).is_ok() {
         return Err(GitError::WorktreeExists(task_id.to_string()));
     }
 
@@ -75,14 +85,20 @@ pub fn worktree_open(
     }
 
     let base_commit = match base_ref {
-        Some(r) => run_git_stdout(workspace_root, &["rev-parse", "--verify", &format!("{r}^{{commit}}")])?,
+        Some(r) => run_git_stdout(
+            workspace_root,
+            &["rev-parse", "--verify", &format!("{r}^{{commit}}")],
+        )?,
         None => run_git_stdout(workspace_root, &["rev-parse", "--verify", "HEAD^{commit}"])?,
     };
 
     let branch_ref = format!("refs/heads/{branch}");
-    let branch_exists = run_git_raw(workspace_root, &["show-ref", "--verify", "--quiet", &branch_ref])?
-        .status
-        .success();
+    let branch_exists = run_git_raw(
+        workspace_root,
+        &["show-ref", "--verify", "--quiet", &branch_ref],
+    )?
+    .status
+    .success();
 
     let wt_path_str = wt_path.to_string_lossy().into_owned();
     if branch_exists {
@@ -94,23 +110,27 @@ pub fn worktree_open(
         )?;
     }
 
-    let lease = WorktreeLease {
+    let rel_wt = format!(".anvil/worktrees/{worktree_name}");
+    let stored_lease = WorktreeLease {
         task_id: task_id.to_string(),
-        worktree_name,
-        worktree_path: wt_path.clone(),
+        worktree_name: worktree_name.clone(),
+        worktree_path: PathBuf::from(&rel_wt),
         branch: branch.clone(),
         owned_paths: owned_paths.clone(),
         created_at: Utc::now(),
     };
+    let lease = WorktreeLease {
+        worktree_path: wt_path.clone(),
+        ..stored_lease.clone()
+    };
 
-    let lease_json = serde_json::to_string_pretty(&lease)?;
+    let lease_json = serde_json::to_string_pretty(&stored_lease)?;
     let lf = lease_file(workspace_root, task_id);
     if let Err(err) = write_atomic(&lf, lease_json.as_bytes(), false).map_err(GitError::from) {
         cleanup_failed_worktree(workspace_root, &wt_path, &branch, !branch_exists);
         return Err(err);
     }
 
-    let rel_wt = format!(".anvil/worktrees/{task_id}");
     let next_status = if task.status == TaskStatus::Open {
         Some(TaskStatus::InProgress)
     } else {
@@ -137,7 +157,12 @@ pub fn worktree_open(
     Ok(lease)
 }
 
-fn cleanup_failed_worktree(workspace_root: &Path, wt_path: &Path, branch: &str, delete_branch: bool) {
+fn cleanup_failed_worktree(
+    workspace_root: &Path,
+    wt_path: &Path,
+    branch: &str,
+    delete_branch: bool,
+) {
     let wt_str = wt_path.to_string_lossy().into_owned();
     let _ = run_git_raw(workspace_root, &["worktree", "remove", "--force", &wt_str]);
     if wt_path.exists() {
@@ -151,7 +176,8 @@ fn cleanup_failed_worktree(workspace_root: &Path, wt_path: &Path, branch: &str, 
 
 /// Lists all recorded worktree leases under `.anvil/leases/`.
 pub fn worktree_list(workspace_root: impl AsRef<Path>) -> Result<Vec<WorktreeLease>> {
-    let dir = leases_dir(workspace_root.as_ref());
+    let root = workspace_root.as_ref();
+    let dir = leases_dir(root);
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -164,7 +190,7 @@ pub fn worktree_list(workspace_root: impl AsRef<Path>) -> Result<Vec<WorktreeLea
         }
         let content = fs::read_to_string(&path)?;
         let lease: WorktreeLease = serde_json::from_str(&content)?;
-        leases.push(lease);
+        leases.push(resolve_lease_path(root, lease)?);
     }
     leases.sort_by(|a, b| a.task_id.cmp(&b.task_id));
     Ok(leases)
@@ -172,13 +198,43 @@ pub fn worktree_list(workspace_root: impl AsRef<Path>) -> Result<Vec<WorktreeLea
 
 /// Loads a single worktree lease by task ID.
 pub fn get_lease(workspace_root: impl AsRef<Path>, task_id: &str) -> Result<WorktreeLease> {
+    let root = workspace_root.as_ref();
     validate_task_id(task_id)?;
-    let lf = lease_file(workspace_root.as_ref(), task_id);
+    let lf = lease_file(root, task_id);
     if !lf.exists() {
         return Err(GitError::WorktreeNotFound(task_id.to_string()));
     }
     let content = fs::read_to_string(lf)?;
-    Ok(serde_json::from_str(&content)?)
+    let lease: WorktreeLease = serde_json::from_str(&content)?;
+    resolve_lease_path(root, lease)
+}
+
+fn resolve_lease_path(workspace_root: &Path, mut lease: WorktreeLease) -> Result<WorktreeLease> {
+    validate_task_id(&lease.task_id)?;
+    let wt_dir = worktrees_dir(workspace_root);
+    let resolved = if lease.worktree_path.is_relative() {
+        workspace_root.join(&lease.worktree_path)
+    } else {
+        lease.worktree_path.clone()
+    };
+    let clean_wt_dir = lexical_clean(&wt_dir);
+    let clean_resolved = lexical_clean(&resolved);
+    if !clean_resolved.starts_with(&clean_wt_dir) || clean_resolved == clean_wt_dir {
+        return Err(GitError::InvalidPath(
+            resolved.display().to_string(),
+            "worktree path lies outside .anvil/worktrees".to_string(),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&resolved)
+        && meta.file_type().is_symlink()
+    {
+        return Err(GitError::InvalidPath(
+            resolved.display().to_string(),
+            "worktree path cannot be a symlink".to_string(),
+        ));
+    }
+    lease.worktree_path = resolved;
+    Ok(lease)
 }
 
 /// Closes and prunes an `anvil` worktree and removes its lease metadata.
@@ -308,7 +364,10 @@ pub fn audit_snapshot_against_lease(
 }
 
 /// Audits all dirty/untracked/staged files inside the worktree against the task's `owned_paths` lease.
-pub fn audit_worktree_leases(workspace_root: impl AsRef<Path>, task_id: &str) -> Result<Vec<String>> {
+pub fn audit_worktree_leases(
+    workspace_root: impl AsRef<Path>,
+    task_id: &str,
+) -> Result<Vec<String>> {
     let lease = get_lease(workspace_root.as_ref(), task_id)?;
     let snapshot = git_status_snapshot(&lease.worktree_path)?;
     audit_snapshot_against_lease(&lease, &snapshot)
@@ -322,7 +381,9 @@ pub fn worktree_exec(
     audit_after: bool,
 ) -> Result<i32> {
     if command.is_empty() || command[0].trim().is_empty() {
-        return Err(GitError::GitCommand("worktree exec requires a command".to_string()));
+        return Err(GitError::GitCommand(
+            "worktree exec requires a command".to_string(),
+        ));
     }
     let root = workspace_root.as_ref();
     let lease = get_lease(root, task_id)?;
@@ -350,8 +411,7 @@ pub fn worktree_prune(workspace_root: impl AsRef<Path>, dry_run: bool) -> Result
 
     for lease in worktree_list(root)? {
         let missing = !lease.worktree_path.exists();
-        let is_clean = !missing
-            && git_status_snapshot(&lease.worktree_path).is_ok_and(|s| s.clean);
+        let is_clean = !missing && git_status_snapshot(&lease.worktree_path).is_ok_and(|s| s.clean);
         let task_closed = store
             .get_task(&lease.task_id)
             .is_ok_and(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled));
@@ -380,63 +440,8 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet> {
 }
 
 pub(crate) fn normalize_rel_path(worktree_root: &Path, candidate: &Path) -> Result<PathBuf> {
-    let raw_rel = if candidate.is_absolute() {
-        let canon_root = fs::canonicalize(worktree_root)?;
-        let candidate_clean = lexical_clean(candidate);
-        candidate_clean
-            .strip_prefix(&canon_root)
-            .or_else(|_| candidate_clean.strip_prefix(worktree_root))
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                GitError::InvalidPath(
-                    candidate.display().to_string(),
-                    "absolute path lies outside worktree root".to_string(),
-                )
-            })?
-    } else {
-        candidate.to_path_buf()
-    };
-
-    let mut clean = PathBuf::new();
-    for comp in raw_rel.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => clean.push(seg),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(GitError::InvalidPath(
-                    candidate.display().to_string(),
-                    "path traversal outside worktree is forbidden".to_string(),
-                ));
-            }
-        }
-    }
-
-    if clean.as_os_str().is_empty() {
-        return Err(GitError::InvalidPath(
-            candidate.display().to_string(),
-            "empty target path".to_string(),
-        ));
-    }
-
-    // Reject live or dangling symlinks along every existing component inside the worktree.
-    let canon_root = fs::canonicalize(worktree_root)?;
-    let mut cursor = canon_root.clone();
-    for comp in clean.components() {
-        cursor.push(comp);
-        match fs::symlink_metadata(&cursor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(GitError::InvalidPath(
-                    candidate.display().to_string(),
-                    "symlinks are forbidden inside leased paths".to_string(),
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    Ok(clean)
+    safe_rel_path(worktree_root, candidate)
+        .map_err(|e| GitError::InvalidPath(candidate.display().to_string(), e.to_string()))
 }
 
 fn lexical_clean(path: &Path) -> PathBuf {

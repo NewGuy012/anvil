@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anvil_git::{apply_line_patch, compute_lines_blake3, resolve_task_root, try_head_sha};
-use anvil_intent::{Finding, FindingComment, FindingStatus, IntentStore};
+use anvil_git::{apply_line_patch, hash_lines_slice, resolve_task_root, try_head_sha};
+use anvil_intent::{Finding, FindingComment, FindingStatus, IntentStore, safe_rel_path};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ReviewError};
@@ -121,6 +122,7 @@ pub fn compact_findings(
 
     let mut actions = Vec::with_capacity(checked);
     let mut kept: Vec<Finding> = Vec::new();
+    let mut head_cache: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
     let mut resolved = 0usize;
     let mut reanchored = 0usize;
     let mut duplicates_merged = 0usize;
@@ -128,7 +130,13 @@ pub fn compact_findings(
 
     for f in open {
         let target_root = resolve_task_root(root, f.task_id.as_deref().or(task_id));
-        let head_sha = try_head_sha(&target_root)?;
+        let head_sha = if let Some(cached) = head_cache.get(&target_root) {
+            cached.clone()
+        } else {
+            let sha = try_head_sha(&target_root)?;
+            head_cache.insert(target_root.clone(), sha.clone());
+            sha
+        };
 
         // 1. Consolidate duplicates against already-kept open findings.
         if let Some(primary) = kept.iter().find(|k| {
@@ -155,8 +163,9 @@ pub fn compact_findings(
             continue;
         }
 
-        // 2. Resolve findings targeting removed files.
-        let abs = target_root.join(&f.file);
+        // 2. Validate path containment/symlinks, then resolve findings targeting removed files.
+        let safe_rel = safe_rel_path(&target_root, Path::new(&f.file))?;
+        let abs = target_root.join(&safe_rel);
         if !abs.is_file() {
             resolved += 1;
             if !dry_run {
@@ -177,10 +186,26 @@ pub fn compact_findings(
         }
 
         let content = fs::read_to_string(&abs)?;
+        let lines: Vec<&str> = content.lines().collect();
 
-        // 3. Detect if `suggested_patch` is already present in the file.
+        // 3. If hunk hash still matches at the original anchor, the code is unchanged.
+        if let (Some(line), Some(expected_hash)) = (f.line, f.hunk_hash.as_deref()) {
+            let end = f.line_end.unwrap_or(line).max(line);
+            if hash_lines_slice(&lines, line, Some(end)).as_deref() == Some(expected_hash) {
+                actions.push(CompactEntry {
+                    finding_id: f.id.clone(),
+                    file: f.file.clone(),
+                    action: CompactActionKind::StillOpen,
+                    detail: format!("Hunk intact at {line}..={end}"),
+                });
+                kept.push(f);
+                continue;
+            }
+        }
+
+        // 4. Detect if `suggested_patch` is present near the anchored lines.
         if let Some(ref patch) = f.suggested_patch
-            && patch_already_present(&content, patch)
+            && patch_already_present(&lines, f.line, patch)
         {
             resolved += 1;
             if !dry_run {
@@ -200,24 +225,12 @@ pub fn compact_findings(
             continue;
         }
 
-        // 4. Verify hunk hash or try sliding re-anchor if lines shifted.
+        // 5. Try sliding re-anchor if lines shifted without modifying the target hunk.
         if let (Some(line), Some(expected_hash)) = (f.line, f.hunk_hash.as_deref()) {
             let end = f.line_end.unwrap_or(line).max(line);
-            let current_hash = compute_lines_blake3(&target_root, &f.file, line, Some(end))?;
-            if current_hash.as_deref() == Some(expected_hash) {
-                actions.push(CompactEntry {
-                    finding_id: f.id.clone(),
-                    file: f.file.clone(),
-                    action: CompactActionKind::StillOpen,
-                    detail: format!("Hunk intact at {line}..={end}"),
-                });
-                kept.push(f);
-                continue;
-            }
-
             let span = end - line + 1;
             if let Some((new_start, new_end)) =
-                find_shifted_hunk(&target_root, &f.file, line, span, expected_hash)?
+                find_shifted_hunk_in_lines(&lines, line, span, expected_hash)
             {
                 reanchored += 1;
                 let updated = if dry_run {
@@ -273,28 +286,36 @@ pub fn compact_findings(
     })
 }
 
-fn patch_already_present(file_content: &str, patch: &str) -> bool {
-    let norm_file: Vec<&str> = file_content.lines().map(str::trim).collect();
+fn patch_already_present(lines: &[&str], anchor_line: Option<u32>, patch: &str) -> bool {
     let norm_patch: Vec<&str> = patch
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    if norm_patch.is_empty() || norm_patch.len() > norm_file.len() {
+    if norm_patch.is_empty() || norm_patch.len() > lines.len() {
         return false;
     }
-    norm_file
+    let (lo, hi) = match anchor_line {
+        Some(line) if line > 0 => {
+            let idx = (line - 1) as usize;
+            let start = idx.saturating_sub(25);
+            let end = (idx + 25 + norm_patch.len()).min(lines.len());
+            (start, end)
+        }
+        _ => (0, lines.len()),
+    };
+    let norm_window: Vec<&str> = lines[lo..hi].iter().map(|l| l.trim()).collect();
+    norm_window
         .windows(norm_patch.len())
         .any(|win| win == norm_patch.as_slice())
 }
 
-fn find_shifted_hunk(
-    target_root: &Path,
-    rel_path: &str,
+fn find_shifted_hunk_in_lines(
+    lines: &[&str],
     orig_start: u32,
     span: u32,
     expected_hash: &str,
-) -> Result<Option<(u32, u32)>> {
+) -> Option<(u32, u32)> {
     let lo = orig_start.saturating_sub(25).max(1);
     let hi = orig_start.saturating_add(25);
     for cand_start in lo..=hi {
@@ -302,11 +323,11 @@ fn find_shifted_hunk(
             continue;
         }
         let cand_end = cand_start.saturating_add(span.saturating_sub(1));
-        if let Some(h) = compute_lines_blake3(target_root, rel_path, cand_start, Some(cand_end))?
+        if let Some(h) = hash_lines_slice(lines, cand_start, Some(cand_end))
             && h == expected_hash
         {
-            return Ok(Some((cand_start, cand_end)));
+            return Some((cand_start, cand_end));
         }
     }
-    Ok(None)
+    None
 }

@@ -35,19 +35,31 @@ impl From<McpServerError> for ErrorData {
             McpServerError::Intent(
                 anvil_intent::IntentError::InvalidInput(_)
                 | anvil_intent::IntentError::TaskNotFound(_)
-                | anvil_intent::IntentError::FindingNotFound(_),
+                | anvil_intent::IntentError::FindingNotFound(_)
+                | anvil_intent::IntentError::ReviewJobNotFound(_)
+                | anvil_intent::IntentError::LearningNotFound(_),
             )
             | McpServerError::Git(
                 anvil_git::GitError::InvalidPath(_, _)
                 | anvil_git::GitError::WorktreeNotFound(_)
                 | anvil_git::GitError::WorktreeExists(_)
                 | anvil_git::GitError::PathLeaseViolation { .. }
+                | anvil_git::GitError::PatchConflict(_)
                 | anvil_git::GitError::Intent(_),
             )
-            | McpServerError::Ctx(anvil_ctx::CtxError::InvalidInput(_) | anvil_ctx::CtxError::Glob(_))
-            | McpServerError::Verify(anvil_verify::VerifyError::Intent(_)) => {
-                ErrorData::invalid_params(err.to_string(), None)
-            }
+            | McpServerError::Ctx(
+                anvil_ctx::CtxError::InvalidInput(_) | anvil_ctx::CtxError::Glob(_),
+            )
+            | McpServerError::Verify(
+                anvil_verify::VerifyError::Intent(_) | anvil_verify::VerifyError::Command(_),
+            )
+            | McpServerError::Review(
+                anvil_review::ReviewError::InvalidInput(_)
+                | anvil_review::ReviewError::Intent(_)
+                | anvil_review::ReviewError::Git(_)
+                | anvil_review::ReviewError::Ctx(_)
+                | anvil_review::ReviewError::Glob(_),
+            ) => ErrorData::invalid_params(err.to_string(), None),
             other => ErrorData::internal_error(other.to_string(), None),
         }
     }

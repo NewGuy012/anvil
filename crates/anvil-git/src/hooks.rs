@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use anvil_intent::write_atomic;
+
+use crate::error::{GitError, Result};
 use crate::git_ops::run_git_stdout;
 
 const MARKER_START: &str = "# >>> anvil-managed-hook >>>";
@@ -11,7 +13,11 @@ const MARKER_END: &str = "# <<< anvil-managed-hook <<<";
 fn resolve_hooks_dir(workspace_root: &Path) -> Result<PathBuf> {
     let raw = run_git_stdout(workspace_root, &["rev-parse", "--git-path", "hooks"])?;
     let p = PathBuf::from(raw);
-    Ok(if p.is_absolute() { p } else { workspace_root.join(p) })
+    Ok(if p.is_absolute() {
+        p
+    } else {
+        workspace_root.join(p)
+    })
 }
 
 fn sh_quote(s: &str) -> String {
@@ -39,7 +45,7 @@ case \"$PWD\" in\n  \
     _anv_root=\"${{PWD%%/.anvil/worktrees/*}}\"\n    \
     _anv_rest=\"${{PWD#*/.anvil/worktrees/}}\"\n    \
     _anv_task=\"${{_anv_rest%%/*}}\"\n    \
-    {bin} --workspace \"$_anv_root\" worktree audit \"$_anv_task\" || exit 1\n    \
+    {bin} --workspace \"$_anv_root\" worktree audit -- \"$_anv_task\" || exit 1\n    \
     ;;\n\
 esac\n\
 {MARKER_END}"
@@ -55,7 +61,7 @@ case \"$_anv_root\" in\n  \
   */.anvil/worktrees/*) _anv_root=\"${{_anv_root%%/.anvil/worktrees/*}}\" ;;\n\
 esac\n\
 if [ -n \"$_anv_sha\" ]; then\n  \
-  {bin} --workspace \"$_anv_root\" review enqueue --sha \"$_anv_sha\" --branch \"$_anv_branch\" --subject \"$_anv_subj\" >/dev/null 2>&1 || true\n\
+  {bin} --workspace \"$_anv_root\" review enqueue --sha=\"$_anv_sha\" --branch=\"$_anv_branch\" --subject=\"$_anv_subj\" >/dev/null 2>&1 || true\n\
 fi\n\
 {MARKER_END}"
     );
@@ -68,13 +74,25 @@ fi\n\
         let pre_push = format!(
             "{MARKER_START}\n\
 _anv_root=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n\
+_anv_task=\"\"\n\
 case \"$_anv_root\" in\n  \
-  */.anvil/worktrees/*) _anv_root=\"${{_anv_root%%/.anvil/worktrees/*}}\" ;;\n\
+  */.anvil/worktrees/*)\n    \
+    _anv_task=\"${{_anv_root#*/.anvil/worktrees/}}\"\n    \
+    _anv_task=\"${{_anv_task%%/*}}\"\n    \
+    _anv_root=\"${{_anv_root%%/.anvil/worktrees/*}}\"\n    \
+    ;;\n\
 esac\n\
-{bin} --workspace \"$_anv_root\" verify --status-only >/dev/null || {{\n  \
-  echo \"anvil pre-push blocked: run 'anvil verify' on HEAD first\" >&2\n  \
-  exit 1\n\
-}}\n\
+if [ -n \"$_anv_task\" ]; then\n  \
+  {bin} --workspace \"$_anv_root\" verify --task=\"$_anv_task\" --status-only >/dev/null || {{\n    \
+    echo \"anvil pre-push blocked: run 'anvil verify --task $_anv_task' on HEAD first\" >&2\n    \
+    exit 1\n  \
+  }}\n\
+else\n  \
+  {bin} --workspace \"$_anv_root\" verify --status-only >/dev/null || {{\n    \
+    echo \"anvil pre-push blocked: run 'anvil verify' on HEAD first\" >&2\n    \
+    exit 1\n  \
+  }}\n\
+fi\n\
 {MARKER_END}"
         );
         upsert_hook(&dir.join("pre-push"), &pre_push)?;
@@ -97,7 +115,20 @@ pub fn hooks_uninstall(workspace_root: impl AsRef<Path>) -> Result<Vec<String>> 
     Ok(removed)
 }
 
+fn ensure_not_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(GitError::InvalidPath(
+            path.display().to_string(),
+            "hook file cannot be a symlink".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn upsert_hook(path: &Path, block: &str) -> Result<()> {
+    ensure_not_symlink(path)?;
     let existing = if path.exists() {
         strip_block(&fs::read_to_string(path)?)
     } else {
@@ -113,7 +144,7 @@ fn upsert_hook(path: &Path, block: &str) -> Result<()> {
     }
     out.push_str(block);
     out.push('\n');
-    fs::write(path, out)?;
+    write_atomic(path, out.as_bytes(), false)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -123,6 +154,7 @@ fn upsert_hook(path: &Path, block: &str) -> Result<()> {
 }
 
 fn remove_hook_block(path: &Path) -> Result<bool> {
+    ensure_not_symlink(path)?;
     let raw = fs::read_to_string(path)?;
     if !raw.contains(MARKER_START) {
         return Ok(false);
@@ -132,7 +164,7 @@ fn remove_hook_block(path: &Path) -> Result<bool> {
         .lines()
         .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with("#!"));
     if meaningful {
-        fs::write(path, stripped)?;
+        write_atomic(path, stripped.as_bytes(), false)?;
     } else {
         fs::remove_file(path)?;
     }

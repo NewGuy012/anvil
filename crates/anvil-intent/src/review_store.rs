@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 
@@ -34,7 +36,7 @@ impl IntentStore {
         }
 
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = IntentStore::begin_immediate(&mut conn)?;
 
         let task_id: Option<String> = tx
             .query_row(
@@ -95,7 +97,46 @@ impl IntentStore {
                 created_at: parse_rfc3339(&created)?,
             })
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Batch-fetches comments for a set of finding IDs in chronological order.
+    pub fn list_comments_for_findings(
+        &self,
+        finding_ids: &[String],
+    ) -> Result<BTreeMap<String, Vec<FindingComment>>> {
+        let mut out: BTreeMap<String, Vec<FindingComment>> = BTreeMap::new();
+        if finding_ids.is_empty() || !self.has_readable_db() {
+            return Ok(out);
+        }
+        let conn = self.connect()?;
+        if !table_exists(&conn, "finding_comments")? {
+            return Ok(out);
+        }
+        for chunk in finding_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, finding_id, author, body, created_at
+                 FROM finding_comments WHERE finding_id IN ({placeholders}) ORDER BY id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                let created: String = row.get(4)?;
+                Ok(FindingComment {
+                    id: row.get(0)?,
+                    finding_id: row.get(1)?,
+                    author: row.get(2)?,
+                    body: row.get(3)?,
+                    created_at: parse_rfc3339(&created)?,
+                })
+            })?;
+            for row in rows {
+                let c = row?;
+                out.entry(c.finding_id.clone()).or_default().push(c);
+            }
+        }
+        Ok(out)
     }
 
     /// Enqueues a new code review job in `.anvil/state.db`.
@@ -108,7 +149,7 @@ impl IntentStore {
         };
 
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = IntentStore::begin_immediate(&mut conn)?;
 
         if let Some(ref tid) = input.task_id {
             Self::ensure_task_exists(&tx, tid)?;
@@ -171,10 +212,14 @@ impl IntentStore {
     }
 
     /// Marks a pending review job as running with the chosen backend label.
-    pub fn mark_review_job_running(&self, id: &str, agent_backend: Option<&str>) -> Result<ReviewJob> {
+    pub fn mark_review_job_running(
+        &self,
+        id: &str,
+        agent_backend: Option<&str>,
+    ) -> Result<ReviewJob> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = IntentStore::begin_immediate(&mut conn)?;
 
         let mut job = get_review_job_with_conn(&tx, id)?;
         job.status = ReviewJobStatus::Running;
@@ -200,7 +245,7 @@ impl IntentStore {
     pub fn complete_review_job(&self, input: CompleteReviewJobInput) -> Result<ReviewJob> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = IntentStore::begin_immediate(&mut conn)?;
 
         let mut job = get_review_job_with_conn(&tx, &input.id)?;
         let now = Utc::now();
@@ -269,7 +314,7 @@ impl IntentStore {
     ) -> Result<ReviewJob> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = IntentStore::begin_immediate(&mut conn)?;
 
         let mut job = get_review_job_with_conn(&tx, id)?;
         let now = Utc::now();
@@ -296,7 +341,11 @@ impl IntentStore {
     }
 
     /// Marks stale pending review jobs for the same task as superseded when a newer commit arrives.
-    pub fn supersede_pending_reviews(&self, task_id: Option<&str>, keep_id: Option<&str>) -> Result<usize> {
+    pub fn supersede_pending_reviews(
+        &self,
+        task_id: Option<&str>,
+        keep_id: Option<&str>,
+    ) -> Result<usize> {
         self.ensure_writable()?;
         let conn = self.connect()?;
         let updated = match (task_id, keep_id) {
@@ -348,7 +397,8 @@ impl IntentStore {
         if !table_exists(&conn, "review_jobs")? {
             return Ok(Vec::new());
         }
-        let sql = format!("SELECT {REVIEW_JOB_COLS} FROM review_jobs ORDER BY created_at DESC, id DESC");
+        let sql =
+            format!("SELECT {REVIEW_JOB_COLS} FROM review_jobs ORDER BY created_at DESC, id DESC");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_review_job)?;
         let mut out = Vec::new();
@@ -388,11 +438,13 @@ impl IntentStore {
         };
 
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = IntentStore::begin_immediate(&mut conn)?;
 
         if let Some(ref fid) = input.source_finding_id {
             let exists: Option<String> = tx
-                .query_row("SELECT id FROM findings WHERE id = ?1", params![fid], |r| r.get(0))
+                .query_row("SELECT id FROM findings WHERE id = ?1", params![fid], |r| {
+                    r.get(0)
+                })
                 .optional()?;
             if exists.is_none() {
                 return Err(IntentError::FindingNotFound(fid.clone()));
@@ -427,12 +479,7 @@ impl IntentStore {
             created_at: now,
         };
 
-        let event = Self::prepare_event(
-            &tx,
-            "learning_added",
-            None,
-            serde_json::to_value(&rule)?,
-        )?;
+        let event = Self::prepare_event(&tx, "learning_added", None, serde_json::to_value(&rule)?)?;
         tx.commit()?;
         self.write_event(&event)?;
         Ok(rule)
@@ -454,14 +501,15 @@ impl IntentStore {
         };
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_learning)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     /// Deactivates a learning rule so it is no longer injected into review packets.
     pub fn deactivate_learning(&self, id: &str) -> Result<LearningRule> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
+        let tx = IntentStore::begin_immediate(&mut conn)?;
         let sql = format!("SELECT {LEARNING_COLS} FROM learnings WHERE id = ?1");
         let mut rule = tx
             .query_row(&sql, params![id], row_to_learning)
@@ -533,9 +581,15 @@ fn row_to_review_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewJob> {
         panel_models,
         agent_backend: row.get(6)?,
         status: parse_enum(&status_str)?,
-        verdict: verdict_str.as_deref().map(parse_enum::<ReviewVerdict>).transpose()?,
+        verdict: verdict_str
+            .as_deref()
+            .map(parse_enum::<ReviewVerdict>)
+            .transpose()?,
         effort_score: effort_i64.and_then(|v| u8::try_from(v).ok()),
-        risk_level: risk_str.as_deref().map(parse_enum::<RiskLevel>).transpose()?,
+        risk_level: risk_str
+            .as_deref()
+            .map(parse_enum::<RiskLevel>)
+            .transpose()?,
         summary_md: row.get(11)?,
         walkthrough_layers,
         mermaid_diagram: row.get(13)?,

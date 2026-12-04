@@ -61,7 +61,10 @@ fn override_token_path(workspace_root: &Path) -> PathBuf {
 }
 
 /// Generates and stores a short-lived human override token in `.anvil/override_token.json`.
-pub fn issue_override_token(workspace_root: impl AsRef<Path>, ttl_secs: u64) -> Result<OverrideToken> {
+pub fn issue_override_token(
+    workspace_root: impl AsRef<Path>,
+    ttl_secs: u64,
+) -> Result<OverrideToken> {
     let workspace_root = workspace_root.as_ref();
     let anvil_dir = workspace_root.join(".anvil");
     fs::create_dir_all(&anvil_dir)?;
@@ -89,14 +92,12 @@ fn random_hex(bytes_len: usize) -> Result<String> {
     }
     #[cfg(not(unix))]
     {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((nanos >> ((i % 16) * 8)) ^ (std::process::id() as u128)) as u8;
-        }
+        return Err(crate::error::GitError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "OS CSPRNG is not implemented for non-Unix targets",
+        )));
     }
+    #[cfg(unix)]
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -134,20 +135,28 @@ pub fn check_git_command(
     args: &[String],
     override_token: Option<&str>,
 ) -> Result<GuardDecision> {
-    let (effective_dir, subcommand, reason) = match parse_git_invocation(workspace_root.as_ref(), args) {
-        ParsedGit::None => return Ok(GuardDecision::Allow),
-        ParsedGit::BlockedGlobal { dir, flag, reason } => (dir, flag, reason),
-        ParsedGit::Subcommand {
-            dir,
-            subcommand,
-            sub_args,
-        } => {
-            let Some(reason) = detect_destructive_op(&subcommand, sub_args) else {
-                return Ok(GuardDecision::Allow);
-            };
-            (dir, subcommand, reason)
-        }
-    };
+    let (effective_dir, subcommand, reason) =
+        match parse_git_invocation(workspace_root.as_ref(), args) {
+            ParsedGit::None => return Ok(GuardDecision::Allow),
+            ParsedGit::BlockedGlobal { dir, flag, reason } => (dir, flag, reason),
+            ParsedGit::Subcommand {
+                dir,
+                subcommand,
+                sub_args,
+            } => {
+                let status_dir = if dir.exists() {
+                    dir.as_path()
+                } else {
+                    workspace_root.as_ref()
+                };
+                let Some(reason) = detect_destructive_op(&subcommand, sub_args)
+                    .or_else(|| detect_destructive_alias(status_dir, &subcommand, sub_args))
+                else {
+                    return Ok(GuardDecision::Allow);
+                };
+                (dir, subcommand, reason)
+            }
+        };
 
     if verify_override_token(workspace_root.as_ref(), override_token) {
         return Ok(GuardDecision::AllowWithOverride);
@@ -189,10 +198,19 @@ pub fn execute_git_guard(
     match check_git_command(workspace_root.as_ref(), args, override_token)? {
         GuardDecision::Block(report) => Ok(GuardExecOutcome::Blocked(report)),
         decision @ (GuardDecision::Allow | GuardDecision::AllowWithOverride) => {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(workspace_root.as_ref())
-                .output()?;
+            let mut cmd = Command::new("git");
+            cmd.args(args).current_dir(workspace_root.as_ref());
+            if matches!(decision, GuardDecision::Allow) {
+                for var in [
+                    "GIT_CONFIG_PARAMETERS",
+                    "GIT_CONFIG_COUNT",
+                    "GIT_EXEC_PATH",
+                    "GIT_EXTERNAL_DIFF",
+                ] {
+                    cmd.env_remove(var);
+                }
+            }
+            let output = cmd.output()?;
             let exit_code = output.status.code().unwrap_or(1);
             Ok(GuardExecOutcome::Executed {
                 exit_code,
@@ -261,7 +279,7 @@ fn parse_git_invocation<'a>(workspace_root: &Path, args: &'a [String]) -> Parsed
         }
         if matches!(
             arg,
-            "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--list-cmds"
+            "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
         ) {
             i += 2;
             continue;
@@ -284,16 +302,27 @@ fn parse_git_invocation<'a>(workspace_root: &Path, args: &'a [String]) -> Parsed
 
 fn detect_destructive_op(subcommand: &str, sub_args: &[String]) -> Option<String> {
     match subcommand {
-        "reset" => Some("`git reset` is blocked because it discards staged or working-tree changes.".to_string()),
-        "stash" => Some("`git stash` is blocked because it hides uncommitted work outside tracked worktrees.".to_string()),
-        "clean" => Some("`git clean` is blocked because it permanently deletes untracked files.".to_string()),
+        "reset" => Some(
+            "`git reset` is blocked because it discards staged or working-tree changes."
+                .to_string(),
+        ),
+        "stash" => Some(
+            "`git stash` is blocked because it hides uncommitted work outside tracked worktrees."
+                .to_string(),
+        ),
+        "clean" => Some(
+            "`git clean` is blocked because it permanently deletes untracked files.".to_string(),
+        ),
         "commit" => {
             if sub_args
                 .iter()
                 .take_while(|a| a.as_str() != "--")
                 .any(|a| a == "--amend" || a.starts_with("--amend="))
             {
-                Some("`git commit --amend` is blocked because it rewrites existing commit history.".to_string())
+                Some(
+                    "`git commit --amend` is blocked because it rewrites existing commit history."
+                        .to_string(),
+                )
             } else {
                 None
             }
@@ -309,7 +338,12 @@ fn detect_destructive_op(subcommand: &str, sub_args: &[String]) -> Option<String
                 if !after_sep && a.starts_with("--") {
                     if matches!(
                         a.as_str(),
-                        "--force" | "--force-with-lease" | "--force-if-includes" | "--mirror" | "--delete"
+                        "--force"
+                            | "--force-with-lease"
+                            | "--force-if-includes"
+                            | "--mirror"
+                            | "--delete"
+                            | "--prune"
                     ) || a.starts_with("--force-with-lease=")
                     {
                         destructive = true;
@@ -333,4 +367,74 @@ fn detect_destructive_op(subcommand: &str, sub_args: &[String]) -> Option<String
         }
         _ => None,
     }
+}
+
+fn is_known_safe_builtin(subcommand: &str) -> bool {
+    matches!(
+        subcommand,
+        "status"
+            | "diff"
+            | "log"
+            | "show"
+            | "add"
+            | "commit"
+            | "checkout"
+            | "switch"
+            | "branch"
+            | "worktree"
+            | "rev-parse"
+            | "ls-files"
+            | "merge-base"
+            | "symbolic-ref"
+            | "push"
+            | "pull"
+            | "fetch"
+            | "tag"
+            | "merge"
+            | "rebase"
+            | "cherry-pick"
+            | "remote"
+            | "config"
+            | "init"
+            | "clone"
+    )
+}
+
+fn detect_destructive_alias(dir: &Path, subcommand: &str, sub_args: &[String]) -> Option<String> {
+    if is_known_safe_builtin(subcommand) || subcommand.starts_with('-') {
+        return None;
+    }
+    let key = format!("alias.{subcommand}");
+    let out = Command::new("git")
+        .args(["config", "--get", &key])
+        .current_dir(dir)
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.is_empty() {
+        return None;
+    }
+    if val.starts_with('!') {
+        return Some(format!(
+            "`git {subcommand}` expands to shell alias `{val}`, which is blocked without an override token."
+        ));
+    }
+    if val.contains(['"', '\'', '\\', '\n']) {
+        return Some(format!(
+            "`git {subcommand}` expands to quoted alias `{val}`, which cannot be statically verified."
+        ));
+    }
+    let mut expanded: Vec<String> = val.split_whitespace().map(str::to_string).collect();
+    if expanded.is_empty() {
+        return None;
+    }
+    let target_sub = expanded.remove(0);
+    expanded.extend(sub_args.iter().cloned());
+    detect_destructive_op(&target_sub, &expanded)
+        .map(|reason| format!("`git {subcommand}` alias expands to `{val}`: {reason}"))
 }

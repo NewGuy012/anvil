@@ -326,13 +326,15 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         blocker,
     };
 
-    // Persist report JSON atomically.
+    // Persist report JSON atomically (scoped/task runs only stamp latest.json when workspace-wide).
     let report_json = serde_json::to_string_pretty(&report)?;
-    write_atomic(
-        &report_path_for(workspace_root, None),
-        report_json.as_bytes(),
-        false,
-    )?;
+    if opts.task_id.is_none() && opts.package.is_none() {
+        write_atomic(
+            &report_path_for(workspace_root, None),
+            report_json.as_bytes(),
+            false,
+        )?;
+    }
     if let Some(ref tid) = opts.task_id {
         write_atomic(
             &report_path_for(workspace_root, Some(tid)),
@@ -418,6 +420,7 @@ fn run_chunked_tool(
     let mut all_diags = Vec::new();
     for chunk in files.chunks(200) {
         let mut args: Vec<String> = prefix_args.iter().map(|s| (*s).to_string()).collect();
+        args.push("--".to_string());
         args.extend(chunk.iter().cloned());
         let (ok, _, diags) = run_tool_capture(target_root, program, &args, true)?;
         if !ok {
@@ -591,11 +594,14 @@ fn run_rust_checks(
             language: VerifyLanguage::Rust,
             kind: "lint".to_string(),
             label: "Linter".to_string(),
-            command: "cargo clippy -- -D warnings".to_string(),
+            command: format!("cargo {}", clippy_args.join(" ")),
             passed: clippy_ok,
         },
         clippy_diag,
-        format!("cargo clippy -- -D warnings ({scope_label}) passed: {clippy_ok}"),
+        format!(
+            "cargo {} ({scope_label}) passed: {clippy_ok}",
+            clippy_args.join(" ")
+        ),
     );
 
     let lint_violations =
@@ -806,17 +812,7 @@ pub fn verify_status(
         validate_task_id(tid)?;
     }
     let workspace_root = workspace_root.as_ref();
-    let path = match task_id {
-        Some(tid) => {
-            let p = report_path_for(workspace_root, Some(tid));
-            if p.exists() {
-                p
-            } else {
-                report_path_for(workspace_root, None)
-            }
-        }
-        None => report_path_for(workspace_root, None),
-    };
+    let path = report_path_for(workspace_root, task_id);
 
     let target_root = resolve_task_root(workspace_root, task_id);
     let current_head = current_head_sha(&target_root)?;
@@ -929,11 +925,26 @@ fn resolve_program_and_path(program: &str) -> (PathBuf, Option<OsString>) {
     let resolved = dirs
         .iter()
         .map(|d| d.join(program))
-        .find(|cand| cand.is_file())
+        .find(|cand| is_executable_file(cand))
         .unwrap_or_else(|| PathBuf::from(program));
 
     let joined_path = env::join_paths(&dirs).ok();
     (resolved, joined_path)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn run_tool_capture(

@@ -27,7 +27,9 @@ pub enum GitError {
     #[error("invalid path '{0}': {1}")]
     InvalidPath(String, String),
 
-    #[error("path lease violation for task '{task_id}': '{path}' is outside owned_paths {owned_paths:?}")]
+    #[error(
+        "path lease violation for task '{task_id}': '{path}' is outside owned_paths {owned_paths:?}"
+    )]
     PathLeaseViolation {
         task_id: String,
         path: String,

@@ -1,5 +1,6 @@
+use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -77,58 +78,93 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
     let targeted_files = target_entries.len();
 
     let mut xml = String::new();
-    xml.push_str(&format!(
-        "<anvil_context root=\"{}\" files_scanned=\"{}\" targeted_files=\"{}\">\n",
+    let _ = writeln!(
+        xml,
+        "<anvil_context root=\"{}\" files_scanned=\"{}\" targeted_files=\"{}\">",
         xml_escape_attr(&root.display().to_string()),
         files_scanned,
         targeted_files
-    ));
+    );
+
+    const CLOSE_TAIL_RESERVE: usize = 160;
+    let fits_budget = |current_len: usize, addition_len: usize| -> bool {
+        opts.max_bytes
+            .is_none_or(|limit| current_len + addition_len + CLOSE_TAIL_RESERVE <= limit)
+    };
 
     xml.push_str("  <symbol_map>\n");
     for (rel_path, lines, symbols) in &symbol_entries {
-        xml.push_str(&format!(
+        let mut block = format!(
             "    <file path=\"{}\" lines=\"{}\">\n",
             xml_escape_attr(rel_path),
             lines
-        ));
+        );
         for sym in symbols {
             for line in sym.lines() {
-                xml.push_str("      ");
-                xml.push_str(&xml_escape_text(line));
-                xml.push('\n');
+                block.push_str("      ");
+                block.push_str(&xml_escape_text(line));
+                block.push('\n');
             }
         }
-        xml.push_str("    </file>\n");
+        block.push_str("    </file>\n");
+        if !fits_budget(xml.len(), block.len()) {
+            const TRUNC_COMMENT: &str = "    <!-- truncated at max_bytes -->\n";
+            if opts
+                .max_bytes
+                .is_none_or(|limit| xml.len() + TRUNC_COMMENT.len() + 72 <= limit)
+            {
+                xml.push_str(TRUNC_COMMENT);
+            }
+            break;
+        }
+        xml.push_str(&block);
     }
     xml.push_str("  </symbol_map>\n");
 
     xml.push_str("  <target_sources>\n");
     for (rel_path, lines, source) in &target_entries {
-        xml.push_str(&format!(
-            "    <file path=\"{}\" lines=\"{}\">\n",
+        let mut block = format!(
+            "    <file path=\"{}\" lines=\"{}\">\n{}",
             xml_escape_attr(rel_path),
-            lines
-        ));
-        xml.push_str(&xml_escape_text(source));
+            lines,
+            xml_escape_text(source)
+        );
         if !source.ends_with('\n') {
-            xml.push('\n');
+            block.push('\n');
         }
-        xml.push_str("    </file>\n");
+        block.push_str("    </file>\n");
+        if !fits_budget(xml.len(), block.len()) {
+            const TRUNC_COMMENT: &str = "    <!-- truncated at max_bytes -->\n";
+            if opts
+                .max_bytes
+                .is_none_or(|limit| xml.len() + TRUNC_COMMENT.len() + 36 <= limit)
+            {
+                xml.push_str(TRUNC_COMMENT);
+            }
+            break;
+        }
+        xml.push_str(&block);
     }
     xml.push_str("  </target_sources>\n");
 
-    let provisional_len = xml.len() + 96;
-    let reduction = compute_reduction(raw_bytes, provisional_len);
-    xml.push_str(&format!(
+    let metrics_line = format!(
         "  <metrics raw_bytes=\"{}\" packed_bytes=\"{}\" reduction_percent=\"{:.1}\" />\n",
-        raw_bytes, provisional_len, reduction
-    ));
+        raw_bytes,
+        xml.len() + 96,
+        compute_reduction(raw_bytes, xml.len() + 96)
+    );
+    if opts
+        .max_bytes
+        .is_none_or(|limit| xml.len() + metrics_line.len() + "</anvil_context>\n".len() <= limit)
+    {
+        xml.push_str(&metrics_line);
+    }
     xml.push_str("</anvil_context>\n");
 
     if let Some(limit) = opts.max_bytes
         && xml.len() > limit
     {
-        const SUFFIX: &str = "\n  <!-- truncated at max_bytes -->\n</anvil_context>\n";
+        const SUFFIX: &str = "</anvil_context>\n";
         let keep = limit.saturating_sub(SUFFIX.len());
         xml.truncate(xml.floor_char_boundary(keep));
         if limit >= SUFFIX.len() {
@@ -172,7 +208,13 @@ pub(crate) fn collect_rust_files(
 ) -> Result<Vec<(String, PathBuf)>> {
     let mut candidates = Vec::new();
     let git_out = Command::new("git")
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .current_dir(root)
         .output();
 
@@ -184,9 +226,16 @@ pub(crate) fn collect_rust_files(
                 continue;
             }
             let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-            if rel.ends_with(".rs") && !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
-                let abs = root.join(&rel);
-                if abs.is_file() {
+            if rel.ends_with(".rs")
+                && !rel.starts_with(".anvil/")
+                && !rel.starts_with("target/")
+                && let Ok(safe_rel) = safe_rel_path(root, Path::new(&rel))
+            {
+                let abs = root.join(&safe_rel);
+                if let Ok(meta) = fs::symlink_metadata(&abs)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                {
                     candidates.push((rel, abs));
                 }
             }
@@ -235,7 +284,11 @@ fn walk_rust_dir(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> R
     Ok(())
 }
 
-pub(crate) fn extract_file_symbols(parser: &mut Parser, source: &str, include_private: bool) -> Vec<String> {
+pub(crate) fn extract_file_symbols(
+    parser: &mut Parser,
+    source: &str,
+    include_private: bool,
+) -> Vec<String> {
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };
@@ -347,7 +400,10 @@ fn extract_trait_summary(node: Node<'_>, bytes: &[u8]) -> String {
     for child in body.children(&mut cursor) {
         match child.kind() {
             "function_signature_item" | "type_item" | "const_item" => {
-                members.push(format!("    {}", child.utf8_text(bytes).unwrap_or("").trim()));
+                members.push(format!(
+                    "    {}",
+                    child.utf8_text(bytes).unwrap_or("").trim()
+                ));
             }
             "function_item" => {
                 members.push(format!("    {}", extract_fn_signature(child, bytes)));
@@ -379,7 +435,10 @@ fn extract_impl_summary(node: Node<'_>, bytes: &[u8], include_private: bool) -> 
             "type_item" | "const_item"
                 if (is_trait_impl || include_private || has_visibility(child)) =>
             {
-                members.push(format!("    {}", child.utf8_text(bytes).unwrap_or("").trim()));
+                members.push(format!(
+                    "    {}",
+                    child.utf8_text(bytes).unwrap_or("").trim()
+                ));
             }
             _ => {}
         }
@@ -392,4 +451,48 @@ fn extract_impl_summary(node: Node<'_>, bytes: &[u8], include_private: bool) -> 
     } else {
         Some(format!("{header} {{\n{}\n}}", members.join("\n")))
     }
+}
+
+pub(crate) fn safe_rel_path(root: &Path, candidate: &Path) -> Result<PathBuf> {
+    let raw = candidate.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(CtxError::InvalidInput(format!("invalid path '{raw}'")));
+    }
+    let normalized = raw.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if path.is_absolute() || normalized.starts_with('/') {
+        return Err(CtxError::InvalidInput(format!(
+            "absolute path '{raw}' is forbidden"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => clean.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CtxError::InvalidInput(format!(
+                    "path traversal outside workspace is forbidden: '{raw}'"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(CtxError::InvalidInput("empty target path".to_string()));
+    }
+    let mut cursor = fs::canonicalize(root)?;
+    for comp in clean.components() {
+        cursor.push(comp);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CtxError::InvalidInput(format!(
+                    "symlinks are forbidden inside repository paths: '{raw}'"
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(clean)
 }

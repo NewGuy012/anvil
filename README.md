@@ -1,76 +1,69 @@
 <div align="center">
 
-<img src="docs/assets/anvil-logo.jpg" alt="anvil logo" width="220" />
+<img src="docs/assets/anvil-logo.jpg" alt="anvil logo" width="200" />
 
 # anvil
 
-**Single-binary Rust CLI & stdio MCP server for deterministic, worktree-isolated agentic engineering in Google Antigravity.**
+**Local-first CLI, TUI cockpit, and stdio MCP server for safe, verifiable agentic coding in Google Antigravity.**
 
-[![Rust](https://img.shields.io/badge/Rust-2024_Edition-E44D26?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![MCP](https://img.shields.io/badge/MCP-2026--07--28_%2F_rmcp-0EA5E9?style=for-the-badge)](https://modelcontextprotocol.io/)
-[![Antigravity](https://img.shields.io/badge/Google-Antigravity_Native-4285F4?style=for-the-badge&logo=google&logoColor=white)](https://antigravity.google/docs)
-[![SQLite](https://img.shields.io/badge/SQLite-WAL_%2B_JSONL-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org/)
-[![Tree-sitter](https://img.shields.io/badge/Tree--sitter-AST_Verified-22C55E?style=for-the-badge)](https://tree-sitter.github.io/)
-[![License](https://img.shields.io/badge/License-MIT_%2F_Apache--2.0-64748B?style=for-the-badge)](#license)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-E44D26?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![MCP](https://img.shields.io/badge/MCP-rmcp-0EA5E9?style=flat-square)](https://modelcontextprotocol.io/)
+[![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20%2B%20JSONL-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://sqlite.org/)
+[![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-64748B?style=flat-square)](#license)
 
 </div>
 
 ---
 
-`anvil` compiles a 7-crate Rust workspace into a single fast executable (`./target/release/anvil`) that provides local-first task state, isolated Git worktrees with path leases, destructive-Git guards, Tree-sitter AST context packing, `HEAD`-stamped verification with anti-tautology test linting, SARIF-lite adversarial review findings, and transcript-free PR distillation over both CLI and stdio MCP.
+## Why anvil?
+
+- **Isolated worktrees & path leases:** Confine edits to `.anvil/worktrees/<task_id>` with glob `owned_paths` allowlists and symlink-safe checks.
+- **Destructive-Git guard:** `anvil git-guard` blocks `reset`, `stash`, `clean`, `commit --amend`, `-c` alias overrides, and force/delete pushes unless an operator issues a short-lived `0600` override token.
+- **Deterministic HEAD verification:** `anvil verify` stamps `cargo check`, `clippy`, `test`, and Tree-sitter AST anti-tautology lints with the current `HEAD` SHA and workspace `blake3` digest.
+- **Multi-agent task discipline:** Local SQLite + JSONL ledger with timed claims, revision checks, attention flags (`needs_human`/`needs_agent`), structured handoffs, evidence-gated closing, and transcript-free PR summaries.
 
 ## Quickstart
 
 ```bash
-git clone https://github.com/NewGuy012/anvil.git && cd anvil
-
-# Build the unified release binary referenced by .agents/mcp_config.json
+# 1. Build the single release binary
 cargo build --release -p anvil-cli
 
-# Launch the interactive central human supervision command center (TUI)
-./target/release/anvil ui
-
-# Audit Antigravity rules, skills, symlinks, and repo hygiene
+# 2. Bootstrap a repository (AGENTS.md, CLAUDE.md symlink, rules, skills, mcp_config.json)
+./target/release/anvil init
 ./target/release/anvil doctor
 
-# Run HEAD-stamped cargo check + clippy + behavioral tests + AST anti-tautology lints
-./target/release/anvil verify --scan-all-tests
+# 3. Typical task loop
+./target/release/anvil intent create --title "Harden parser" --own "src/**"
+./target/release/anvil worktree open ANV-1 --own "src/**"
+./target/release/anvil worktree exec ANV-1 --audit -- cargo test
+./target/release/anvil verify --task ANV-1 --scan-all-tests
+./target/release/anvil intent close ANV-1 --evidence "cargo test + clippy clean"
+./target/release/anvil pr-bundle --task ANV-1
 
-# Start the stdio MCP server (or pass --read-only to omit mutating tools)
-./target/release/anvil mcp --workspace .
+# 4. Launch the interactive 5-tab supervision TUI
+./target/release/anvil ui
 ```
 
-## Workspace Crates
+## CLI Commands
 
-| Crate | Purpose |
-| --- | --- |
-| `anvil-intent` | Local `.anvil/state.db` (SQLite WAL) + `.anvil/events.jsonl` log, Task-Scale Router (`quick`, `standard`, `arch`), YAML task cards, and `stats` metrics |
-| `anvil-git` | Isolated `.anvil/worktrees/<task_id>` lifecycle, `owned_paths` glob leases, and `git-guard` proxy blocking destructive Git operations |
-| `anvil-ctx` | Tree-sitter Rust symbol map + targeted source XML bundle (`ctx_pack`) and XML-escaped `<quoted_data>` fencer (`ctx_fence`) |
-| `anvil-verify` | `HEAD`-stamped & `blake3`-fingerprinted Cargo check/clippy/test runner, AST anti-tautology test linter, and epistemic reporting |
-| `anvil-review` | SARIF-lite findings ledger (`finding_*`), transcript-free 3-section `pr_bundle` (`Outcome`, `Verification`, `Risk`), and `doctor` |
-| `anvil-mcp` | Official `rmcp` stdio MCP server physically omitting mutating tools under `--read-only` |
-| `anvil-cli` | Unified `anvil` binary, `ui`/`tui` central human command center (`ratatui`), `statusline` stdin HUD, and quality `stats` |
-
-## Command Center TUI (`anvil ui` / `anvil tui`)
-
-Run `./target/release/anvil ui` for an interactive 5-tab supervision terminal:
-
-- **`1 Overview`**: Tasks, Task-Scale Router policy, worktree/lease inspector, and live `.anvil/events.jsonl` stream (`n` create task, `s` cycle status, `m` toggle `read_only`/`implement`).
-- **`2 Worktrees & Git`**: Active `.anvil/worktrees/*`, `owned_paths` violation alerts, repository `git status`, and short-lived override token issuance (`w` open, `X` close, `o` issue 120s override).
-- **`3 Verify & Lint`**: Async `HEAD`-stamped verification runner (`v`) with animated spinner, epistemic breakdown, AST anti-tautology findings, and blocker panel.
-- **`4 Findings`**: Adversarial SARIF-lite review ledger (`f` open-only filter, `x` resolve with `HEAD` SHA, `W` mark `wont_fix`).
-- **`5 Doctor & PR`**: Live `anvil doctor` hygiene audit alongside the transcript-free 3-section `pr_bundle` preview.
-
-## Antigravity Integration Surface
-
-| Primitive | Path | Role |
+| Group | Commands | Purpose |
 | --- | --- | --- |
-| Constitution | [`AGENTS.md`](AGENTS.md) & [`CLAUDE.md`](CLAUDE.md) | Concise Clanker Constitution + Rust invariants (`CLAUDE.md -> AGENTS.md`) |
-| Scoped Rules | [`.agents/rules/`](.agents/rules/) | Flat `glob` and `model_decision` rules with snake_case `trigger` frontmatter |
-| Skills | [`.agents/skills/`](.agents/skills/) | `/worktree-start`, `/spec-converge`, `/verify-branch`, `/pr-distill` |
-| Stdio MCP | [`.agents/mcp_config.json`](.agents/mcp_config.json) | Registers `anvil` and `anvil-readonly` without `${VAR}` placeholders |
-| Architecture | [`docs/architecture/overview.md`](docs/architecture/overview.md) | Living crate boundaries, `.anvil/` storage layout, and permission baseline |
+| **Tasks & Handoff** | `intent create`, `list`, `card`, `update`, `claim`, `handoff`, `close`, `sweep-claims` | Task ledger, scale routing (`quick`/`standard`/`arch`), TTL claims, attention flags, and gated close |
+| **Worktrees & Hooks** | `worktree open`, `list`, `exec`, `audit`, `check-lease`, `prune`, `close` · `hooks install`, `uninstall` | Isolated checkouts, `owned_paths` enforcement, merged cleanup, and non-destructive Git hooks |
+| **Git Safety** | `git-guard <args...>` · `git-override [--ttl-secs 120]` | Blocks destructive Git commands unless overridden by an operator token |
+| **Verify & Context** | `verify [--status-only] [--scan-all-tests]` · `ctx pack` · `ctx fence` | `HEAD` + `blake3` Cargo verification, AST anti-tautology lints, Tree-sitter symbol packing, XML fencing |
+| **Review & Cockpit** | `finding open`, `list`, `resolve` · `pr-bundle` · `doctor` · `init` · `ui` · `statusline` · `stats` | SARIF-lite findings ledger, 3-section PR summary, repo hygiene check, and supervision TUI |
+
+## Antigravity MCP Server
+
+[`.agents/mcp_config.json`](.agents/mcp_config.json) registers both read-write (`anvil`) and read-only (`anvil-readonly`) stdio servers:
+
+```bash
+./target/release/anvil mcp --workspace .              # Full toolset
+./target/release/anvil mcp --workspace . --read-only  # Omits mutating tools & never writes .anvil/
+```
+
+See [`docs/architecture/overview.md`](docs/architecture/overview.md) for crate boundaries and `.anvil/` storage details.
 
 ## License
 

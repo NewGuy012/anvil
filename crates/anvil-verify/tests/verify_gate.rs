@@ -955,3 +955,90 @@ fn tiered_verify_profiles_collect_artifacts_benchmarks_and_formal_assumptions() 
             .any(|d| d.contains("timed out"))
     );
 }
+
+#[test]
+fn cargo_subtable_dependencies_and_artifact_status_symlinks_are_rejected() {
+    let dir = init_cargo_git_project();
+    let root = dir.path();
+
+    fs::write(
+        root.join("anvil.json"),
+        r#"{
+            "structural_rules": [{
+                "id": "no-anyhow",
+                "files": ["Cargo.toml"],
+                "forbid_imports": ["anyhow"],
+                "remediation": "Do not depend on anyhow."
+            }],
+            "verify_steps": [{
+                "name": "art-step",
+                "kind": "runtime",
+                "profiles": ["standard"],
+                "artifact_paths": ["nested/proof.txt"]
+            }]
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"dummy_crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies.anyhow]\nversion = \"1.0\"\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "anvil.json", "Cargo.toml"]);
+    run_git(root, &["commit", "-m", "add subtable dep"]);
+
+    let subtable_rep = verify_run(
+        root,
+        VerifyOptions {
+            scan_all_policy: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!subtable_rep.clean_stamp);
+    assert!(
+        subtable_rep
+            .checks
+            .policy_violations
+            .iter()
+            .any(|v| v.rule_id == "no-anyhow" && v.detail.contains("anyhow"))
+    );
+
+    // Restore clean Cargo.toml and verify symlinked intermediate artifact dir / report rejection.
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"dummy_crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "Cargo.toml"]);
+    run_git(root, &["commit", "-m", "restore clean Cargo.toml"]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new().unwrap();
+        let art_nested = root.join(".anvil/verify/artifacts/latest/art-step");
+        fs::create_dir_all(&art_nested).unwrap();
+        symlink(outside.path(), art_nested.join("nested")).unwrap();
+
+        fs::create_dir_all(root.join(".anvil")).unwrap();
+        fs::write(
+            root.join(".anvil/worker.json"),
+            r#"{"verify_commands":{"art-step":{"command":["/bin/sh","-c","true"],"timeout_secs":5}}}"#,
+        )
+        .unwrap();
+        assert!(verify_run(root, VerifyOptions::default()).is_err());
+
+        let rep_symlink = TempDir::new().unwrap();
+        fs::write(rep_symlink.path().join("latest.json"), "{}").unwrap();
+        let status_ws = init_cargo_git_project();
+        fs::create_dir_all(status_ws.path().join(".anvil/verify")).unwrap();
+        symlink(
+            rep_symlink.path().join("latest.json"),
+            status_ws.path().join(".anvil/verify/latest.json"),
+        )
+        .unwrap();
+        assert!(verify_status(status_ws.path(), None).is_err());
+    }
+}

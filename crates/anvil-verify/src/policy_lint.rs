@@ -411,8 +411,19 @@ fn lint_cargo_toml(ctx: &FileLintCtx<'_>, violations: &mut Vec<PolicyViolation>)
         }
         if line.starts_with('[') && line.ends_with(']') {
             let section = &line[1..line.len() - 1].trim();
-            in_deps_section =
-                section.ends_with("dependencies") || section.contains(".dependencies.");
+            if let Some(sub_pkg) = extract_cargo_subtable_dep(section) {
+                in_deps_section = false;
+                if scan_all || line_in_ranges(line_no, ranges) {
+                    flag_forbidden_cargo_pkg(rel_path, line_no, sub_pkg, rules, violations);
+                }
+            } else {
+                in_deps_section = *section == "dependencies"
+                    || section.ends_with(".dependencies")
+                    || *section == "dev-dependencies"
+                    || section.ends_with(".dev-dependencies")
+                    || *section == "build-dependencies"
+                    || section.ends_with(".build-dependencies");
+            }
             continue;
         }
         if !in_deps_section || !(scan_all || line_in_ranges(line_no, ranges)) {
@@ -425,22 +436,53 @@ fn lint_cargo_toml(ctx: &FileLintCtx<'_>, violations: &mut Vec<PolicyViolation>)
                 .unwrap_or(lhs)
                 .trim()
                 .trim_matches(['"', '\'']);
-            for rule in rules {
-                for imp in &rule.forbid_imports {
-                    if pkg == imp {
-                        violations.push(PolicyViolation {
-                            rule_id: rule.id.clone(),
-                            file: rel_path.to_string(),
-                            line: line_no,
-                            kind: PolicyViolationKind::ForbiddenImport,
-                            detail: format!("forbidden Cargo dependency `{pkg}`"),
-                            remediation: rule.remediation.clone(),
-                        });
-                    }
-                }
+            flag_forbidden_cargo_pkg(rel_path, line_no, pkg, rules, violations);
+        }
+    }
+}
+
+fn flag_forbidden_cargo_pkg(
+    rel_path: &str,
+    line_no: usize,
+    pkg: &str,
+    rules: &[&StructuralRule],
+    violations: &mut Vec<PolicyViolation>,
+) {
+    for rule in rules {
+        for imp in &rule.forbid_imports {
+            if pkg == imp {
+                violations.push(PolicyViolation {
+                    rule_id: rule.id.clone(),
+                    file: rel_path.to_string(),
+                    line: line_no,
+                    kind: PolicyViolationKind::ForbiddenImport,
+                    detail: format!("forbidden Cargo dependency `{pkg}`"),
+                    remediation: rule.remediation.clone(),
+                });
             }
         }
     }
+}
+
+fn extract_cargo_subtable_dep(section: &str) -> Option<&str> {
+    for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
+        if let Some(rest) = section.strip_prefix(prefix) {
+            return rest
+                .split('.')
+                .next()
+                .map(|s| s.trim_matches(['"', '\'']))
+                .filter(|s| !s.is_empty());
+        }
+        let target_pat = format!(".{prefix}");
+        if let Some((_, after)) = section.split_once(&target_pat) {
+            return after
+                .split('.')
+                .next()
+                .map(|s| s.trim_matches(['"', '\'']))
+                .filter(|s| !s.is_empty());
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]

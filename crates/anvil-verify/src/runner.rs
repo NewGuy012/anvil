@@ -971,7 +971,12 @@ pub fn verify_status(
         });
     }
 
-    let raw = fs::read_to_string(&path)?;
+    let Some(raw) = read_bounded_file(&path, 4 * 1024 * 1024, "verify report")? else {
+        return Err(VerifyError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("missing verify report '{}'", path.display()),
+        )));
+    };
     let mut report: VerifyReport = serde_json::from_str(&raw)?;
 
     if !report.clean_stamp {
@@ -1742,8 +1747,11 @@ fn collect_step_artifacts(
     diags: &mut Vec<String>,
     state: &mut RunState,
 ) -> Result<()> {
+    anvil_intent::reject_if_symlink(&verify_dir(workspace_root), "verify directory")?;
+    anvil_intent::reject_if_symlink(step_art_dir, "step artifact directory")?;
     for ap in &step.artifact_paths {
         let safe_ap = safe_rel_path(target_root, Path::new(ap))?;
+        let _ = safe_rel_path(step_art_dir, &safe_ap)?;
         let staged_cand = step_art_dir.join(&safe_ap);
         let work_cand = target_root.join(&safe_ap);
         let src_path = if fs::symlink_metadata(&staged_cand)

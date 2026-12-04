@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 anvil-intent = { path = "../anvil-intent" }
+blake3 = { workspace = true }
 chrono = { workspace = true }
 globset = { workspace = true }
 serde = { workspace = true }

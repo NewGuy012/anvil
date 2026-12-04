@@ -55,7 +55,7 @@ case \"$_anv_root\" in\n  \
   */.anvil/worktrees/*) _anv_root=\"${{_anv_root%%/.anvil/worktrees/*}}\" ;;\n\
 esac\n\
 if [ -n \"$_anv_sha\" ]; then\n  \
-  {bin} --workspace \"$_anv_root\" intent record-commit --sha \"$_anv_sha\" --branch \"$_anv_branch\" --subject \"$_anv_subj\" >/dev/null 2>&1 || true\n\
+  {bin} --workspace \"$_anv_root\" review enqueue --sha \"$_anv_sha\" --branch \"$_anv_branch\" --subject \"$_anv_subj\" >/dev/null 2>&1 || true\n\
 fi\n\
 {MARKER_END}"
     );

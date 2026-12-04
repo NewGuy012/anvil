@@ -4,7 +4,9 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 
-use anvil_git::{default_base_ref, git_ls_files};
+use anvil_git::{
+    diff_changed_line_ranges, git_ls_files, parse_unified_diff, resolve_merge_base_target,
+};
 use tree_sitter::{Node, Parser};
 
 use crate::error::{Result, VerifyError};
@@ -125,25 +127,8 @@ fn collect_diff_line_ranges(
     {
         return Err(VerifyError::Command(format!("invalid base_ref `{r}`")));
     }
-    let resolved_base = match base_ref {
-        Some(r) => Some(r.to_string()),
-        None => default_base_ref(repo_root)?,
-    };
 
-    let diff_target = if let Some(ref base) = resolved_base {
-        let mb = Command::new("git")
-            .args(["merge-base", base, "HEAD"])
-            .current_dir(repo_root)
-            .output()?;
-        if mb.status.success() {
-            String::from_utf8_lossy(&mb.stdout).trim().to_string()
-        } else {
-            "HEAD".to_string()
-        }
-    } else {
-        "HEAD".to_string()
-    };
-
+    let diff_target = resolve_merge_base_target(repo_root, base_ref)?;
     let mut ranges: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
 
     if !diff_target.is_empty() {
@@ -152,7 +137,12 @@ fn collect_diff_line_ranges(
             .current_dir(repo_root)
             .output()?;
         if diff_out.status.success() {
-            parse_unified_diff_ranges(&String::from_utf8_lossy(&diff_out.stdout), &mut ranges);
+            let parsed = parse_unified_diff(&String::from_utf8_lossy(&diff_out.stdout));
+            for (path, file_ranges) in diff_changed_line_ranges(&parsed) {
+                if path.ends_with(".rs") {
+                    ranges.insert(path, file_ranges);
+                }
+            }
         }
     }
 
@@ -163,34 +153,6 @@ fn collect_diff_line_ranges(
     }
 
     Ok(ranges)
-}
-
-fn parse_unified_diff_ranges(diff_text: &str, out: &mut BTreeMap<String, Vec<(usize, usize)>>) {
-    let mut current_file: Option<String> = None;
-    for line in diff_text.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            let clean = rest.trim();
-            current_file = clean.ends_with(".rs").then(|| clean.to_string());
-            continue;
-        }
-        if line.starts_with("+++ /dev/null") {
-            current_file = None;
-            continue;
-        }
-        if let (Some(file), Some(rest)) = (&current_file, line.strip_prefix("@@ "))
-            && let Some(plus_idx) = rest.find('+')
-        {
-            let range_part = rest[plus_idx + 1..].split(' ').next().unwrap_or("");
-            let (start_str, count_str) = range_part.split_once(',').unwrap_or((range_part, "1"));
-            if let (Ok(start), Ok(count)) = (start_str.parse::<usize>(), count_str.parse::<usize>())
-                && count > 0
-            {
-                out.entry(file.clone())
-                    .or_default()
-                    .push((start, start + count - 1));
-            }
-        }
-    }
 }
 
 fn visit_ast<'a, R>(root: Node<'a>, mut f: impl FnMut(Node<'a>) -> ControlFlow<R>) -> Option<R> {

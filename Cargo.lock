@@ -118,6 +118,7 @@ name = "anvil-git"
 version = "0.1.0"
 dependencies = [
  "anvil-intent",
+ "blake3",
  "chrono",
  "globset",
  "serde",

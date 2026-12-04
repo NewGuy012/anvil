@@ -3,9 +3,11 @@ use std::path::Path;
 use std::process::Command;
 
 use anvil_git::{
-    GitError, GuardDecision, GuardExecOutcome, audit_worktree_leases, check_git_command,
-    execute_git_guard, hooks_install, hooks_uninstall, issue_override_token, leased_write,
-    worktree_close, worktree_exec, worktree_list, worktree_open, worktree_prune,
+    DiffHunk, GitError, GuardDecision, GuardExecOutcome, apply_line_patch, audit_worktree_leases,
+    check_git_command, compute_commit_diff, compute_lines_blake3, compute_merge_base_diff,
+    diff_changed_line_ranges, execute_git_guard, hooks_install, hooks_uninstall,
+    issue_override_token, leased_write, read_lines_slice, worktree_close, worktree_exec,
+    worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{CreateTaskInput, IntentStore, TaskMode, TaskTier};
 use tempfile::TempDir;
@@ -233,4 +235,117 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
     )
     .expect("check cross-dir token");
     assert!(matches!(cross_dir, GuardDecision::Block(_)));
+}
+
+#[test]
+fn unified_diff_merge_base_hunk_hash_and_lease_checked_patch_application() {
+    let repo = init_test_repo();
+    let root = repo.path();
+    let store = IntentStore::open(root).expect("open store");
+
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("PATCH-1".to_string()),
+            title: "Test diff and patch helpers".to_string(),
+            description: "Merge-base diff and safe patching".to_string(),
+            tier: Some(TaskTier::Standard),
+            mode: Some(TaskMode::Implement),
+            acceptance_criteria: vec![],
+            owned_paths: vec!["crates/alpha/**".to_string()],
+        })
+        .unwrap();
+
+    // Advance `main` with a commit on beta so merge-base differs from tip of `main`.
+    run_git(root, &["checkout", "-b", "feat-patch"]);
+    fs::write(
+        root.join("crates/alpha/src/lib.rs"),
+        "pub fn alpha() -> i32 {\n    let x = 1;\n    x + 1\n}\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "crates/alpha/src/lib.rs"]);
+    run_git(root, &["commit", "-m", "feat alpha"]);
+    let feat_sha = anvil_git::current_head_sha(root).unwrap();
+
+    run_git(root, &["checkout", "main"]);
+    fs::write(root.join("crates/beta/src/lib.rs"), "pub fn beta() -> i32 { 99 }\n").unwrap();
+    run_git(root, &["add", "crates/beta/src/lib.rs"]);
+    run_git(root, &["commit", "-m", "advance main"]);
+
+    run_git(root, &["checkout", "feat-patch"]);
+    let mb_files = compute_merge_base_diff(root, Some("main"), false, 2).expect("merge base diff");
+    assert_eq!(mb_files.len(), 1);
+    assert_eq!(mb_files[0].path, "crates/alpha/src/lib.rs");
+    let ranges = diff_changed_line_ranges(&mb_files);
+    assert!(ranges.contains_key("crates/alpha/src/lib.rs"));
+    let _: &[DiffHunk] = &mb_files[0].hunks;
+
+    let commit_files = compute_commit_diff(root, &feat_sha, 2).expect("commit diff");
+    assert_eq!(commit_files.len(), 1);
+    assert_eq!(commit_files[0].path, "crates/alpha/src/lib.rs");
+
+    // Open worktree lease and test hunk digest + patch application.
+    let lease = worktree_open(
+        root,
+        &task.id,
+        None,
+        vec!["crates/alpha/**".to_string()],
+        None,
+    )
+    .unwrap();
+
+    let snippet = read_lines_slice(&lease.worktree_path, "crates/alpha/src/lib.rs", 2, Some(3), 1)
+        .unwrap()
+        .expect("snippet exists");
+    assert_eq!(snippet.start_line, 1);
+    assert_eq!(snippet.end_line, 4);
+    assert!(read_lines_slice(&lease.worktree_path, "../escape", 1, None, 0).is_err());
+
+    let digest = compute_lines_blake3(&lease.worktree_path, "crates/alpha/src/lib.rs", 2, Some(3))
+        .unwrap()
+        .expect("digest");
+
+    // Stale hash fails with PatchConflict.
+    let conflict = apply_line_patch(
+        root,
+        Some(&task.id),
+        "crates/alpha/src/lib.rs",
+        2,
+        Some(3),
+        Some("wrong-hash"),
+        "    42",
+    )
+    .expect_err("wrong hunk hash must conflict");
+    assert!(matches!(conflict, GitError::PatchConflict(_)));
+
+    // Unleased file fails with PathLeaseViolation.
+    let lease_err = apply_line_patch(
+        root,
+        Some(&task.id),
+        "crates/beta/src/lib.rs",
+        1,
+        Some(1),
+        None,
+        "pub fn nope() {}",
+    )
+    .expect_err("unleased path must fail");
+    assert!(matches!(lease_err, GitError::PathLeaseViolation { .. }));
+
+    // Valid hash and leased path applies patch cleanly.
+    apply_line_patch(
+        root,
+        Some(&task.id),
+        "crates/alpha/src/lib.rs",
+        2,
+        Some(3),
+        Some(&digest),
+        "    let x = 10;\n    x * 2",
+    )
+    .expect("apply patch cleanly");
+    let updated = fs::read_to_string(lease.worktree_path.join("crates/alpha/src/lib.rs")).unwrap();
+    assert!(updated.contains("let x = 10;\n    x * 2"));
+
+    // Installed post-commit hook dispatches `review enqueue`.
+    hooks_install(root, None, false).unwrap();
+    let post_commit = fs::read_to_string(root.join(".git/hooks/post-commit")).unwrap();
+    assert!(post_commit.contains("review enqueue"));
 }

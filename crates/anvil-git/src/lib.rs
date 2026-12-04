@@ -1,11 +1,17 @@
 //! Worktree cockpit, path leases, and destructive Git guard proxy for `anvil`.
 
+pub mod diff;
 pub mod error;
 pub mod git_ops;
 pub mod guard;
 pub mod hooks;
 pub mod worktree;
 
+pub use diff::{
+    DiffHunk, FileDiff, LineSnippet, apply_line_patch, compute_commit_diff, compute_lines_blake3,
+    compute_merge_base_diff, diff_changed_line_ranges, parse_unified_diff, read_lines_slice,
+    resolve_merge_base_target,
+};
 pub use error::{GitError, Result};
 pub use git_ops::{
     DiffSummary, GitStatusSnapshot, compute_diff, current_head_sha, default_base_ref,

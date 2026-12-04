@@ -33,6 +33,9 @@ pub enum GitError {
         path: String,
         owned_paths: Vec<String>,
     },
+
+    #[error("patch conflict: {0}")]
+    PatchConflict(String),
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;

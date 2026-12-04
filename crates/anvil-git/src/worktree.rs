@@ -379,7 +379,7 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet> {
     Ok(builder.build()?)
 }
 
-fn normalize_rel_path(worktree_root: &Path, candidate: &Path) -> Result<PathBuf> {
+pub(crate) fn normalize_rel_path(worktree_root: &Path, candidate: &Path) -> Result<PathBuf> {
     let raw_rel = if candidate.is_absolute() {
         let canon_root = fs::canonicalize(worktree_root)?;
         let candidate_clean = lexical_clean(candidate);

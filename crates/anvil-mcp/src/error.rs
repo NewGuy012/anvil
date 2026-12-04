@@ -1,7 +1,6 @@
-use rmcp::ErrorData;
 use thiserror::Error;
 
-/// Typed errors returned by `anvil-mcp` server handlers and transport runner.
+/// Typed errors returned by `anvil-mcp` server handlers and stdio JSON-RPC transport.
 #[derive(Debug, Error)]
 pub enum McpServerError {
     #[error("intent error: {0}")]
@@ -22,24 +21,22 @@ pub enum McpServerError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("blocking task join error: {0}")]
-    Join(#[from] tokio::task::JoinError),
-
-    #[error("MCP transport error: {0}")]
-    Transport(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
-impl From<McpServerError> for ErrorData {
-    fn from(err: McpServerError) -> Self {
-        match err {
-            McpServerError::Intent(
+impl McpServerError {
+    /// Maps typed crate errors into JSON-RPC 2.0 `(code, message)` pairs (`-32602` invalid params vs `-32603` internal).
+    pub fn rpc_code(&self) -> i64 {
+        match self {
+            Self::Intent(
                 anvil_intent::IntentError::InvalidInput(_)
                 | anvil_intent::IntentError::TaskNotFound(_)
                 | anvil_intent::IntentError::FindingNotFound(_)
                 | anvil_intent::IntentError::ReviewJobNotFound(_)
                 | anvil_intent::IntentError::LearningNotFound(_),
             )
-            | McpServerError::Git(
+            | Self::Git(
                 anvil_git::GitError::InvalidPath(_, _)
                 | anvil_git::GitError::WorktreeNotFound(_)
                 | anvil_git::GitError::WorktreeExists(_)
@@ -47,19 +44,18 @@ impl From<McpServerError> for ErrorData {
                 | anvil_git::GitError::PatchConflict(_)
                 | anvil_git::GitError::Intent(_),
             )
-            | McpServerError::Ctx(
-                anvil_ctx::CtxError::InvalidInput(_) | anvil_ctx::CtxError::Intent(_),
-            )
-            | McpServerError::Verify(
+            | Self::Ctx(anvil_ctx::CtxError::InvalidInput(_) | anvil_ctx::CtxError::Intent(_))
+            | Self::Verify(
                 anvil_verify::VerifyError::Intent(_) | anvil_verify::VerifyError::Command(_),
             )
-            | McpServerError::Review(
+            | Self::Review(
                 anvil_review::ReviewError::InvalidInput(_)
                 | anvil_review::ReviewError::Intent(_)
                 | anvil_review::ReviewError::Git(_)
                 | anvil_review::ReviewError::Ctx(_),
-            ) => ErrorData::invalid_params(err.to_string(), None),
-            other => ErrorData::internal_error(other.to_string(), None),
+            )
+            | Self::Json(_) => -32602,
+            _ => -32603,
         }
     }
 }

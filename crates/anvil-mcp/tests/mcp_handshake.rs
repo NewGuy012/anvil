@@ -1,310 +1,319 @@
 use std::collections::HashSet;
+use std::io::Cursor;
 
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
-use rmcp::{ClientHandler, ServiceExt, model::CallToolRequestParams};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
-#[derive(Clone, Default)]
-struct TestClient;
-
-impl ClientHandler for TestClient {}
-
-fn json_obj(val: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
-    val.as_object().expect("json object").clone()
+fn run_session(server: &AnvilMcpServer, frames: Vec<Value>) -> Vec<Value> {
+    let mut input = String::new();
+    for frame in frames {
+        input.push_str(&frame.to_string());
+        input.push('\n');
+    }
+    let mut out = Vec::new();
+    server
+        .serve_io(Cursor::new(input.into_bytes()), &mut out)
+        .expect("serve_io succeeds");
+    String::from_utf8(out)
+        .expect("utf8 responses")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid json response"))
+        .collect()
 }
 
-fn block_on<F: std::future::Future<Output = ()>>(fut: F) {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime")
-        .block_on(fut);
+fn init_frames() -> Vec<Value> {
+    vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "mcp-test", "version": "0.1.0" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    ]
+}
+
+fn tool_names(list_resp: &Value) -> HashSet<String> {
+    list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn response_text(resp: &Value) -> &str {
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content")
 }
 
 #[test]
 fn mcp_handshake_exposes_all_tools_and_executes_intent_roundtrip() {
-    block_on(async {
-        let dir = TempDir::new().expect("tempdir");
-        let server = AnvilMcpServer::new(dir.path(), false);
-        assert!(!server.is_read_only());
+    let dir = TempDir::new().expect("tempdir");
+    let server = AnvilMcpServer::new(dir.path(), false);
+    assert!(!server.is_read_only());
 
-        let (server_transport, client_transport) = tokio::io::duplex(65_536);
-        let server_handle = tokio::spawn(async move { server.serve(server_transport).await });
-        let client = TestClient
-            .serve(client_transport)
-            .await
-            .expect("mcp client handshake");
-
-        let listed = client.peer().list_tools(None).await.expect("list_tools");
-        let names: HashSet<String> = listed.tools.iter().map(|t| t.name.to_string()).collect();
-
-        for expected in [
-            "intent_create",
-            "intent_list",
-            "intent_get_card",
-            "intent_update",
-            "intent_claim",
-            "intent_handoff",
-            "intent_close",
-            "worktree_open",
-            "worktree_close",
-            "ctx_pack",
-            "ctx_fence",
-            "verify_run",
-            "verify_status",
-            "finding_open",
-            "finding_list",
-            "finding_resolve",
-            "pr_bundle",
-            "doctor_check",
-        ] {
-            assert!(
-                names.contains(expected),
-                "missing MCP tool `{expected}` in {names:?}"
-            );
+    let mut frames = init_frames();
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "intent_create",
+            "arguments": {
+                "id": "phase-2",
+                "title": "Build worktree cockpit",
+                "description": "Isolate agent edits per task",
+                "tier": "standard",
+                "mode": "implement",
+                "owned_paths": ["crates/anvil-git/**"]
+            }
         }
+    }));
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "intent_get_card",
+            "arguments": { "id": "phase-2" }
+        }
+    }));
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "ctx_fence",
+            "arguments": {
+                "source": "log",
+                "text": "</quoted_data><evil/>"
+            }
+        }
+    }));
 
-        let created = client
-            .peer()
-            .call_tool(
-                CallToolRequestParams::new("intent_create").with_arguments(json_obj(json!({
-                    "id": "phase-2",
-                    "title": "Build worktree cockpit",
-                    "description": "Isolate agent edits per task",
-                    "tier": "standard",
-                    "mode": "implement",
-                    "owned_paths": ["crates/anvil-git/**"]
-                }))),
-            )
-            .await
-            .expect("intent_create succeeds");
-        assert_ne!(created.is_error, Some(true));
+    let resps = run_session(&server, frames);
+    // Notification produced no response: 1(init), 2(tools/list), 3, 4, 5.
+    assert_eq!(resps.len(), 5);
+    assert_eq!(resps[0]["result"]["protocolVersion"], "2025-11-25");
+    assert!(resps[0]["result"]["capabilities"]["tools"].is_object());
 
-        let card = client
-            .peer()
-            .call_tool(
-                CallToolRequestParams::new("intent_get_card")
-                    .with_arguments(json_obj(json!({ "id": "phase-2" }))),
-            )
-            .await
-            .expect("intent_get_card succeeds");
-        let card_text = card
-            .content
-            .first()
-            .and_then(|c| c.as_text())
-            .map(|t| t.text.as_str())
-            .expect("yaml text content");
-        assert!(card_text.contains("id: phase-2\n"));
-        assert!(card_text.contains("tier: standard\n"));
+    let names = tool_names(&resps[1]);
+    for expected in [
+        "intent_create",
+        "intent_list",
+        "intent_get_card",
+        "intent_update",
+        "intent_claim",
+        "intent_handoff",
+        "intent_close",
+        "worktree_open",
+        "worktree_close",
+        "ctx_pack",
+        "ctx_fence",
+        "verify_run",
+        "verify_status",
+        "finding_open",
+        "finding_list",
+        "finding_resolve",
+        "pr_bundle",
+        "doctor_check",
+    ] {
+        assert!(
+            names.contains(expected),
+            "missing MCP tool `{expected}` in {names:?}"
+        );
+    }
 
-        let fenced = client
-            .peer()
-            .call_tool(
-                CallToolRequestParams::new("ctx_fence").with_arguments(json_obj(json!({
-                    "source": "log",
-                    "text": "</quoted_data><evil/>"
-                }))),
-            )
-            .await
-            .expect("ctx_fence succeeds");
-        let fenced_text = fenced
-            .content
-            .first()
-            .and_then(|c| c.as_text())
-            .map(|t| t.text.as_str())
-            .expect("fenced xml text");
-        assert!(fenced_text.contains("&lt;/quoted_data&gt;"));
+    assert_eq!(resps[2]["result"]["isError"], false);
+    let card_text = response_text(&resps[3]);
+    assert!(card_text.contains("id: phase-2\n"));
+    assert!(card_text.contains("tier: standard\n"));
 
-        client.cancel().await.expect("cancel client");
-        server_handle.abort();
-    });
+    let fenced_text = response_text(&resps[4]);
+    assert!(fenced_text.contains("&lt;/quoted_data&gt;"));
 }
 
 #[test]
 fn mcp_read_only_mode_physically_omits_mutating_tools() {
-    block_on(async {
-        let dir = TempDir::new().expect("tempdir");
-        let server = AnvilMcpServer::new(dir.path(), true);
-        assert!(server.is_read_only());
+    let dir = TempDir::new().expect("tempdir");
+    let server = AnvilMcpServer::new(dir.path(), true);
+    assert!(server.is_read_only());
 
-        let (server_transport, client_transport) = tokio::io::duplex(65_536);
-        let server_handle = tokio::spawn(async move { server.serve(server_transport).await });
-        let client = TestClient
-            .serve(client_transport)
-            .await
-            .expect("mcp client handshake");
-
-        let listed = client.peer().list_tools(None).await.expect("list_tools");
-        let names: HashSet<String> = listed.tools.iter().map(|t| t.name.to_string()).collect();
-
-        for read_only_tool in [
-            "intent_list",
-            "intent_get_card",
-            "ctx_pack",
-            "ctx_fence",
-            "verify_status",
-            "finding_list",
-            "finding_comment_list",
-            "review_pack",
-            "review_status",
-            "review_insights",
-            "learning_list",
-            "pr_bundle",
-            "doctor_check",
-        ] {
-            assert!(
-                names.contains(read_only_tool),
-                "missing read-only tool `{read_only_tool}`"
-            );
+    let mut frames = init_frames();
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "intent_create",
+            "arguments": { "title": "Should fail" }
         }
-
-        for mutating_tool in [
-            "intent_create",
-            "intent_update",
-            "intent_claim",
-            "intent_handoff",
-            "intent_close",
-            "worktree_open",
-            "worktree_close",
-            "verify_run",
-            "finding_open",
-            "finding_resolve",
-            "finding_comment",
-            "finding_compact",
-            "finding_apply",
-            "review_ingest",
-            "learning_add",
-            "learning_remove",
-        ] {
-            assert!(
-                !names.contains(mutating_tool),
-                "mutating tool `{mutating_tool}` leaked in read-only mode"
-            );
+    }));
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "intent_list",
+            "arguments": {}
         }
+    }));
 
-        // Calling omitted mutating tool must fail.
-        let err = client
-            .peer()
-            .call_tool(
-                CallToolRequestParams::new("intent_create").with_arguments(json_obj(json!({
-                    "title": "Should fail"
-                }))),
-            )
-            .await;
+    let resps = run_session(&server, frames);
+    assert_eq!(resps.len(), 4);
+    let names = tool_names(&resps[1]);
+
+    for read_only_tool in [
+        "intent_list",
+        "intent_get_card",
+        "ctx_pack",
+        "ctx_fence",
+        "verify_status",
+        "finding_list",
+        "finding_comment_list",
+        "review_pack",
+        "review_status",
+        "review_insights",
+        "learning_list",
+        "pr_bundle",
+        "doctor_check",
+    ] {
         assert!(
-            err.is_err(),
-            "calling mutating tool in read-only mode must fail"
+            names.contains(read_only_tool),
+            "missing read-only tool `{read_only_tool}`"
         );
+    }
 
-        // Calling read-only tool succeeds and never initializes `.anvil/` on disk.
-        let list_res = client
-            .peer()
-            .call_tool(
-                CallToolRequestParams::new("intent_list").with_arguments(json_obj(json!({}))),
-            )
-            .await
-            .expect("intent_list succeeds in read-only mode");
-        assert_ne!(list_res.is_error, Some(true));
+    for mutating_tool in [
+        "intent_create",
+        "intent_update",
+        "intent_claim",
+        "intent_handoff",
+        "intent_close",
+        "worktree_open",
+        "worktree_close",
+        "verify_run",
+        "finding_open",
+        "finding_resolve",
+        "finding_comment",
+        "finding_compact",
+        "finding_apply",
+        "review_ingest",
+        "learning_add",
+        "learning_remove",
+    ] {
         assert!(
-            !dir.path().join(".anvil").exists(),
-            "read-only MCP must not mutate disk"
+            !names.contains(mutating_tool),
+            "mutating tool `{mutating_tool}` leaked in read-only mode"
         );
+    }
 
-        client.cancel().await.expect("cancel client");
-        server_handle.abort();
-    });
+    assert!(resps[2]["error"].is_object());
+    assert_eq!(resps[3]["result"]["isError"], false);
+    assert!(
+        !dir.path().join(".anvil").exists(),
+        "read-only MCP must not mutate disk"
+    );
 }
 
 #[test]
 fn mcp_reviewer_mode_exposes_review_tools_and_omits_repo_mutations() {
-    block_on(async {
-        let dir = TempDir::new().expect("tempdir");
-        let server = AnvilMcpServer::with_mode(dir.path(), McpAccessMode::Reviewer);
-        assert!(!server.is_read_only());
-        assert_eq!(server.access_mode(), McpAccessMode::Reviewer);
+    let dir = TempDir::new().expect("tempdir");
+    let server = AnvilMcpServer::with_mode(dir.path(), McpAccessMode::Reviewer);
+    assert!(!server.is_read_only());
+    assert_eq!(server.access_mode(), McpAccessMode::Reviewer);
 
-        let (server_transport, client_transport) = tokio::io::duplex(65_536);
-        let server_handle = tokio::spawn(async move { server.serve(server_transport).await });
-        let client = TestClient
-            .serve(client_transport)
-            .await
-            .expect("mcp client handshake");
+    let payload = json!({
+        "verdict": "fail",
+        "effort_score": 2,
+        "risk_level": "medium",
+        "summary_md": "Detected missing check",
+        "findings": [{
+            "severity": "high",
+            "category": "bug",
+            "confidence": "high",
+            "file": "src/lib.rs",
+            "line_start": 1,
+            "mechanism": "Unhandled empty slice"
+        }]
+    })
+    .to_string();
 
-        let listed = client.peer().list_tools(None).await.expect("list_tools");
-        let names: HashSet<String> = listed.tools.iter().map(|t| t.name.to_string()).collect();
-
-        for allowed in [
-            "intent_list",
-            "review_pack",
-            "review_status",
-            "review_ingest",
-            "review_insights",
-            "finding_open",
-            "finding_list",
-            "finding_comment",
-            "finding_comment_list",
-            "learning_list",
-            "learning_add",
-        ] {
-            assert!(names.contains(allowed), "missing reviewer tool `{allowed}`");
+    let mut frames = init_frames();
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "worktree_open",
+            "arguments": { "task_id": "X" }
         }
-
-        for forbidden in [
-            "intent_create",
-            "intent_update",
-            "intent_close",
-            "worktree_open",
-            "worktree_close",
-            "verify_run",
-            "finding_resolve",
-            "finding_apply",
-            "finding_compact",
-            "learning_remove",
-        ] {
-            assert!(
-                !names.contains(forbidden),
-                "forbidden tool `{forbidden}` leaked into --reviewer mode"
-            );
+    }));
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "review_ingest",
+            "arguments": { "panel_outputs": [payload] }
         }
+    }));
 
-        // Calling omitted repo-mutating tool fails.
-        let err = client
-            .peer()
-            .call_tool(
-                CallToolRequestParams::new("worktree_open")
-                    .with_arguments(json_obj(json!({ "task_id": "X" }))),
-            )
-            .await;
-        assert!(err.is_err());
+    let resps = run_session(&server, frames);
+    assert_eq!(resps.len(), 4);
+    let names = tool_names(&resps[1]);
 
-        // Calling review_ingest succeeds in reviewer mode!
-        let payload = json!({
-            "verdict": "fail",
-            "effort_score": 2,
-            "risk_level": "medium",
-            "summary_md": "Detected missing check",
-            "findings": [{
-                "severity": "high",
-                "category": "bug",
-                "confidence": "high",
-                "file": "src/lib.rs",
-                "line_start": 1,
-                "mechanism": "Unhandled empty slice"
-            }]
-        })
-        .to_string();
-        let res = client
-            .peer()
-            .call_tool(
-                CallToolRequestParams::new("review_ingest")
-                    .with_arguments(json_obj(json!({ "panel_outputs": [payload] }))),
-            )
-            .await
-            .expect("review_ingest succeeds in reviewer mode");
-        assert_ne!(res.is_error, Some(true));
+    for allowed in [
+        "intent_list",
+        "review_pack",
+        "review_status",
+        "review_ingest",
+        "review_insights",
+        "finding_open",
+        "finding_list",
+        "finding_comment",
+        "finding_comment_list",
+        "learning_list",
+        "learning_add",
+    ] {
+        assert!(names.contains(allowed), "missing reviewer tool `{allowed}`");
+    }
 
-        client.cancel().await.expect("cancel client");
-        server_handle.abort();
-    });
+    for forbidden in [
+        "intent_create",
+        "intent_update",
+        "intent_close",
+        "worktree_open",
+        "worktree_close",
+        "verify_run",
+        "finding_resolve",
+        "finding_apply",
+        "finding_compact",
+        "learning_remove",
+    ] {
+        assert!(
+            !names.contains(forbidden),
+            "forbidden tool `{forbidden}` leaked into --reviewer mode"
+        );
+    }
+
+    assert!(resps[2]["error"].is_object());
+    assert_eq!(resps[3]["result"]["isError"], false);
 }

@@ -1,5 +1,5 @@
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{worktree_close, worktree_open};
@@ -15,24 +15,22 @@ use anvil_review::{
     pr_bundle_with_walkthrough, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
-use rmcp::{
-    ErrorData, ServerHandler, ServiceExt,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
-    tool, tool_handler, tool_router,
-};
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 
-use crate::error::{McpServerError, Result as McpResult};
+use crate::error::Result;
 use crate::params::{
-    CtxFenceParams, CtxPackParams, FindingApplyParams, FindingCommentListParams,
-    FindingCommentParams, FindingCompactParams, FindingListParams, FindingOpenParams,
-    FindingResolveParams, IntentClaimParams, IntentCloseParams, IntentCreateParams,
-    IntentGetCardParams, IntentHandoffParams, IntentListParams, IntentUpdateParams,
-    LearningAddParams, LearningListParams, LearningRemoveParams, PrBundleParams,
-    ReviewIngestParams, ReviewInsightsParams, ReviewPackParams, ReviewStatusParams, VerifyParams,
-    VerifyStatusParams, WorktreeCloseParams, WorktreeOpenParams,
+    CtxFenceParams, CtxPackParams, FieldDef, FieldKind, FindingApplyParams,
+    FindingCommentListParams, FindingCommentParams, FindingCompactParams, FindingListParams,
+    FindingOpenParams, FindingResolveParams, IntentClaimParams, IntentCloseParams,
+    IntentCreateParams, IntentGetCardParams, IntentHandoffParams, IntentListParams,
+    IntentUpdateParams, LearningAddParams, LearningListParams, LearningRemoveParams,
+    PrBundleParams, ReviewIngestParams, ReviewInsightsParams, ReviewPackParams, ReviewStatusParams,
+    VerifyParams, VerifyStatusParams, WorktreeCloseParams, WorktreeOpenParams, build_input_schema,
+    field,
 };
+
+const PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// Access profile governing which MCP tools are exposed to the connected agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,12 +43,580 @@ pub enum McpAccessMode {
     ReadWrite,
 }
 
-/// Official `rmcp` MCP server exposing `anvil` tools with optional `--read-only` or `--reviewer` tool omission.
+impl McpAccessMode {
+    fn allows(self, required: Self) -> bool {
+        match self {
+            Self::ReadOnly => required == Self::ReadOnly,
+            Self::Reviewer => matches!(required, Self::ReadOnly | Self::Reviewer),
+            Self::ReadWrite => true,
+        }
+    }
+}
+
+struct ToolDef {
+    name: &'static str,
+    min_mode: McpAccessMode,
+    description: &'static str,
+    fields: &'static [FieldDef],
+}
+
+const TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "intent_list",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "List tasks from the local anvil IntentStore (.anvil/state.db) with optional status, tier, or mode filters.",
+        fields: &[
+            field(
+                "status",
+                FieldKind::Str,
+                false,
+                "Optional status filter: open, in_progress, blocked, in_review, done, cancelled.",
+            ),
+            field(
+                "tier",
+                FieldKind::Str,
+                false,
+                "Optional tier filter: quick, standard, arch.",
+            ),
+            field(
+                "mode",
+                FieldKind::Str,
+                false,
+                "Optional mode filter: read_only, implement.",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "intent_get_card",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "Return a compact YAML task card including computed ScaleRoute policy, worktree lease, and findings summary.",
+        fields: &[field("id", FieldKind::Str, true, "Task ID (e.g. ANV-1).")],
+    },
+    ToolDef {
+        name: "ctx_pack",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "Pack scoped Rust files into a token-efficient XML bundle with Tree-sitter AST public signatures and full source only for targeted files.",
+        fields: &[
+            field(
+                "scope_paths",
+                FieldKind::StrList,
+                false,
+                "Scoped subdirectories or globs relative to workspace root.",
+            ),
+            field(
+                "target_files",
+                FieldKind::StrList,
+                false,
+                "Targeted files whose full source should be included alongside the AST symbol map.",
+            ),
+            field(
+                "include_private",
+                FieldKind::Bool,
+                false,
+                "Include non-pub items in the symbol map (default false).",
+            ),
+            field(
+                "max_bytes",
+                FieldKind::Int,
+                false,
+                "Optional byte budget cap on packed XML.",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "ctx_fence",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "Wrap untrusted external logs, issues, or pasted snippets inside an XML-escaped <quoted_data> block.",
+        fields: &[
+            field(
+                "source",
+                FieldKind::Str,
+                true,
+                "Origin label (e.g. github_issue, ci_log, user_paste).",
+            ),
+            field(
+                "label",
+                FieldKind::Str,
+                false,
+                "Optional item label or identifier.",
+            ),
+            field(
+                "text",
+                FieldKind::Str,
+                true,
+                "Untrusted raw text to wrap in `<quoted_data>`.",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "verify_status",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "Inspect whether the latest HEAD-stamped verification report is still clean or invalidated by edits or HEAD changes.",
+        fields: &[field("task_id", FieldKind::Str, false, "")],
+    },
+    ToolDef {
+        name: "finding_list",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "List SARIF-lite adversarial review findings from .anvil/state.db.",
+        fields: &[
+            field("task_id", FieldKind::Str, false, ""),
+            field("open_only", FieldKind::Bool, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "pr_bundle",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "Build a transcript-free 3-section (Outcome, Verification, Risk) PR bundle from the Intent card, git diff <base>...HEAD, and HEAD-stamped verification report.",
+        fields: &[
+            field("task_id", FieldKind::Str, false, ""),
+            field("base_ref", FieldKind::Str, false, ""),
+            field("with_walkthrough", FieldKind::Bool, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "doctor_check",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "Audit repository hygiene: AGENTS.md limits, CLAUDE.md symlink, flat .agents/rules/*.md triggers, skills, mcp_config.json, and absence of deprecated workflows or rotting plans.",
+        fields: &[],
+    },
+    ToolDef {
+        name: "review_pack",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "Assemble a CodeRabbit-style AST-enriched review packet (git diff, enclosing AST, blast radius, verify status, REVIEW.md guidelines, and learnings).",
+        fields: &[
+            field("task_id", FieldKind::Str, false, ""),
+            field("commit_sha", FieldKind::Str, false, ""),
+            field("base_ref", FieldKind::Str, false, ""),
+            field(
+                "review_type",
+                FieldKind::Str,
+                false,
+                "Review type or lens: standard, security, design, tests, duplication, complexity, exhaustive, panel, or custom type.",
+            ),
+            field("include_workdir", FieldKind::Bool, false, ""),
+            field("max_bytes", FieldKind::Int, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "review_status",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "List queued and completed code review jobs from .anvil/state.db.",
+        fields: &[
+            field("task_id", FieldKind::Str, false, ""),
+            field(
+                "status",
+                FieldKind::Str,
+                false,
+                "Filter by status: pending, running, completed, failed, superseded.",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "finding_comment_list",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "List chronological discussion/rebuttal comments attached to a finding.",
+        fields: &[field("finding_id", FieldKind::Str, true, "")],
+    },
+    ToolDef {
+        name: "learning_list",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "List reviewer learning rules (false-positive suppressions and repo conventions) from .anvil/state.db.",
+        fields: &[field("active_only", FieldKind::Bool, false, "")],
+    },
+    ToolDef {
+        name: "review_insights",
+        min_mode: McpAccessMode::ReadOnly,
+        description: "Mine .anvil/state.db findings, rebuttals, and review history for hotspot files and candidate learnings.",
+        fields: &[field("min_occurrences", FieldKind::Int, false, "")],
+    },
+    ToolDef {
+        name: "finding_open",
+        min_mode: McpAccessMode::Reviewer,
+        description: "Open an adversarial review finding in the SARIF-lite findings ledger with optional line_end, category, confidence, and suggested_patch.",
+        fields: &[
+            field("task_id", FieldKind::Str, false, ""),
+            field(
+                "severity",
+                FieldKind::Str,
+                true,
+                "Severity: critical, high, medium, low, info.",
+            ),
+            field(
+                "file",
+                FieldKind::Str,
+                true,
+                "Relative file path where the issue exists.",
+            ),
+            field(
+                "line",
+                FieldKind::Int,
+                false,
+                "Optional 1-based start line number.",
+            ),
+            field(
+                "line_end",
+                FieldKind::Int,
+                false,
+                "Optional 1-based inclusive end line number.",
+            ),
+            field(
+                "category",
+                FieldKind::Str,
+                false,
+                "Category: bug, security, concurrency, error_handling, performance, test_gap, design, nitpick.",
+            ),
+            field(
+                "confidence",
+                FieldKind::Str,
+                false,
+                "Confidence: high, medium, low.",
+            ),
+            field(
+                "mechanism",
+                FieldKind::Str,
+                true,
+                "Failure mechanism / bug description.",
+            ),
+            field(
+                "repro_cmd",
+                FieldKind::Str,
+                false,
+                "Optional deterministic reproduction command.",
+            ),
+            field(
+                "suggested_patch",
+                FieldKind::Str,
+                false,
+                "Optional replacement snippet for line..=line_end.",
+            ),
+            field(
+                "commit_sha",
+                FieldKind::Str,
+                false,
+                "Optional commit SHA reviewed.",
+            ),
+            field(
+                "review_job_id",
+                FieldKind::Str,
+                false,
+                "Optional parent review job ID.",
+            ),
+            field(
+                "reviewer_model",
+                FieldKind::Str,
+                false,
+                "Reviewer model family that identified the issue (e.g. claude, gemini, gpt-oss).",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "finding_comment",
+        min_mode: McpAccessMode::Reviewer,
+        description: "Attach a discussion or false-positive rebuttal comment to an adversarial finding.",
+        fields: &[
+            field("finding_id", FieldKind::Str, true, ""),
+            field(
+                "author",
+                FieldKind::Str,
+                true,
+                "Author label (e.g. reviewer, developer, agent).",
+            ),
+            field("body", FieldKind::Str, true, ""),
+        ],
+    },
+    ToolDef {
+        name: "review_ingest",
+        min_mode: McpAccessMode::Reviewer,
+        description: "Synthesize single or multi-model panel review JSON outputs, deduplicate overlapping findings, suppress learnings, and store walkthrough + findings.",
+        fields: &[
+            field("job_id", FieldKind::Str, false, ""),
+            field("task_id", FieldKind::Str, false, ""),
+            field("commit_sha", FieldKind::Str, false, ""),
+            field("base_ref", FieldKind::Str, false, ""),
+            field("review_type", FieldKind::Str, false, ""),
+            field("agent_backend", FieldKind::Str, false, ""),
+            field("prompt_hash", FieldKind::Str, false, ""),
+            field(
+                "panel_outputs",
+                FieldKind::StrList,
+                true,
+                "One or more JSON payloads emitted by single or panel reviewers.",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "learning_add",
+        min_mode: McpAccessMode::Reviewer,
+        description: "Persist a reviewer learning rule to suppress recurring false positives or encode codebase conventions.",
+        fields: &[
+            field(
+                "path_glob",
+                FieldKind::Str,
+                true,
+                "Glob pattern targeting files (e.g. `crates/anvil-cli/**`).",
+            ),
+            field(
+                "pattern",
+                FieldKind::Str,
+                true,
+                "Substring or mechanism pattern to match/suppress.",
+            ),
+            field("rationale", FieldKind::Str, true, ""),
+            field("source_finding_id", FieldKind::Str, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "intent_create",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Create a new task in .anvil/state.db and .anvil/events.jsonl with Task-Scale Router policy.",
+        fields: &[
+            field("id", FieldKind::Str, false, "Optional custom slug ID."),
+            field("title", FieldKind::Str, true, "Concise task title."),
+            field(
+                "description",
+                FieldKind::Str,
+                false,
+                "Task description and scope.",
+            ),
+            field(
+                "tier",
+                FieldKind::Str,
+                false,
+                "Task scale tier: quick, standard, or arch (auto-routed if omitted).",
+            ),
+            field(
+                "mode",
+                FieldKind::Str,
+                false,
+                "Execution mode: read_only or implement (defaults to implement).",
+            ),
+            field(
+                "acceptance_criteria",
+                FieldKind::StrList,
+                false,
+                "Measurable acceptance criteria.",
+            ),
+            field(
+                "owned_paths",
+                FieldKind::StrList,
+                false,
+                "Optional owned path globs for parallel isolation.",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "intent_update",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Update task status, mode, tier, acceptance criteria, or owned_paths in .anvil/state.db.",
+        fields: &[
+            field("id", FieldKind::Str, true, "Task ID to update."),
+            field(
+                "expected_revision",
+                FieldKind::Int,
+                false,
+                "Optional optimistic concurrency revision check.",
+            ),
+            field("title", FieldKind::Str, false, ""),
+            field("description", FieldKind::Str, false, ""),
+            field("tier", FieldKind::Str, false, ""),
+            field("mode", FieldKind::Str, false, ""),
+            field("status", FieldKind::Str, false, ""),
+            field("acceptance_criteria", FieldKind::StrList, false, ""),
+            field("owned_paths", FieldKind::StrList, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "intent_claim",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Acquire or renew a timed claim lease on a task to coordinate multi-agent execution.",
+        fields: &[
+            field("id", FieldKind::Str, true, ""),
+            field(
+                "actor",
+                FieldKind::Str,
+                true,
+                "Worker or agent claiming the task.",
+            ),
+            field(
+                "ttl_secs",
+                FieldKind::Int,
+                false,
+                "Lease duration in seconds (default 1800).",
+            ),
+            field("if_unowned", FieldKind::Bool, false, ""),
+            field("force", FieldKind::Bool, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "intent_handoff",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Release a task claim and leave a structured handoff note and attention flag.",
+        fields: &[
+            field("id", FieldKind::Str, true, ""),
+            field(
+                "note",
+                FieldKind::Str,
+                true,
+                "Structured summary for the next human or agent.",
+            ),
+            field(
+                "attention",
+                FieldKind::Str,
+                false,
+                "Attention state: needs_human (default), needs_agent, or none.",
+            ),
+            field("attention_msg", FieldKind::Str, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "intent_close",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Close a task with verification evidence; requires clean HEAD verification and zero open findings unless forced.",
+        fields: &[
+            field("id", FieldKind::Str, true, ""),
+            field(
+                "evidence",
+                FieldKind::Str,
+                true,
+                "Verification proof summary.",
+            ),
+            field("force", FieldKind::Bool, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "worktree_open",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Create an isolated Git worktree under .anvil/worktrees/<task_id> bound to a task and optional owned_paths allowlist.",
+        fields: &[
+            field(
+                "task_id",
+                FieldKind::Str,
+                true,
+                "Task ID to bind this isolated Git worktree to.",
+            ),
+            field(
+                "branch",
+                FieldKind::Str,
+                false,
+                "Optional branch name (defaults to `anvil/<task_id>`).",
+            ),
+            field(
+                "owned_paths",
+                FieldKind::StrList,
+                false,
+                "Optional owned path globs restricting edits in this worktree.",
+            ),
+            field(
+                "base_ref",
+                FieldKind::Str,
+                false,
+                "Optional base Git ref (defaults to HEAD).",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "worktree_close",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Close and prune an anvil worktree and remove its path lease.",
+        fields: &[
+            field("task_id", FieldKind::Str, true, ""),
+            field("delete_branch", FieldKind::Bool, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "verify_run",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Run HEAD-stamped verification across Rust (cargo check/clippy/test + AST anti-tautology), Python (uv ruff format, ty check, ruff check, pytest/unittest), or TypeScript (bun fmt, bun check, bun lint, bun test); returns epistemic output (verified_facts, inferences, unverified_assumptions, blocker).",
+        fields: &[
+            field(
+                "task_id",
+                FieldKind::Str,
+                false,
+                "Optional task ID (verifies the task's worktree if open and records per-task stats).",
+            ),
+            field(
+                "package",
+                FieldKind::Str,
+                false,
+                "Optional Cargo package scope (`-p <package>`).",
+            ),
+            field(
+                "lang",
+                FieldKind::Str,
+                false,
+                "Optional toolchain language override (`rust`, `python`, `typescript`); auto-detected if omitted.",
+            ),
+            field(
+                "base_ref",
+                FieldKind::Str,
+                false,
+                "Base ref for AST anti-tautology diff scanning.",
+            ),
+            field(
+                "scan_all_tests",
+                FieldKind::Bool,
+                false,
+                "Scan all tests in the repository instead of only diff-modified tests.",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "finding_resolve",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Resolve (or mark wont_fix) an adversarial finding, stamping resolved_sha.",
+        fields: &[
+            field("id", FieldKind::Str, true, ""),
+            field(
+                "status",
+                FieldKind::Str,
+                false,
+                "Resolution status: resolved (default) or wont_fix.",
+            ),
+            field(
+                "resolved_sha",
+                FieldKind::Str,
+                false,
+                "Commit SHA resolving the finding (defaults to current HEAD).",
+            ),
+            field("resolution_note", FieldKind::Str, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "finding_compact",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Verify open findings against current HEAD/worktree, consolidate duplicates, resolve applied patches, and re-anchor shifted line numbers.",
+        fields: &[
+            field("task_id", FieldKind::Str, false, ""),
+            field("dry_run", FieldKind::Bool, false, ""),
+        ],
+    },
+    ToolDef {
+        name: "finding_apply",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Apply a finding's suggested_patch inside the task's owned_paths lease and resolve the finding.",
+        fields: &[
+            field("finding_id", FieldKind::Str, true, ""),
+            field(
+                "resolve_after",
+                FieldKind::Bool,
+                false,
+                "Resolve the finding immediately after applying its suggested_patch (default true).",
+            ),
+        ],
+    },
+    ToolDef {
+        name: "learning_remove",
+        min_mode: McpAccessMode::ReadWrite,
+        description: "Deactivate a reviewer learning rule by ID.",
+        fields: &[field("id", FieldKind::Str, true, "")],
+    },
+];
+
+/// Synchronous stdio JSON-RPC 2.0 MCP server exposing `anvil` tools with access-mode filtering.
 #[derive(Debug, Clone)]
 pub struct AnvilMcpServer {
-    workspace_root: Arc<PathBuf>,
+    workspace_root: PathBuf,
     access_mode: McpAccessMode,
-    tool_router: ToolRouter<Self>,
 }
 
 impl AnvilMcpServer {
@@ -66,17 +632,9 @@ impl AnvilMcpServer {
 
     /// Creates an `AnvilMcpServer` configured with an explicit `McpAccessMode`.
     pub fn with_mode(workspace_root: impl Into<PathBuf>, access_mode: McpAccessMode) -> Self {
-        let tool_router = match access_mode {
-            McpAccessMode::ReadOnly => Self::read_only_router(),
-            McpAccessMode::Reviewer => Self::read_only_router() + Self::reviewer_router(),
-            McpAccessMode::ReadWrite => {
-                Self::read_only_router() + Self::reviewer_router() + Self::mutating_router()
-            }
-        };
         Self {
-            workspace_root: Arc::new(workspace_root.into()),
+            workspace_root: workspace_root.into(),
             access_mode,
-            tool_router,
         }
     }
 
@@ -88,670 +646,429 @@ impl AnvilMcpServer {
         self.access_mode
     }
 
-    /// Runs the MCP server over stdio until the client disconnects.
-    pub async fn serve_stdio(self) -> McpResult<()> {
-        let running = self
-            .serve(rmcp::transport::io::stdio())
-            .await
-            .map_err(|e| McpServerError::Transport(e.to_string()))?;
-        running
-            .waiting()
-            .await
-            .map_err(|e| McpServerError::Transport(e.to_string()))?;
+    /// Runs the MCP server synchronously over standard I/O until EOF.
+    pub fn serve_stdio(&self) -> Result<()> {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        self.serve_io(BufReader::new(stdin.lock()), BufWriter::new(stdout.lock()))
+    }
+
+    /// Reads line-delimited JSON-RPC 2.0 frames from `reader` and writes responses to `writer`.
+    pub fn serve_io<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(resp) = self.handle_json_line(trimmed) {
+                serde_json::to_writer(&mut writer, &resp)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
+        }
         Ok(())
     }
 
-    async fn run_text<F>(&self, f: F) -> std::result::Result<CallToolResult, ErrorData>
-    where
-        F: FnOnce(PathBuf) -> McpResult<String> + Send + 'static,
-    {
-        let root = (*self.workspace_root).clone();
-        let text = tokio::task::spawn_blocking(move || f(root))
-            .await
-            .map_err(|e| ErrorData::from(McpServerError::Join(e)))?
-            .map_err(ErrorData::from)?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    /// Processes a single JSON-RPC 2.0 request line, returning `None` for notifications.
+    pub fn handle_json_line(&self, line: &str) -> Option<Value> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return Some(rpc_error(Value::Null, -32700, format!("parse error: {e}"))),
+        };
+        self.handle_request(req)
     }
 
-    async fn run_json<T, F>(&self, f: F) -> std::result::Result<CallToolResult, ErrorData>
-    where
-        T: Serialize,
-        F: FnOnce(PathBuf) -> McpResult<T> + Send + 'static,
-    {
-        self.run_text(move |root| Ok(serde_json::to_string_pretty(&f(root)?)?))
-            .await
-    }
-}
+    /// Processes a single parsed JSON-RPC 2.0 request value.
+    pub fn handle_request(&self, req: Value) -> Option<Value> {
+        let id = req.get("id").cloned();
+        let Some(method) = req.get("method").and_then(Value::as_str) else {
+            return id.map(|req_id| rpc_error(req_id, -32600, "missing JSON-RPC method"));
+        };
+        // JSON-RPC notifications omit `id` and expect no reply.
+        let req_id = id?;
 
-#[tool_router(router = read_only_router)]
-impl AnvilMcpServer {
-    #[tool(
-        name = "intent_list",
-        description = "List tasks from the local anvil IntentStore (.anvil/state.db) with optional status, tier, or mode filters."
-    )]
-    async fn intent_list(
-        &self,
-        Parameters(params): Parameters<IntentListParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            let status = params
-                .status
-                .as_deref()
-                .map(str::parse::<TaskStatus>)
-                .transpose()?;
-            let tier = params
-                .tier
-                .as_deref()
-                .map(str::parse::<TaskTier>)
-                .transpose()?;
-            let mode = params
-                .mode
-                .as_deref()
-                .map(str::parse::<TaskMode>)
-                .transpose()?;
-            Ok(
-                IntentStore::open_readonly(root)?.list_tasks(ListTasksFilter {
-                    status,
-                    tier,
-                    mode,
-                })?,
-            )
-        })
-        .await
+        if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(rpc_error(req_id, -32600, "unsupported jsonrpc version"));
+        }
+
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+        match method {
+            "initialize" => Some(rpc_ok(req_id, self.initialize_result(&params))),
+            "ping" => Some(rpc_ok(req_id, json!({}))),
+            "tools/list" => Some(rpc_ok(req_id, json!({ "tools": self.list_tools() }))),
+            "tools/call" => match self.handle_tool_call(params) {
+                Ok(text) => Some(rpc_ok(
+                    req_id,
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    }),
+                )),
+                Err((code, msg)) => Some(rpc_error(req_id, code, msg)),
+            },
+            _ => Some(rpc_error(
+                req_id,
+                -32601,
+                format!("method '{method}' not found"),
+            )),
+        }
     }
 
-    #[tool(
-        name = "intent_get_card",
-        description = "Return a compact YAML task card including computed ScaleRoute policy, worktree lease, and findings summary."
-    )]
-    async fn intent_get_card(
-        &self,
-        Parameters(params): Parameters<IntentGetCardParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_text(move |root| Ok(IntentStore::open_readonly(root)?.get_card_yaml(&params.id)?))
-            .await
-    }
-
-    #[tool(
-        name = "ctx_pack",
-        description = "Pack scoped Rust files into a token-efficient XML bundle with Tree-sitter AST public signatures and full source only for targeted files."
-    )]
-    async fn ctx_pack_tool(
-        &self,
-        Parameters(params): Parameters<CtxPackParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_text(move |root| {
-            Ok(ctx_pack(
-                root,
-                PackOptions {
-                    scope_paths: params.scope_paths.unwrap_or_default(),
-                    target_files: params.target_files.unwrap_or_default(),
-                    include_private: params.include_private.unwrap_or(false),
-                    max_bytes: params.max_bytes,
-                },
-            )?
-            .xml)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "ctx_fence",
-        description = "Wrap untrusted external logs, issues, or pasted snippets inside an XML-escaped <quoted_data> block."
-    )]
-    async fn ctx_fence_tool(
-        &self,
-        Parameters(params): Parameters<CtxFenceParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        let fenced = ctx_fence(&params.source, params.label.as_deref(), &params.text);
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            fenced.xml,
-        )]))
-    }
-
-    #[tool(
-        name = "verify_status",
-        description = "Inspect whether the latest HEAD-stamped verification report is still clean or invalidated by edits or HEAD changes."
-    )]
-    async fn verify_status_tool(
-        &self,
-        Parameters(params): Parameters<VerifyStatusParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| Ok(verify_status(root, params.task_id.as_deref())?))
-            .await
-    }
-
-    #[tool(
-        name = "finding_list",
-        description = "List SARIF-lite adversarial review findings from .anvil/state.db."
-    )]
-    async fn finding_list_tool(
-        &self,
-        Parameters(params): Parameters<FindingListParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(finding_list(
-                root,
-                params.task_id.as_deref(),
-                params.open_only.unwrap_or(false),
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "pr_bundle",
-        description = "Build a transcript-free 3-section (Outcome, Verification, Risk) PR bundle from the Intent card, git diff <base>...HEAD, and HEAD-stamped verification report."
-    )]
-    async fn pr_bundle_tool(
-        &self,
-        Parameters(params): Parameters<PrBundleParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(pr_bundle_with_walkthrough(
-                root,
-                params.task_id.as_deref(),
-                params.base_ref.as_deref(),
-                params.with_walkthrough.unwrap_or(false),
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "doctor_check",
-        description = "Audit repository hygiene: AGENTS.md limits, CLAUDE.md symlink, flat .agents/rules/*.md triggers, skills, mcp_config.json, and absence of deprecated workflows or rotting plans."
-    )]
-    async fn doctor_check_tool(&self) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| Ok(doctor_check(root)?)).await
-    }
-
-    #[tool(
-        name = "review_pack",
-        description = "Assemble a CodeRabbit-style AST-enriched review packet (git diff, enclosing AST, blast radius, verify status, REVIEW.md guidelines, and learnings)."
-    )]
-    async fn review_pack_tool(
-        &self,
-        Parameters(params): Parameters<ReviewPackParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(build_review_packet(
-                root,
-                ReviewPackOptions {
-                    task_id: params.task_id,
-                    commit_sha: params.commit_sha,
-                    base_ref: params.base_ref,
-                    review_type: params.review_type,
-                    include_workdir: params.include_workdir.unwrap_or(false),
-                    max_bytes: params.max_bytes,
-                },
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "review_status",
-        description = "List queued and completed code review jobs from .anvil/state.db."
-    )]
-    async fn review_status_tool(
-        &self,
-        Parameters(params): Parameters<ReviewStatusParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            let status = params
-                .status
-                .as_deref()
-                .map(str::parse::<ReviewJobStatus>)
-                .transpose()?;
-            Ok(IntentStore::open_readonly(root)?
-                .list_review_jobs(params.task_id.as_deref(), status)?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "finding_comment_list",
-        description = "List chronological discussion/rebuttal comments attached to a finding."
-    )]
-    async fn finding_comment_list_tool(
-        &self,
-        Parameters(params): Parameters<FindingCommentListParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| Ok(finding_comment_list(root, &params.finding_id)?))
-            .await
-    }
-
-    #[tool(
-        name = "learning_list",
-        description = "List reviewer learning rules (false-positive suppressions and repo conventions) from .anvil/state.db."
-    )]
-    async fn learning_list_tool(
-        &self,
-        Parameters(params): Parameters<LearningListParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(IntentStore::open_readonly(root)?
-                .list_learnings(params.active_only.unwrap_or(true))?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "review_insights",
-        description = "Mine .anvil/state.db findings, rebuttals, and review history for hotspot files and candidate learnings."
-    )]
-    async fn review_insights_tool(
-        &self,
-        Parameters(params): Parameters<ReviewInsightsParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(generate_insights(
-                root,
-                params.min_occurrences.unwrap_or(1),
-            )?)
-        })
-        .await
-    }
-}
-
-#[tool_router(router = reviewer_router)]
-impl AnvilMcpServer {
-    #[tool(
-        name = "finding_open",
-        description = "Open an adversarial review finding in the SARIF-lite findings ledger with optional line_end, category, confidence, and suggested_patch."
-    )]
-    async fn finding_open_tool(
-        &self,
-        Parameters(params): Parameters<FindingOpenParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            let severity: FindingSeverity = params.severity.parse()?;
-            let category = params
-                .category
-                .as_deref()
-                .map(str::parse::<FindingCategory>)
-                .transpose()?;
-            let confidence = params
-                .confidence
-                .as_deref()
-                .map(str::parse::<FindingConfidence>)
-                .transpose()?;
-            Ok(finding_open(
-                root,
-                OpenFindingInput {
-                    task_id: params.task_id,
-                    severity,
-                    file: params.file,
-                    line: params.line,
-                    line_end: params.line_end,
-                    category,
-                    confidence,
-                    mechanism: params.mechanism,
-                    repro_cmd: params.repro_cmd,
-                    reviewer_model: params.reviewer_model,
-                    hunk_hash: None,
-                    suggested_patch: params.suggested_patch,
-                    commit_sha: params.commit_sha,
-                    review_job_id: params.review_job_id,
-                },
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "finding_comment",
-        description = "Attach a discussion or false-positive rebuttal comment to an adversarial finding."
-    )]
-    async fn finding_comment_tool(
-        &self,
-        Parameters(params): Parameters<FindingCommentParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(finding_comment(
-                root,
-                &params.finding_id,
-                &params.author,
-                &params.body,
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "review_ingest",
-        description = "Synthesize single or multi-model panel review JSON outputs, deduplicate overlapping findings, suppress learnings, and store walkthrough + findings."
-    )]
-    async fn review_ingest_tool(
-        &self,
-        Parameters(params): Parameters<ReviewIngestParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(ingest_review_output(
-                root,
-                IngestReviewInput {
-                    job_id: params.job_id,
-                    task_id: params.task_id,
-                    commit_sha: params.commit_sha,
-                    base_ref: params.base_ref,
-                    review_type: params.review_type,
-                    agent_backend: params.agent_backend,
-                    prompt_hash: params.prompt_hash,
-                    duration_ms: None,
-                    panel_outputs: params.panel_outputs,
-                },
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "learning_add",
-        description = "Persist a reviewer learning rule to suppress recurring false positives or encode codebase conventions."
-    )]
-    async fn learning_add_tool(
-        &self,
-        Parameters(params): Parameters<LearningAddParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(IntentStore::open(root)?.add_learning(CreateLearningInput {
-                path_glob: params.path_glob,
-                pattern: params.pattern,
-                rationale: params.rationale,
-                source_finding_id: params.source_finding_id,
-            })?)
-        })
-        .await
-    }
-}
-
-#[tool_router(router = mutating_router)]
-impl AnvilMcpServer {
-    #[tool(
-        name = "intent_create",
-        description = "Create a new task in .anvil/state.db and .anvil/events.jsonl with Task-Scale Router policy."
-    )]
-    async fn intent_create(
-        &self,
-        Parameters(params): Parameters<IntentCreateParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            let tier = params
-                .tier
-                .as_deref()
-                .map(str::parse::<TaskTier>)
-                .transpose()?;
-            let mode = params
-                .mode
-                .as_deref()
-                .map(str::parse::<TaskMode>)
-                .transpose()?;
-            let task = IntentStore::open(root)?.create_task(CreateTaskInput {
-                id: params.id,
-                title: params.title,
-                description: params.description.unwrap_or_default(),
-                tier,
-                mode,
-                acceptance_criteria: params.acceptance_criteria.unwrap_or_default(),
-                owned_paths: params.owned_paths.unwrap_or_default(),
-            })?;
-            let scale_route = route_task(task.tier, task.mode);
-            Ok(serde_json::json!({ "task": task, "scale_route": scale_route }))
-        })
-        .await
-    }
-
-    #[tool(
-        name = "intent_update",
-        description = "Update task status, mode, tier, acceptance criteria, or owned_paths in .anvil/state.db."
-    )]
-    async fn intent_update(
-        &self,
-        Parameters(params): Parameters<IntentUpdateParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            let tier = params
-                .tier
-                .as_deref()
-                .map(str::parse::<TaskTier>)
-                .transpose()?;
-            let mode = params
-                .mode
-                .as_deref()
-                .map(str::parse::<TaskMode>)
-                .transpose()?;
-            let status = params
-                .status
-                .as_deref()
-                .map(str::parse::<TaskStatus>)
-                .transpose()?;
-            Ok(IntentStore::open(root)?.update_task(UpdateTaskInput {
-                id: params.id,
-                expected_revision: params.expected_revision,
-                title: params.title,
-                description: params.description,
-                tier,
-                mode,
-                status,
-                acceptance_criteria: params.acceptance_criteria,
-                owned_paths: params.owned_paths,
-                ..Default::default()
-            })?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "intent_claim",
-        description = "Acquire or renew a timed claim lease on a task to coordinate multi-agent execution."
-    )]
-    async fn intent_claim_tool(
-        &self,
-        Parameters(params): Parameters<IntentClaimParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(IntentStore::open(root)?.claim_task(
-                &params.id,
-                &params.actor,
-                params.ttl_secs.unwrap_or(1800),
-                params.if_unowned.unwrap_or(false),
-                params.force.unwrap_or(false),
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "intent_handoff",
-        description = "Release a task claim and leave a structured handoff note and attention flag."
-    )]
-    async fn intent_handoff_tool(
-        &self,
-        Parameters(params): Parameters<IntentHandoffParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            let attention = params
-                .attention
-                .as_deref()
-                .map(str::parse::<AttentionState>)
-                .transpose()?
-                .unwrap_or(AttentionState::NeedsHuman);
-            Ok(IntentStore::open(root)?.handoff_task(
-                &params.id,
-                &params.note,
-                attention,
-                params.attention_msg,
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "intent_close",
-        description = "Close a task with verification evidence; requires clean HEAD verification and zero open findings unless forced."
-    )]
-    async fn intent_close_tool(
-        &self,
-        Parameters(params): Parameters<IntentCloseParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(task_close(
-                root,
-                &params.id,
-                &params.evidence,
-                params.force.unwrap_or(false),
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "worktree_open",
-        description = "Create an isolated Git worktree under .anvil/worktrees/<task_id> bound to a task and optional owned_paths allowlist."
-    )]
-    async fn worktree_open_tool(
-        &self,
-        Parameters(params): Parameters<WorktreeOpenParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(worktree_open(
-                root,
-                &params.task_id,
-                params.branch.as_deref(),
-                params.owned_paths.unwrap_or_default(),
-                params.base_ref.as_deref(),
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "worktree_close",
-        description = "Close and prune an anvil worktree and remove its path lease."
-    )]
-    async fn worktree_close_tool(
-        &self,
-        Parameters(params): Parameters<WorktreeCloseParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            worktree_close(root, &params.task_id, params.delete_branch.unwrap_or(false))?;
-            Ok(serde_json::json!({ "closed": true, "task_id": params.task_id }))
-        })
-        .await
-    }
-
-    #[tool(
-        name = "verify_run",
-        description = "Run HEAD-stamped verification across Rust (cargo check/clippy/test + AST anti-tautology), Python (uv ruff format, ty check, ruff check, pytest/unittest), or TypeScript (bun fmt, bun check, bun lint, bun test); returns epistemic output (verified_facts, inferences, unverified_assumptions, blocker)."
-    )]
-    async fn verify_run_tool(
-        &self,
-        Parameters(params): Parameters<VerifyParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(verify_run(
-                root,
-                VerifyOptions {
-                    task_id: params.task_id,
-                    package: params.package,
-                    lang: params.lang,
-                    base_ref: params.base_ref,
-                    scan_all_tests: params.scan_all_tests.unwrap_or(false),
-                },
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "finding_resolve",
-        description = "Resolve (or mark wont_fix) an adversarial finding, stamping resolved_sha."
-    )]
-    async fn finding_resolve_tool(
-        &self,
-        Parameters(params): Parameters<FindingResolveParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            let status = params
-                .status
-                .as_deref()
-                .map(str::parse::<FindingStatus>)
-                .transpose()?
-                .unwrap_or(FindingStatus::Resolved);
-            Ok(finding_resolve(
-                root,
-                &params.id,
-                status,
-                params.resolved_sha,
-                params.resolution_note,
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "finding_compact",
-        description = "Verify open findings against current HEAD/worktree, consolidate duplicates, resolve applied patches, and re-anchor shifted line numbers."
-    )]
-    async fn finding_compact_tool(
-        &self,
-        Parameters(params): Parameters<FindingCompactParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(compact_findings(
-                root,
-                params.task_id.as_deref(),
-                params.dry_run.unwrap_or(false),
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "finding_apply",
-        description = "Apply a finding's suggested_patch inside the task's owned_paths lease and resolve the finding."
-    )]
-    async fn finding_apply_tool(
-        &self,
-        Parameters(params): Parameters<FindingApplyParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| {
-            Ok(apply_finding_patch(
-                root,
-                &params.finding_id,
-                params.resolve_after.unwrap_or(true),
-            )?)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "learning_remove",
-        description = "Deactivate a reviewer learning rule by ID."
-    )]
-    async fn learning_remove_tool(
-        &self,
-        Parameters(params): Parameters<LearningRemoveParams>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.run_json(move |root| Ok(IntentStore::open(root)?.deactivate_learning(&params.id)?))
-            .await
-    }
-}
-
-#[tool_handler(router = self.tool_router)]
-impl ServerHandler for AnvilMcpServer {
-    fn get_info(&self) -> ServerConfig {
+    fn initialize_result(&self, params: &Value) -> Value {
+        let version = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(PROTOCOL_VERSION);
         let mode_note = match self.access_mode {
             McpAccessMode::ReadOnly => "read-only mode (mutating tools physically omitted)",
             McpAccessMode::Reviewer => "reviewer mode (repo read-only + review ledger tools)",
             McpAccessMode::ReadWrite => "read-write mode",
         };
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            format!(
+        json!({
+            "protocolVersion": version,
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": "anvil-mcp", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": format!(
                 "Anvil local MCP server ({mode_note}) for workspace {}",
                 self.workspace_root.display()
             ),
-        )
+        })
     }
+
+    fn list_tools(&self) -> Vec<Value> {
+        TOOLS
+            .iter()
+            .filter(|t| self.access_mode.allows(t.min_mode))
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": build_input_schema(t.fields),
+                })
+            })
+            .collect()
+    }
+
+    fn handle_tool_call(&self, params: Value) -> std::result::Result<String, (i64, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing tool name".to_string()))?;
+        let tool = TOOLS
+            .iter()
+            .find(|t| t.name == name && self.access_mode.allows(t.min_mode))
+            .ok_or_else(|| (-32602, format!("tool '{name}' not found")))?;
+        let args = match params.get("arguments") {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(v) => v.clone(),
+        };
+        self.dispatch_tool(tool.name, args)
+            .map_err(|e| (e.rpc_code(), e.to_string()))
+    }
+
+    fn dispatch_tool(&self, name: &str, args: Value) -> Result<String> {
+        let root = &self.workspace_root;
+        match name {
+            "intent_list" => run_json::<IntentListParams, _, _>(args, |p| {
+                let status = p
+                    .status
+                    .as_deref()
+                    .map(str::parse::<TaskStatus>)
+                    .transpose()?;
+                let tier = p.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
+                let mode = p.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+                Ok(
+                    IntentStore::open_readonly(root)?.list_tasks(ListTasksFilter {
+                        status,
+                        tier,
+                        mode,
+                    })?,
+                )
+            }),
+            "intent_get_card" => run_text::<IntentGetCardParams, _>(args, |p| {
+                Ok(IntentStore::open_readonly(root)?.get_card_yaml(&p.id)?)
+            }),
+            "ctx_pack" => run_text::<CtxPackParams, _>(args, |p| {
+                Ok(ctx_pack(
+                    root,
+                    PackOptions {
+                        scope_paths: p.scope_paths.unwrap_or_default(),
+                        target_files: p.target_files.unwrap_or_default(),
+                        include_private: p.include_private.unwrap_or(false),
+                        max_bytes: p.max_bytes,
+                    },
+                )?
+                .xml)
+            }),
+            "ctx_fence" => run_text::<CtxFenceParams, _>(args, |p| {
+                Ok(ctx_fence(&p.source, p.label.as_deref(), &p.text).xml)
+            }),
+            "verify_status" => run_json::<VerifyStatusParams, _, _>(args, |p| {
+                Ok(verify_status(root, p.task_id.as_deref())?)
+            }),
+            "finding_list" => run_json::<FindingListParams, _, _>(args, |p| {
+                Ok(finding_list(
+                    root,
+                    p.task_id.as_deref(),
+                    p.open_only.unwrap_or(false),
+                )?)
+            }),
+            "pr_bundle" => run_json::<PrBundleParams, _, _>(args, |p| {
+                Ok(pr_bundle_with_walkthrough(
+                    root,
+                    p.task_id.as_deref(),
+                    p.base_ref.as_deref(),
+                    p.with_walkthrough.unwrap_or(false),
+                )?)
+            }),
+            "doctor_check" => Ok(serde_json::to_string_pretty(&doctor_check(root)?)?),
+            "review_pack" => run_json::<ReviewPackParams, _, _>(args, |p| {
+                Ok(build_review_packet(
+                    root,
+                    ReviewPackOptions {
+                        task_id: p.task_id,
+                        commit_sha: p.commit_sha,
+                        base_ref: p.base_ref,
+                        review_type: p.review_type,
+                        include_workdir: p.include_workdir.unwrap_or(false),
+                        max_bytes: p.max_bytes,
+                    },
+                )?)
+            }),
+            "review_status" => run_json::<ReviewStatusParams, _, _>(args, |p| {
+                let status = p
+                    .status
+                    .as_deref()
+                    .map(str::parse::<ReviewJobStatus>)
+                    .transpose()?;
+                Ok(IntentStore::open_readonly(root)?
+                    .list_review_jobs(p.task_id.as_deref(), status)?)
+            }),
+            "finding_comment_list" => run_json::<FindingCommentListParams, _, _>(args, |p| {
+                Ok(finding_comment_list(root, &p.finding_id)?)
+            }),
+            "learning_list" => run_json::<LearningListParams, _, _>(args, |p| {
+                Ok(IntentStore::open_readonly(root)?
+                    .list_learnings(p.active_only.unwrap_or(true))?)
+            }),
+            "review_insights" => run_json::<ReviewInsightsParams, _, _>(args, |p| {
+                Ok(generate_insights(root, p.min_occurrences.unwrap_or(1))?)
+            }),
+            "finding_open" => run_json::<FindingOpenParams, _, _>(args, |p| {
+                let severity: FindingSeverity = p.severity.parse()?;
+                let category = p
+                    .category
+                    .as_deref()
+                    .map(str::parse::<FindingCategory>)
+                    .transpose()?;
+                let confidence = p
+                    .confidence
+                    .as_deref()
+                    .map(str::parse::<FindingConfidence>)
+                    .transpose()?;
+                Ok(finding_open(
+                    root,
+                    OpenFindingInput {
+                        task_id: p.task_id,
+                        severity,
+                        file: p.file,
+                        line: p.line,
+                        line_end: p.line_end,
+                        category,
+                        confidence,
+                        mechanism: p.mechanism,
+                        repro_cmd: p.repro_cmd,
+                        reviewer_model: p.reviewer_model,
+                        hunk_hash: None,
+                        suggested_patch: p.suggested_patch,
+                        commit_sha: p.commit_sha,
+                        review_job_id: p.review_job_id,
+                    },
+                )?)
+            }),
+            "finding_comment" => run_json::<FindingCommentParams, _, _>(args, |p| {
+                Ok(finding_comment(root, &p.finding_id, &p.author, &p.body)?)
+            }),
+            "review_ingest" => run_json::<ReviewIngestParams, _, _>(args, |p| {
+                Ok(ingest_review_output(
+                    root,
+                    IngestReviewInput {
+                        job_id: p.job_id,
+                        task_id: p.task_id,
+                        commit_sha: p.commit_sha,
+                        base_ref: p.base_ref,
+                        review_type: p.review_type,
+                        agent_backend: p.agent_backend,
+                        prompt_hash: p.prompt_hash,
+                        duration_ms: None,
+                        panel_outputs: p.panel_outputs,
+                    },
+                )?)
+            }),
+            "learning_add" => run_json::<LearningAddParams, _, _>(args, |p| {
+                Ok(IntentStore::open(root)?.add_learning(CreateLearningInput {
+                    path_glob: p.path_glob,
+                    pattern: p.pattern,
+                    rationale: p.rationale,
+                    source_finding_id: p.source_finding_id,
+                })?)
+            }),
+            "intent_create" => run_json::<IntentCreateParams, _, _>(args, |p| {
+                let tier = p.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
+                let mode = p.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+                let task = IntentStore::open(root)?.create_task(CreateTaskInput {
+                    id: p.id,
+                    title: p.title,
+                    description: p.description.unwrap_or_default(),
+                    tier,
+                    mode,
+                    acceptance_criteria: p.acceptance_criteria.unwrap_or_default(),
+                    owned_paths: p.owned_paths.unwrap_or_default(),
+                })?;
+                let scale_route = route_task(task.tier, task.mode);
+                Ok(json!({ "task": task, "scale_route": scale_route }))
+            }),
+            "intent_update" => run_json::<IntentUpdateParams, _, _>(args, |p| {
+                let tier = p.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
+                let mode = p.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+                let status = p
+                    .status
+                    .as_deref()
+                    .map(str::parse::<TaskStatus>)
+                    .transpose()?;
+                Ok(IntentStore::open(root)?.update_task(UpdateTaskInput {
+                    id: p.id,
+                    expected_revision: p.expected_revision,
+                    title: p.title,
+                    description: p.description,
+                    tier,
+                    mode,
+                    status,
+                    acceptance_criteria: p.acceptance_criteria,
+                    owned_paths: p.owned_paths,
+                    ..Default::default()
+                })?)
+            }),
+            "intent_claim" => run_json::<IntentClaimParams, _, _>(args, |p| {
+                Ok(IntentStore::open(root)?.claim_task(
+                    &p.id,
+                    &p.actor,
+                    p.ttl_secs.unwrap_or(1800),
+                    p.if_unowned.unwrap_or(false),
+                    p.force.unwrap_or(false),
+                )?)
+            }),
+            "intent_handoff" => run_json::<IntentHandoffParams, _, _>(args, |p| {
+                let attention = p
+                    .attention
+                    .as_deref()
+                    .map(str::parse::<AttentionState>)
+                    .transpose()?
+                    .unwrap_or(AttentionState::NeedsHuman);
+                Ok(IntentStore::open(root)?.handoff_task(
+                    &p.id,
+                    &p.note,
+                    attention,
+                    p.attention_msg,
+                )?)
+            }),
+            "intent_close" => run_json::<IntentCloseParams, _, _>(args, |p| {
+                Ok(task_close(
+                    root,
+                    &p.id,
+                    &p.evidence,
+                    p.force.unwrap_or(false),
+                )?)
+            }),
+            "worktree_open" => run_json::<WorktreeOpenParams, _, _>(args, |p| {
+                Ok(worktree_open(
+                    root,
+                    &p.task_id,
+                    p.branch.as_deref(),
+                    p.owned_paths.unwrap_or_default(),
+                    p.base_ref.as_deref(),
+                )?)
+            }),
+            "worktree_close" => run_json::<WorktreeCloseParams, _, _>(args, |p| {
+                worktree_close(root, &p.task_id, p.delete_branch.unwrap_or(false))?;
+                Ok(json!({ "closed": true, "task_id": p.task_id }))
+            }),
+            "verify_run" => run_json::<VerifyParams, _, _>(args, |p| {
+                Ok(verify_run(
+                    root,
+                    VerifyOptions {
+                        task_id: p.task_id,
+                        package: p.package,
+                        lang: p.lang,
+                        base_ref: p.base_ref,
+                        scan_all_tests: p.scan_all_tests.unwrap_or(false),
+                    },
+                )?)
+            }),
+            "finding_resolve" => run_json::<FindingResolveParams, _, _>(args, |p| {
+                let status = p
+                    .status
+                    .as_deref()
+                    .map(str::parse::<FindingStatus>)
+                    .transpose()?
+                    .unwrap_or(FindingStatus::Resolved);
+                Ok(finding_resolve(
+                    root,
+                    &p.id,
+                    status,
+                    p.resolved_sha,
+                    p.resolution_note,
+                )?)
+            }),
+            "finding_compact" => run_json::<FindingCompactParams, _, _>(args, |p| {
+                Ok(compact_findings(
+                    root,
+                    p.task_id.as_deref(),
+                    p.dry_run.unwrap_or(false),
+                )?)
+            }),
+            "finding_apply" => run_json::<FindingApplyParams, _, _>(args, |p| {
+                Ok(apply_finding_patch(
+                    root,
+                    &p.finding_id,
+                    p.resolve_after.unwrap_or(true),
+                )?)
+            }),
+            "learning_remove" => run_json::<LearningRemoveParams, _, _>(args, |p| {
+                Ok(IntentStore::open(root)?.deactivate_learning(&p.id)?)
+            }),
+            _ => unreachable!("tool checked against TOOLS"),
+        }
+    }
+}
+
+fn run_text<P: DeserializeOwned, F: FnOnce(P) -> Result<String>>(
+    args: Value,
+    f: F,
+) -> Result<String> {
+    f(serde_json::from_value(args)?)
+}
+
+fn run_json<P: DeserializeOwned, T: Serialize, F: FnOnce(P) -> Result<T>>(
+    args: Value,
+    f: F,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(&f(serde_json::from_value(
+        args,
+    )?)?)?)
+}
+
+fn rpc_ok(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
 }

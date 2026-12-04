@@ -513,10 +513,6 @@ fn run() -> Result<ExitCode> {
             read_only,
             reviewer,
         } => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("failed to start tokio runtime")?;
             let mode = if read_only {
                 McpAccessMode::ReadOnly
             } else if reviewer {
@@ -524,8 +520,7 @@ fn run() -> Result<ExitCode> {
             } else {
                 McpAccessMode::ReadWrite
             };
-            let server = AnvilMcpServer::with_mode(ws, mode);
-            rt.block_on(server.serve_stdio())?;
+            AnvilMcpServer::with_mode(ws, mode).serve_stdio()?;
         }
         Commands::Intent { action } => match action {
             IntentCmd::Create {

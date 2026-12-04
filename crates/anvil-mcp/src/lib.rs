@@ -1,4 +1,4 @@
-//! Official Rust MCP SDK (rmcp) stdio server with read-only tool filtering for `anvil`.
+//! Lightweight synchronous stdio JSON-RPC 2.0 MCP server with access-mode tool filtering for `anvil`.
 
 pub mod error;
 pub mod params;

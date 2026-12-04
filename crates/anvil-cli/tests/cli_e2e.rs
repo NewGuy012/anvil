@@ -596,3 +596,36 @@ fn cli_init_installs_hooks_runs_doctor_and_respects_flags() {
     assert!(push_hooks.contains(&"pre-push"));
     assert!(dir.path().join(".git/hooks/pre-push").exists());
 }
+
+#[test]
+fn cli_git_guard_sanitizes_git_config_env_variables() {
+    let dir = init_git_repo();
+    Command::new("git")
+        .args(["config", "alias.wipe", "reset --hard"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+
+    // GIT_CONFIG=/dev/null must not hide `.git/config` destructive aliases.
+    let blocked = Command::new(anvil_bin())
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["git-guard", "--", "wipe"])
+        .env("GIT_CONFIG", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+
+    // GIT_CONFIG_GLOBAL is stripped on Allow so env-injected config does not apply.
+    let cfg_dir = TempDir::new().unwrap();
+    let evil_cfg = cfg_dir.path().join("evil.gitconfig");
+    fs::write(&evil_cfg, "[custom]\n\tinjected = pwn\n").unwrap();
+    let probe = Command::new(anvil_bin())
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["git-guard", "--", "config", "--get", "custom.injected"])
+        .env("GIT_CONFIG_GLOBAL", &evil_cfg)
+        .output()
+        .unwrap();
+    assert!(!probe.status.success());
+}

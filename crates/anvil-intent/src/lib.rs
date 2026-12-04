@@ -17,5 +17,6 @@ pub use model::{
 };
 pub use router::{route_task, suggest_tier};
 pub use store::{
-    IntentStore, safe_rel_path, validate_rel_path_syntax, validate_task_id, write_atomic,
+    IntentStore, lexical_clean, safe_rel_path, validate_rel_path_syntax, validate_task_id,
+    write_atomic,
 };

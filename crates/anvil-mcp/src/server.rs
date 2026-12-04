@@ -134,10 +134,28 @@ impl AnvilMcpServer {
         Parameters(params): Parameters<IntentListParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         self.run_json(move |root| {
-            let status = params.status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
-            let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-            let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-            Ok(IntentStore::open_readonly(root)?.list_tasks(ListTasksFilter { status, tier, mode })?)
+            let status = params
+                .status
+                .as_deref()
+                .map(str::parse::<TaskStatus>)
+                .transpose()?;
+            let tier = params
+                .tier
+                .as_deref()
+                .map(str::parse::<TaskTier>)
+                .transpose()?;
+            let mode = params
+                .mode
+                .as_deref()
+                .map(str::parse::<TaskMode>)
+                .transpose()?;
+            Ok(
+                IntentStore::open_readonly(root)?.list_tasks(ListTasksFilter {
+                    status,
+                    tier,
+                    mode,
+                })?,
+            )
         })
         .await
     }
@@ -186,7 +204,9 @@ impl AnvilMcpServer {
         Parameters(params): Parameters<CtxFenceParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         let fenced = ctx_fence(&params.source, params.label.as_deref(), &params.text);
-        Ok(CallToolResult::success(vec![ContentBlock::text(fenced.xml)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            fenced.xml,
+        )]))
     }
 
     #[tool(
@@ -210,7 +230,11 @@ impl AnvilMcpServer {
         Parameters(params): Parameters<FindingListParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         self.run_json(move |root| {
-            Ok(finding_list(root, params.task_id.as_deref(), params.open_only.unwrap_or(false))?)
+            Ok(finding_list(
+                root,
+                params.task_id.as_deref(),
+                params.open_only.unwrap_or(false),
+            )?)
         })
         .await
     }
@@ -462,8 +486,16 @@ impl AnvilMcpServer {
         Parameters(params): Parameters<IntentCreateParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         self.run_json(move |root| {
-            let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-            let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+            let tier = params
+                .tier
+                .as_deref()
+                .map(str::parse::<TaskTier>)
+                .transpose()?;
+            let mode = params
+                .mode
+                .as_deref()
+                .map(str::parse::<TaskMode>)
+                .transpose()?;
             let task = IntentStore::open(root)?.create_task(CreateTaskInput {
                 id: params.id,
                 title: params.title,
@@ -488,9 +520,21 @@ impl AnvilMcpServer {
         Parameters(params): Parameters<IntentUpdateParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         self.run_json(move |root| {
-            let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-            let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-            let status = params.status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
+            let tier = params
+                .tier
+                .as_deref()
+                .map(str::parse::<TaskTier>)
+                .transpose()?;
+            let mode = params
+                .mode
+                .as_deref()
+                .map(str::parse::<TaskMode>)
+                .transpose()?;
+            let status = params
+                .status
+                .as_deref()
+                .map(str::parse::<TaskStatus>)
+                .transpose()?;
             Ok(IntentStore::open(root)?.update_task(UpdateTaskInput {
                 id: params.id,
                 expected_revision: params.expected_revision,
@@ -561,7 +605,12 @@ impl AnvilMcpServer {
         Parameters(params): Parameters<IntentCloseParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         self.run_json(move |root| {
-            Ok(task_close(root, &params.id, &params.evidence, params.force.unwrap_or(false))?)
+            Ok(task_close(
+                root,
+                &params.id,
+                &params.evidence,
+                params.force.unwrap_or(false),
+            )?)
         })
         .await
     }
@@ -707,10 +756,11 @@ impl ServerHandler for AnvilMcpServer {
             McpAccessMode::Reviewer => "reviewer mode (repo read-only + review ledger tools)",
             McpAccessMode::ReadWrite => "read-write mode",
         };
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(format!(
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            format!(
                 "Anvil local MCP server ({mode_note}) for workspace {}",
                 self.workspace_root.display()
-            ))
+            ),
+        )
     }
 }

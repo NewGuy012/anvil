@@ -47,7 +47,7 @@ pub fn enqueue_commit_review(
     if !config.auto_enqueue_on_commit {
         return Ok(None);
     }
-    let worker_cfg = load_worker_config(root).unwrap_or_default();
+    let worker_cfg = load_worker_config(root)?;
 
     let tasks = store.list_tasks(Default::default())?;
     let active_task = tasks

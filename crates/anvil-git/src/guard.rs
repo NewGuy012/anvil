@@ -141,6 +141,7 @@ pub fn check_git_command(
             ParsedGit::BlockedGlobal { dir, flag, reason } => (dir, flag, reason),
             ParsedGit::Subcommand {
                 dir,
+                git_dir,
                 subcommand,
                 sub_args,
             } => {
@@ -149,9 +150,9 @@ pub fn check_git_command(
                 } else {
                     workspace_root.as_ref()
                 };
-                let Some(reason) = detect_destructive_op(&subcommand, sub_args)
-                    .or_else(|| detect_destructive_alias(status_dir, &subcommand, sub_args))
-                else {
+                let Some(reason) = detect_destructive_op(&subcommand, sub_args).or_else(|| {
+                    detect_destructive_alias(status_dir, git_dir.as_deref(), &subcommand, sub_args)
+                }) else {
                     return Ok(GuardDecision::Allow);
                 };
                 (dir, subcommand, reason)
@@ -201,12 +202,7 @@ pub fn execute_git_guard(
             let mut cmd = Command::new("git");
             cmd.args(args).current_dir(workspace_root.as_ref());
             if matches!(decision, GuardDecision::Allow) {
-                for var in [
-                    "GIT_CONFIG_PARAMETERS",
-                    "GIT_CONFIG_COUNT",
-                    "GIT_EXEC_PATH",
-                    "GIT_EXTERNAL_DIFF",
-                ] {
+                for var in SANITIZED_GIT_ENV_VARS {
                     cmd.env_remove(var);
                 }
             }
@@ -231,10 +227,21 @@ enum ParsedGit<'a> {
     },
     Subcommand {
         dir: PathBuf,
+        git_dir: Option<PathBuf>,
         subcommand: String,
         sub_args: &'a [String],
     },
 }
+
+const SANITIZED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+];
 
 fn resolve_cd(base: &Path, dir: &str) -> PathBuf {
     let p = Path::new(dir);
@@ -245,8 +252,20 @@ fn resolve_cd(base: &Path, dir: &str) -> PathBuf {
     }
 }
 
+fn abs_git_dir(base: &Path, raw: &str) -> PathBuf {
+    let resolved = resolve_cd(base, raw);
+    if resolved.is_absolute() {
+        resolved
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&resolved))
+            .unwrap_or(resolved)
+    }
+}
+
 fn parse_git_invocation<'a>(workspace_root: &Path, args: &'a [String]) -> ParsedGit<'a> {
     let mut effective_dir = workspace_root.to_path_buf();
+    let mut git_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -259,6 +278,18 @@ fn parse_git_invocation<'a>(workspace_root: &Path, args: &'a [String]) -> Parsed
         }
         if let Some(dir) = arg.strip_prefix("-C") {
             effective_dir = resolve_cd(&effective_dir, dir);
+            i += 1;
+            continue;
+        }
+        if arg == "--git-dir" {
+            if let Some(gd) = args.get(i + 1) {
+                git_dir = Some(abs_git_dir(&effective_dir, gd));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(gd) = arg.strip_prefix("--git-dir=") {
+            git_dir = Some(abs_git_dir(&effective_dir, gd));
             i += 1;
             continue;
         }
@@ -277,10 +308,7 @@ fn parse_git_invocation<'a>(workspace_root: &Path, args: &'a [String]) -> Parsed
                 ),
             };
         }
-        if matches!(
-            arg,
-            "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
-        ) {
+        if matches!(arg, "--work-tree" | "--namespace" | "--super-prefix") {
             i += 2;
             continue;
         }
@@ -293,6 +321,7 @@ fn parse_git_invocation<'a>(workspace_root: &Path, args: &'a [String]) -> Parsed
         }
         return ParsedGit::Subcommand {
             dir: effective_dir,
+            git_dir,
             subcommand: arg.to_string(),
             sub_args: &args[i + 1..],
         };
@@ -400,16 +429,26 @@ fn is_known_safe_builtin(subcommand: &str) -> bool {
     )
 }
 
-fn detect_destructive_alias(dir: &Path, subcommand: &str, sub_args: &[String]) -> Option<String> {
+fn detect_destructive_alias(
+    dir: &Path,
+    git_dir: Option<&Path>,
+    subcommand: &str,
+    sub_args: &[String],
+) -> Option<String> {
     if is_known_safe_builtin(subcommand) || subcommand.starts_with('-') {
         return None;
     }
     let key = format!("alias.{subcommand}");
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    if let Some(gd) = git_dir {
+        cmd.arg("--git-dir").arg(gd);
+    }
+    for var in SANITIZED_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd
         .args(["config", "--get", &key])
         .current_dir(dir)
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
         .output()
         .ok()?;
     if !out.status.success() {

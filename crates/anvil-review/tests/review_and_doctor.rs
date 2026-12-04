@@ -823,4 +823,58 @@ fn init_workspace_installs_git_hooks_and_runs_doctor() {
             .contains(&"pre-push".to_string())
     );
     assert!(repo.path().join(".git/hooks/pre-push").exists());
+
+    // Compact handles shrunk files where anchor_line > lines.len() + 25 without panicking.
+    let shrink = setup_healthy_repo();
+    let sroot = shrink.path();
+    let store = IntentStore::open(sroot).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("SHRINK-1".to_string()),
+            title: "Shrink test".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    fs::create_dir_all(sroot.join("src")).unwrap();
+    fs::write(sroot.join("src/calc.rs"), "pub fn short() {}\n").unwrap();
+    finding_open(
+        sroot,
+        anvil_intent::OpenFindingInput {
+            task_id: Some(task.id.clone()),
+            severity: FindingSeverity::Medium,
+            file: "src/calc.rs".to_string(),
+            line: Some(95),
+            line_end: Some(96),
+            mechanism: "High line anchor".to_string(),
+            suggested_patch: Some("return None;".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = compact_findings(sroot, Some(&task.id), true).unwrap();
+    assert_eq!(report.checked, 1);
+
+    // Symlinked `.anvil` dir and symlinked `REVIEW.md` are rejected cleanly.
+    #[cfg(unix)]
+    {
+        let out = TempDir::new().unwrap();
+        let sym_ws = TempDir::new().unwrap();
+        fs::write(out.path().join("secret.md"), "# secret\n").unwrap();
+        symlink(
+            out.path().join("secret.md"),
+            sym_ws.path().join("REVIEW.md"),
+        )
+        .unwrap();
+        assert!(load_review_config(sym_ws.path()).is_err());
+
+        let tracked = TempDir::new().unwrap();
+        fs::write(
+            tracked.path().join("worker.json"),
+            r#"{"auto_run_worker":true}"#,
+        )
+        .unwrap();
+        let sym_anvil_ws = TempDir::new().unwrap();
+        symlink(tracked.path(), sym_anvil_ws.path().join(".anvil")).unwrap();
+        assert!(anvil_review::load_worker_config(sym_anvil_ws.path()).is_err());
+    }
 }

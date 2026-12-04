@@ -1434,7 +1434,7 @@ pub fn safe_rel_path(root: &Path, candidate: &Path) -> Result<PathBuf> {
     Ok(clean)
 }
 
-fn lexical_clean(path: &Path) -> PathBuf {
+pub fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

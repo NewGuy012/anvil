@@ -440,11 +440,13 @@ pub fn apply_line_patch(
             Ok(_) => check_path_lease(root, tid, rel_path)?,
             Err(GitError::WorktreeNotFound(_)) => {
                 // Only fall back to workspace root when the task has no recorded worktree lease.
-                if let Ok(store) = anvil_intent::IntentStore::open_readonly(root)
-                    && let Ok(task) = store.get_task(tid)
-                    && task.worktree_path.is_some()
-                {
-                    return Err(GitError::WorktreeNotFound(tid.to_string()));
+                let store = anvil_intent::IntentStore::open_readonly(root)?;
+                match store.get_task(tid) {
+                    Ok(task) if task.worktree_path.is_some() => {
+                        return Err(GitError::WorktreeNotFound(tid.to_string()));
+                    }
+                    Ok(_) | Err(anvil_intent::IntentError::TaskNotFound(_)) => {}
+                    Err(e) => return Err(e.into()),
                 }
                 let rel = normalize_rel_path(root, Path::new(rel_path))?;
                 root.join(rel)

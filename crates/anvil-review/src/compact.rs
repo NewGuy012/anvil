@@ -298,8 +298,11 @@ fn patch_already_present(lines: &[&str], anchor_line: Option<u32>, patch: &str) 
     let (lo, hi) = match anchor_line {
         Some(line) if line > 0 => {
             let idx = (line - 1) as usize;
-            let start = idx.saturating_sub(25);
-            let end = (idx + 25 + norm_patch.len()).min(lines.len());
+            let end = idx
+                .saturating_add(25)
+                .saturating_add(norm_patch.len())
+                .min(lines.len());
+            let start = idx.saturating_sub(25).min(end);
             (start, end)
         }
         _ => (0, lines.len()),

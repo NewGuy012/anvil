@@ -1,9 +1,10 @@
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anvil_intent::{
-    IntentStore, TaskStatus, UpdateTaskInput, safe_rel_path, validate_task_id, write_atomic,
+    IntentStore, TaskStatus, UpdateTaskInput, lexical_clean, safe_rel_path, validate_task_id,
+    write_atomic,
 };
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -57,14 +58,11 @@ pub fn worktree_open(
 
     let worktree_name = sanitize_worktree_name(task_id)?;
     let wt_dir = worktrees_dir(workspace_root);
-    if let Ok(meta) = fs::symlink_metadata(&wt_dir)
-        && meta.file_type().is_symlink()
-    {
-        return Err(GitError::InvalidPath(
-            wt_dir.display().to_string(),
-            "worktrees directory cannot be a symlink".to_string(),
-        ));
-    }
+    reject_symlink_path(
+        &workspace_root.join(".anvil"),
+        ".anvil directory cannot be a symlink",
+    )?;
+    reject_symlink_path(&wt_dir, "worktrees directory cannot be a symlink")?;
     fs::create_dir_all(&wt_dir)?;
     fs::create_dir_all(leases_dir(workspace_root))?;
 
@@ -209,9 +207,26 @@ pub fn get_lease(workspace_root: impl AsRef<Path>, task_id: &str) -> Result<Work
     resolve_lease_path(root, lease)
 }
 
+fn reject_symlink_path(path: &Path, reason: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(GitError::InvalidPath(
+            path.display().to_string(),
+            reason.to_string(),
+        )),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn resolve_lease_path(workspace_root: &Path, mut lease: WorktreeLease) -> Result<WorktreeLease> {
     validate_task_id(&lease.task_id)?;
     let wt_dir = worktrees_dir(workspace_root);
+    reject_symlink_path(
+        &workspace_root.join(".anvil"),
+        ".anvil directory cannot be a symlink",
+    )?;
+    reject_symlink_path(&wt_dir, "worktrees directory cannot be a symlink")?;
     let resolved = if lease.worktree_path.is_relative() {
         workspace_root.join(&lease.worktree_path)
     } else {
@@ -219,21 +234,26 @@ fn resolve_lease_path(workspace_root: &Path, mut lease: WorktreeLease) -> Result
     };
     let clean_wt_dir = lexical_clean(&wt_dir);
     let clean_resolved = lexical_clean(&resolved);
-    if !clean_resolved.starts_with(&clean_wt_dir) || clean_resolved == clean_wt_dir {
+    let Ok(rel_wt) = clean_resolved.strip_prefix(&clean_wt_dir) else {
+        return Err(GitError::InvalidPath(
+            resolved.display().to_string(),
+            "worktree path lies outside .anvil/worktrees".to_string(),
+        ));
+    };
+    if rel_wt.as_os_str().is_empty() {
         return Err(GitError::InvalidPath(
             resolved.display().to_string(),
             "worktree path lies outside .anvil/worktrees".to_string(),
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(&resolved)
-        && meta.file_type().is_symlink()
-    {
-        return Err(GitError::InvalidPath(
-            resolved.display().to_string(),
-            "worktree path cannot be a symlink".to_string(),
-        ));
+    let mut cursor = wt_dir;
+    for comp in rel_wt.components() {
+        cursor.push(comp);
+        if !reject_symlink_path(&cursor, "worktree path cannot traverse symlinks")? {
+            break;
+        }
     }
-    lease.worktree_path = resolved;
+    lease.worktree_path = clean_resolved;
     Ok(lease)
 }
 
@@ -442,18 +462,4 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet> {
 pub(crate) fn normalize_rel_path(worktree_root: &Path, candidate: &Path) -> Result<PathBuf> {
     safe_rel_path(worktree_root, candidate)
         .map_err(|e| GitError::InvalidPath(candidate.display().to_string(), e.to_string()))
-}
-
-fn lexical_clean(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }

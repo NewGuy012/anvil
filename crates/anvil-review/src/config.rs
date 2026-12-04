@@ -72,7 +72,9 @@ pub struct WorkerConfig {
 
 /// Loads executable worker settings from untracked `.anvil/worker.json` (or user config fallback).
 pub fn load_worker_config(workspace_root: &Path) -> Result<WorkerConfig> {
-    let local_path = workspace_root.join(".anvil").join("worker.json");
+    let anvil_dir = workspace_root.join(".anvil");
+    reject_if_symlink(&anvil_dir, "worker config directory")?;
+    let local_path = anvil_dir.join("worker.json");
     if let Some(cfg) = read_worker_config_file(&local_path)? {
         return Ok(cfg);
     }
@@ -101,16 +103,22 @@ pub fn load_worker_config(workspace_root: &Path) -> Result<WorkerConfig> {
     Ok(WorkerConfig::default())
 }
 
+fn reject_if_symlink(path: &Path, label: &str) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ReviewError::InvalidInput(format!(
+            "{label} '{}' cannot be a symlink",
+            path.display()
+        ))),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Some(meta) = reject_if_symlink(path, "worker config")? else {
         return Ok(None);
     };
-    if meta.file_type().is_symlink() {
-        return Err(ReviewError::InvalidInput(format!(
-            "worker config '{}' cannot be a symlink",
-            path.display()
-        )));
-    }
     if !meta.is_file() {
         return Ok(None);
     }
@@ -130,7 +138,10 @@ fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
 /// Loads unified review settings and Markdown guidelines from root `REVIEW.md`.
 pub fn load_review_config(workspace_root: &Path) -> Result<(ReviewConfig, Option<String>)> {
     let review_md_path = workspace_root.join("REVIEW.md");
-    if !review_md_path.exists() {
+    let Some(meta) = reject_if_symlink(&review_md_path, "REVIEW.md")? else {
+        return Ok((ReviewConfig::default(), None));
+    };
+    if !meta.is_file() {
         return Ok((ReviewConfig::default(), None));
     }
 

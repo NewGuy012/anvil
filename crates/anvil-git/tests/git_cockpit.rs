@@ -277,6 +277,24 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
         check_git_command(root, &["st".into()], None).unwrap(),
         GuardDecision::Allow
     );
+    // `--git-dir` forwarding catches destructive aliases defined in another git dir.
+    let ext_git = TempDir::new().unwrap();
+    run_git(ext_git.path(), &["init", "-b", "main"]);
+    run_git(ext_git.path(), &["config", "alias.wipe", "reset --hard"]);
+    let clean_dir = TempDir::new().unwrap();
+    assert!(matches!(
+        check_git_command(
+            clean_dir.path(),
+            &[
+                "--git-dir".into(),
+                ext_git.path().join(".git").to_string_lossy().into(),
+                "wipe".into()
+            ],
+            None
+        )
+        .unwrap(),
+        GuardDecision::Block(_)
+    ));
 
     // Token planted in an external `-C` directory must not bypass workspace_root guard.
     let other_dir = TempDir::new().unwrap();
@@ -456,4 +474,42 @@ fn unified_diff_merge_base_hunk_hash_and_lease_checked_patch_application() {
     hooks_install(root, None, false).unwrap();
     let post_commit = fs::read_to_string(root.join(".git/hooks/post-commit")).unwrap();
     assert!(post_commit.contains("review enqueue"));
+
+    // apply_line_patch fails closed when lease file is absent and `.anvil/state.db` is unreadable/corrupt.
+    fs::write(root.join(".anvil/state.db"), b"not sqlite").unwrap();
+    assert!(
+        apply_line_patch(
+            root,
+            Some(&task.id),
+            "crates/alpha/src/lib.rs",
+            1,
+            Some(1),
+            None,
+            "pub fn nope() {}",
+        )
+        .is_err()
+    );
+
+    // Lease JSON traversing intermediate symlinks inside `.anvil/worktrees` is rejected.
+    #[cfg(unix)]
+    {
+        let wt_parent = TempDir::new().unwrap();
+        let sym_dir = root.join(".anvil/worktrees/symdir");
+        std::os::unix::fs::symlink(wt_parent.path(), &sym_dir).unwrap();
+        fs::create_dir_all(wt_parent.path().join("nested")).unwrap();
+        fs::write(
+            root.join(".anvil/leases/NEST-1.json"),
+            serde_json::json!({
+                "task_id": "NEST-1",
+                "worktree_name": "NEST-1",
+                "worktree_path": ".anvil/worktrees/symdir/nested",
+                "branch": "anvil/NEST-1",
+                "owned_paths": [],
+                "created_at": "2026-01-01T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(worktree_list(root).is_err());
+    }
 }

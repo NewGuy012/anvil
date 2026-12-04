@@ -131,6 +131,18 @@ pub fn build_review_packet(
     }
     let diff_bytes = raw_diff_text.len();
 
+    let steps_note = if verify.checks.steps.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = verify
+            .checks
+            .steps
+            .iter()
+            .map(|s| format!("{}={}", s.command, s.passed))
+            .collect();
+        format!(", steps=[{}]", parts.join(", "))
+    };
+
     let prompt = assemble_prompt(PromptSections {
         task: task.as_ref(),
         base_ref: &resolved_base,
@@ -141,7 +153,7 @@ pub fn build_review_packet(
         guidelines: guidelines.as_deref(),
         verify_clean,
         verify_summary: &format!(
-            "stamp={:?}, check={}, clippy={}, test={} ({} passed/{} failed), anti_tautology={}",
+            "stamp={:?}, check={}, lint={}, test={} ({} passed/{} failed), anti_tautology={}{steps_note}",
             verify.stamp_status,
             verify.checks.check_ok,
             verify.checks.clippy_ok,
@@ -228,7 +240,7 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
     if s.verify_clean {
         let _ = writeln!(
             out,
-            "- Do NOT report compiler errors, clippy warnings, formatting issues, or AST anti-tautology lints already enforced by `anvil verify`."
+            "- Do NOT report compiler/typecheck errors, linter warnings, formatting issues, or AST anti-tautology lints already enforced by `anvil verify`."
         );
     }
 

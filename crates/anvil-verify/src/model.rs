@@ -1,5 +1,50 @@
+use std::fmt;
+use std::str::FromStr;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::error::VerifyError;
+
+/// Supported verification toolchain language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyLanguage {
+    Rust,
+    Python,
+    Typescript,
+}
+
+impl VerifyLanguage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::Typescript => "typescript",
+        }
+    }
+}
+
+impl fmt::Display for VerifyLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for VerifyLanguage {
+    type Err = VerifyError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" | "cargo" => Ok(Self::Rust),
+            "python" | "py" => Ok(Self::Python),
+            "typescript" | "ts" => Ok(Self::Typescript),
+            other => Err(VerifyError::Command(format!(
+                "unsupported verify language `{other}` (expected: rust, python, typescript)"
+            ))),
+        }
+    }
+}
 
 /// Validity state of a `HEAD`-stamped verification report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,10 +84,22 @@ pub struct TestLintViolation {
     pub detail: String,
 }
 
-/// Aggregated check summary inside a verification report.
+/// Individual check step executed during verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyStep {
+    pub language: VerifyLanguage,
+    pub kind: String,
+    pub label: String,
+    pub command: String,
+    pub passed: bool,
+}
+
+/// Aggregated check summary inside a verification report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckSummary {
     pub scope: String,
+    #[serde(default)]
+    pub languages: Vec<VerifyLanguage>,
     pub check_ok: bool,
     pub clippy_ok: bool,
     pub test_ok: bool,
@@ -53,6 +110,8 @@ pub struct CheckSummary {
     pub failing_tests: Vec<String>,
     pub diagnostics: Vec<String>,
     pub lint_violations: Vec<TestLintViolation>,
+    #[serde(default)]
+    pub steps: Vec<VerifyStep>,
 }
 
 /// Epistemic verification report stamped with `HEAD` and workspace `blake3` digest.
@@ -78,6 +137,7 @@ pub struct VerifyReport {
 pub struct VerifyOptions {
     pub task_id: Option<String>,
     pub package: Option<String>,
+    pub lang: Option<String>,
     pub base_ref: Option<String>,
     pub scan_all_tests: bool,
 }

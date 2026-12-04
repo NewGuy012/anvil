@@ -234,8 +234,19 @@ fn build_verification(
         "- HEAD `{}` stamp: `{}` (`clean_stamp={}`)",
         verify.head_sha, stamp_label, verify.clean_stamp
     ));
+    let step_details = if verify.checks.steps.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = verify
+            .checks
+            .steps
+            .iter()
+            .map(|s| format!("`{}`={}", s.command, s.passed))
+            .collect();
+        format!(" [{}]", list.join(", "))
+    };
     lines.push(format!(
-        "- Checks (`{}`): check={}, clippy={}, test={} ({} passed, {} failed), anti-tautology={}",
+        "- Checks (`{}`): check={}, lint={}, test={} ({} passed, {} failed), anti-tautology={}{step_details}",
         verify.checks.scope,
         verify.checks.check_ok,
         verify.checks.clippy_ok,

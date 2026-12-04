@@ -12,7 +12,7 @@ use anvil_intent::{
     AttentionState, CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, OpenFindingInput,
     RecordVerifyRunInput, TaskMode, TaskStatus, TaskTier,
 };
-use anvil_verify::{CheckSummary, StampStatus, VerifyReport};
+use anvil_verify::{CheckSummary, StampStatus, VerifyLanguage, VerifyReport, VerifyStep};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use tempfile::TempDir;
@@ -358,17 +358,44 @@ fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
         stamp_status: StampStatus::Clean,
         timestamp: task.created_at,
         checks: CheckSummary {
-            scope: "workspace".to_string(),
+            scope: "typescript".to_string(),
+            languages: vec![VerifyLanguage::Typescript],
             check_ok: true,
             clippy_ok: true,
             test_ok: true,
             anti_tautology_ok: true,
             tests_passed: 3,
-            tests_failed: 0,
-            tests_ignored: 0,
-            failing_tests: vec![],
-            diagnostics: vec![],
-            lint_violations: vec![],
+            steps: vec![
+                VerifyStep {
+                    language: VerifyLanguage::Typescript,
+                    kind: "format".to_string(),
+                    label: "Format (Bun)".to_string(),
+                    command: "bun fmt --no-script".to_string(),
+                    passed: true,
+                },
+                VerifyStep {
+                    language: VerifyLanguage::Typescript,
+                    kind: "typecheck".to_string(),
+                    label: "Typecheck (Bun)".to_string(),
+                    command: "bun check --no-script".to_string(),
+                    passed: true,
+                },
+                VerifyStep {
+                    language: VerifyLanguage::Typescript,
+                    kind: "lint".to_string(),
+                    label: "Linter (Bun)".to_string(),
+                    command: "bun lint --no-script --max-warnings=0".to_string(),
+                    passed: true,
+                },
+                VerifyStep {
+                    language: VerifyLanguage::Typescript,
+                    kind: "test".to_string(),
+                    label: "Tests (Bun)".to_string(),
+                    command: "bun test".to_string(),
+                    passed: true,
+                },
+            ],
+            ..Default::default()
         },
         verified_facts: vec!["All checks passed".to_string()],
         inferences: vec![],
@@ -390,6 +417,11 @@ fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
         handle_key_event(&mut app, key(KeyCode::Char(tab_key)));
         compact.draw(|f| ui::render(f, &app)).unwrap();
         assert_eq!(rounded_card_origins(&compact), compact_corners);
+        if tab_key == '3' {
+            let txt = buffer_text(&compact);
+            assert!(txt.contains("Format (Bun)"));
+            assert!(txt.contains("Typecheck (Bun)"));
+        }
     }
 
     // Now approving via `A` closes the task cleanly and shows APPROVED on Overview.

@@ -79,17 +79,20 @@ enum Commands {
         action: CtxCmd,
     },
 
-    /// Run HEAD-stamped cargo check, clippy, test, and AST anti-tautology test lints.
+    /// Run HEAD-stamped verification checks (Rust Cargo, Python uv/ty/ruff, TypeScript bun).
     Verify {
         #[arg(long)]
         task: Option<String>,
         #[arg(long)]
         package: Option<String>,
+        /// Language toolchain override (`rust`, `python`, `typescript`); auto-detected if omitted.
+        #[arg(long)]
+        lang: Option<String>,
         #[arg(long)]
         base_ref: Option<String>,
         #[arg(long)]
         scan_all_tests: bool,
-        /// Inspect persisted stamp validity without re-running Cargo.
+        /// Inspect persisted stamp validity without re-running checks.
         #[arg(long)]
         status_only: bool,
     },
@@ -713,6 +716,7 @@ fn main() -> Result<()> {
         Commands::Verify {
             task,
             package,
+            lang,
             base_ref,
             scan_all_tests,
             status_only,
@@ -725,6 +729,7 @@ fn main() -> Result<()> {
                     VerifyOptions {
                         task_id: task,
                         package,
+                        lang,
                         base_ref,
                         scan_all_tests,
                     },

@@ -603,7 +603,7 @@ impl AnvilMcpServer {
 
     #[tool(
         name = "verify_run",
-        description = "Run cargo check, cargo clippy -- -D warnings, cargo test, and AST anti-tautology test lints; returns HEAD-stamped epistemic output (verified_facts, inferences, unverified_assumptions, blocker)."
+        description = "Run HEAD-stamped verification across Rust (cargo check/clippy/test + AST anti-tautology), Python (uv ruff format, ty check, ruff check, pytest/unittest), or TypeScript (bun fmt, bun check, bun lint, bun test); returns epistemic output (verified_facts, inferences, unverified_assumptions, blocker)."
     )]
     async fn verify_run_tool(
         &self,
@@ -615,6 +615,7 @@ impl AnvilMcpServer {
                 VerifyOptions {
                     task_id: params.task_id,
                     package: params.package,
+                    lang: params.lang,
                     base_ref: params.base_ref,
                     scan_all_tests: params.scan_all_tests.unwrap_or(false),
                 },

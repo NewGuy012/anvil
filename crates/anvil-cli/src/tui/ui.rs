@@ -434,7 +434,7 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
             Some(StampStatus::Failed) => (
                 "CHECKS FAILED",
                 VerdictTone::Blocked,
-                "Compile, clippy, or tests failed. Review errors in Verify tab.".to_string(),
+                "Typecheck, linter, or tests failed. Review errors in Verify tab.".to_string(),
                 vec![("3", "View errors"), ("v", "Re-run verify"), ("R", "Request changes")],
             ),
             Some(StampStatus::StaleModified | StampStatus::StaleHeadMoved) => (
@@ -882,31 +882,49 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 }
             }
         };
-        check_items.push(check_list_item(
-            "Compile",
-            "cargo check",
-            state_for(v.checks.check_ok),
-        ));
-        check_items.push(check_list_item(
-            "Linter",
-            "cargo clippy -- -D warnings",
-            state_for(v.checks.clippy_ok),
-        ));
-        let test_sub = if v.stamp_status == StampStatus::Missing {
-            "cargo test".to_string()
+        if v.checks.steps.is_empty() {
+            check_items.push(check_list_item(
+                "Compile",
+                "cargo check",
+                state_for(v.checks.check_ok),
+            ));
+            check_items.push(check_list_item(
+                "Linter",
+                "cargo clippy -- -D warnings",
+                state_for(v.checks.clippy_ok),
+            ));
+            let test_sub = if v.stamp_status == StampStatus::Missing {
+                "cargo test".to_string()
+            } else {
+                format!("{} passed, {} failed", v.checks.tests_passed, v.checks.tests_failed)
+            };
+            check_items.push(check_list_item(
+                "Tests",
+                &test_sub,
+                state_for(v.checks.test_ok),
+            ));
+            check_items.push(check_list_item(
+                "Test quality",
+                "AST anti-tautology lint",
+                state_for(v.checks.anti_tautology_ok),
+            ));
         } else {
-            format!("{} passed, {} failed", v.checks.tests_passed, v.checks.tests_failed)
-        };
-        check_items.push(check_list_item(
-            "Tests",
-            &test_sub,
-            state_for(v.checks.test_ok),
-        ));
-        check_items.push(check_list_item(
-            "Test quality",
-            "AST anti-tautology lint",
-            state_for(v.checks.anti_tautology_ok),
-        ));
+            let single_test_step = v.checks.steps.iter().filter(|s| s.kind == "test").count() == 1;
+            for step in &v.checks.steps {
+                let detail = if step.kind == "test"
+                    && single_test_step
+                    && v.stamp_status != StampStatus::Missing
+                {
+                    format!(
+                        "{} ({} passed, {} failed)",
+                        step.command, v.checks.tests_passed, v.checks.tests_failed
+                    )
+                } else {
+                    step.command.clone()
+                };
+                check_items.push(check_list_item(&step.label, &detail, state_for(step.passed)));
+            }
+        }
         check_items.push(ListItem::new(vec![
             Line::from(""),
             kv_line(
@@ -989,7 +1007,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
     } else {
         right_lines.push(Line::from(Span::styled(
-            "Press `v` to run compile, clippy, test, and AST checks.",
+            "Press `v` to run verification checks.",
             Style::default().fg(TEXT_MUTED),
         )));
     }
@@ -1035,7 +1053,7 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             title: "Verification Verdict",
             verdict: "RUNNING CHECKS...".to_string(),
             tone: VerdictTone::Info,
-            summary: "Executing cargo check, clippy, cargo test, and AST test quality checks.".to_string(),
+            summary: "Executing format, typecheck, lint, and test verification checks.".to_string(),
             secondary: None,
             actions: vec![("r", "Refresh")],
         };
@@ -1053,13 +1071,18 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
     };
 
     let short_head = &v.head_sha[..v.head_sha.len().min(7)];
+    let total_steps = if v.checks.steps.is_empty() {
+        4
+    } else {
+        v.checks.steps.len()
+    };
     match v.stamp_status {
         StampStatus::Clean => DecisionCard {
             title: "Verification Verdict",
             verdict: "VERIFIED ON HEAD".to_string(),
             tone: VerdictTone::Ready,
             summary: format!(
-                "All 4 checks passed ({} test(s)) on commit {short_head} with no uncommitted edits.",
+                "All {total_steps} checks passed ({} test(s)) on commit {short_head} with no uncommitted edits.",
                 v.checks.tests_passed
             ),
             secondary: Some(format!("HEAD {short_head}")),
@@ -1070,7 +1093,7 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
                 .blocker
                 .as_ref()
                 .map(|b| format!("{} — {}", b.condition, b.action_needed))
-                .unwrap_or_else(|| "One or more Cargo or AST lint checks failed.".to_string());
+                .unwrap_or_else(|| "One or more verification checks failed.".to_string());
             DecisionCard {
                 title: "Verification Verdict",
                 verdict: "CHECKS FAILED".to_string(),
@@ -1100,7 +1123,7 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             title: "Verification Verdict",
             verdict: "UNVERIFIED".to_string(),
             tone: VerdictTone::Warn,
-            summary: "Run verification to prove compile, clippy, and tests pass on HEAD.".to_string(),
+            summary: "Run verification to prove typecheck, lint, and tests pass on HEAD.".to_string(),
             secondary: Some(format!("HEAD {short_head}")),
             actions: vec![("v", "Run checks")],
         },

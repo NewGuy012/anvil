@@ -15,36 +15,65 @@
 
 ---
 
-`anvil` is a single-binary CLI, terminal dashboard, and MCP server (built for Google Antigravity) that keeps AI agents organized, isolated, and verifiable.
+`anvil` is a single-binary CLI, terminal dashboard (`anvil ui`), and local stdio MCP server built for **Google Antigravity**. It acts as a shared control plane in `.anvil/` between you and AI coding agents so agent work stays isolated, safe, and provably verified.
 
 <p align="center">
   <img src="docs/assets/anvil-ui.png" alt="anvil ui supervision dashboard" width="840" />
 </p>
 
+## Why `anvil`?
+
+Relying on prompt instructions alone when letting AI agents edit a repository leads to four common failures:
+
+- **Blast-radius creep & collisions:** Agents touch unrelated files or collide with your working tree.
+- **Destructive Git accidents:** Commands like `git reset`, `stash`, `clean`, `--amend`, or force-push can wipe out work.
+- **Unverified or hollow claims:** Agents report "tests pass" from stale runs or write tautological tests with no real assertions.
+- **Noisy supervision:** Tracking handoffs, code-review feedback, and release readiness across long chat transcripts doesn't scale.
+
+`anvil` moves these rules out of prompts and enforces them mechanically in `.anvil/` (SQLite WAL + JSONL + Git worktrees).
+
 ## What it does
 
-- **Isolates edits:** Runs tasks in separate Git worktrees (`.anvil/worktrees/<task_id>`) with file-path allowlists (`owned_paths`).
-- **Blocks Git accidents:** Guards against destructive Git commands (`reset`, `stash`, `clean`, `--amend`, force-push) unless you issue a temporary override token.
-- **Verifies real behavior** *(Rust/Cargo)*: Runs `cargo check`, `clippy`, `cargo test`, and AST checks for hollow/fake tests, stamped to `HEAD`.
-- **Manages tasks & reviews:** Tracks task handoffs, local code-review findings, learnings, and clean 3-section PR summaries (`Outcome`, `Verification`, `Risk`).
-- **Live supervision TUI:** `anvil ui` gives you a 5-tab dashboard to monitor agents, inspect diffs/leases, trigger checks, and approve work.
+| Capability | How it helps |
+| :--- | :--- |
+| **Isolated Worktrees & Path Leases** | Runs each task in `.anvil/worktrees/<task_id>` with `owned_paths` glob allowlists (`.anvil/leases/<task_id>.json`) audited before/after edits and on commit. |
+| **Mechanical Git Guardrails** | `anvil git-guard` blocks destructive Git commands (`reset`, `stash`, `clean`, `--amend`, force/delete `push`) unless you mint a short-lived `0600` override token (`anvil git-override` or `o` in `anvil ui`). |
+| **`HEAD`-Stamped Verification** *(Rust, Python, TypeScript)* | `anvil verify` auto-detects your stack (or takes `--lang`) and stamps results to `HEAD` + `blake3` tree digest:<br>• **Rust:** `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and AST anti-tautology test lints.<br>• **Python:** auto-format (`uv run ruff format`), typecheck (`uv run ty check`), lint (`uv run ruff check`), and tests (`uv run pytest` / `unittest`).<br>• **TypeScript:** auto-format (`bun fmt --no-script`), typecheck (`bun check --no-script`), lint (`bun lint --no-script --max-warnings=0`), and tests (`bun test`). |
+| **Local AI Code Review** | Configured via [`REVIEW.md`](REVIEW.md), `anvil review` queues commit diffs with AST blast-radius context, runs Antigravity subagents (`--reviewer`) or CLI panels (`anvil review run`), deduplicates findings, and tracks patches/rebuttals/learnings. |
+| **Live Supervision TUI (`anvil ui`)** | 5-tab cockpit (`Overview`, `Worktrees`, `Verify`, `Findings`, `Summary & PR`) polling `.anvil/` every 2s so you can monitor agents, verify `HEAD`, resolve or patch findings, approve tasks, and build clean `Outcome` / `Verification` / `Risk` PR summaries (`anvil pr-bundle`). |
 
 ## Quickstart
 
-```bash
-# 1. Install onto PATH
-cargo install --path crates/anvil-cli
+1. **Install `anvil` onto `$PATH`:**
 
-# 2. Initialize a repository (skips existing files)
-cd /path/to/your-repo
-anvil init
-anvil doctor
+   ```bash
+   cargo install --path crates/anvil-cli
+   ```
 
-# 3. Launch the live supervision dashboard
-anvil ui
-```
+2. **Initialize a repository** (non-destructive; skips existing files):
 
-Run `anvil --help` to see all CLI commands (`intent`, `worktree`, `verify`, `review`, `finding`, `learning`, `pr-bundle`, `git-guard`, `hooks`, `ui`).
+   ```bash
+   cd /path/to/your-repo
+   anvil init
+   anvil doctor
+   anvil hooks install   # optional: pre-commit lease audit + post-commit event log
+   ```
+
+   *(For Rust, Python, or TypeScript repos, `anvil hooks install --pre-push` also blocks `git push` until `HEAD` verification is clean.)*
+
+3. **Attach `anvil` in Antigravity:**
+
+   `anvil init` scaffolds [`.agents/mcp_config.json`](.agents/mcp_config.json) with read-write (`anvil`), review-ledger-only (`anvil-reviewer` via `--reviewer`), and strict read-only (`anvil-readonly` via `--read-only`) server definitions. Register `anvil` in your Antigravity MCP settings so sessions attach its tools.
+
+4. **Supervise live in `anvil ui`** (recommended):
+
+   ```bash
+   anvil ui
+   ```
+
+   - Press **`n`** to create a task with `owned_paths` globs, then **`w`** to open `.anvil/worktrees/<task_id>`.
+   - Let your Antigravity agent claim the task and edit inside that worktree.
+   - Use Tabs **`1`–`5`**: press **`v`** to run `HEAD` verification, **`a`** / **`x`** / **`W`** / **`l`** on Tab 4 to apply patches, resolve, skip, or suppress false positives, and **`A`** to approve and close once checks pass and open findings hit `0`.
 
 <details>
 <summary>Example CLI task workflow</summary>
@@ -52,23 +81,27 @@ Run `anvil --help` to see all CLI commands (`intent`, `worktree`, `verify`, `rev
 ```bash
 anvil intent create --title "Harden parser" --own "src/**"
 anvil worktree open ANV-1 --own "src/**"
-anvil worktree exec ANV-1 --audit -- cargo test
+anvil worktree exec ANV-1 --audit -- cargo test   # or `uv run pytest` / `bun test`
 anvil verify --task ANV-1
-anvil intent close ANV-1 --evidence "tests and clippy clean"
+anvil intent close ANV-1 --evidence "verification clean on HEAD"
 anvil pr-bundle --task ANV-1
 ```
 
 </details>
 
-## Antigravity MCP & Compatibility
+Run `anvil --help` to see all CLI commands (`mcp`, `intent`, `worktree`, `git-guard`, `git-override`, `ctx`, `verify`, `finding`, `review`, `learning`, `pr-bundle`, `doctor`, `statusline`, `stats`, `ui`, `init`, `hooks`).
 
-- **MCP modes:** `anvil init` generates [`.agents/mcp_config.json`](.agents/mcp_config.json) with read-write (`anvil`), review-only (`--reviewer`), and strict read-only (`--read-only`) servers. Register `anvil` in your Antigravity MCP settings to attach it across sessions.
-- **Non-Rust repos:** Task tracking, worktrees, path leases, `git-guard`, findings, `anvil ui`, and `pr-bundle` work in **any** Git repo. Only `anvil verify` and `anvil ctx pack` are Rust/Cargo-specific (pass `--force` to `anvil intent close`).
+## Compatibility
+
+- **Full verification & workflow:** Rust (`cargo`), Python (`uv`, `ruff`, `ty`), and TypeScript (`bun` toolchain). Auto-formatting in Python and TypeScript is automatically scoped to `owned_paths` when an active task lease exists.
+- **Any other Git repository:** Task tracking (`intent`), worktree isolation, `owned_paths` leases, `git-guard` / `git-override`, `pre-commit` / `post-commit` hooks, code-review queues & findings, `anvil ui`, `statusline`, `stats`, and `pr-bundle` all work out of the box (skip `--pre-push` and pass `--force` to `anvil intent close`).
+- **Currently Rust-only:** `anvil ctx pack` and AST anti-tautology test scanning operate on `*.rs` files via `tree-sitter-rust`.
 
 ## Documentation
 
 - [Supervision & Integration Guide](docs/architecture/antigravity-supervision.md) — Architecture, `anvil ui` controls, and existing-repo setup.
 - [Architecture Overview](docs/architecture/overview.md) — Crate layout, `.anvil/` storage, and permissions baseline.
+- [Local AI Code Review Engine](docs/architecture/review-engine.md) — Review queues, panel synthesis, learnings, and refine loop.
 
 ## License
 

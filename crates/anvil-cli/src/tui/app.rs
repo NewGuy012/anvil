@@ -421,6 +421,7 @@ impl App {
                 VerifyOptions {
                     task_id,
                     package: None,
+                    lang: None,
                     base_ref: None,
                     scan_all_tests: false,
                 },

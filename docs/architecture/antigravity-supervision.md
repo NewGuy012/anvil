@@ -120,7 +120,9 @@ flowchart TD
     Hooks --> Lang{"Existing repo language?"}
 
     Lang -->|"Rust / Cargo"| RustFlow["Full stack: tasks, worktrees, git-guard, ui, ctx pack, verify (cargo + AST lint), --pre-push"]
-    Lang -->|"Non-Rust (JS, Python, Go, etc.)"| GenericFlow["Git & workflow stack: tasks, worktrees, leases, git-guard, findings, ui, pr-bundle (pass --force on close; skip verify & ctx pack)"]
+    Lang -->|"Python (uv, Ruff, ty)"| PyFlow["Full verify + workflow: tasks, worktrees, leases, git-guard, ui, verify (uv ruff format, ty check, ruff check, pytest/unittest), --pre-push"]
+    Lang -->|"TypeScript (bun)"| TsFlow["Full verify + workflow: tasks, worktrees, leases, git-guard, ui, verify (bun fmt, bun check, bun lint, bun test), --pre-push"]
+    Lang -->|"Other (Go, C++, etc.)"| GenericFlow["Git & workflow stack: tasks, worktrees, leases, git-guard, findings, ui, pr-bundle (pass --force on close; skip verify & ctx pack)"]
 ```
 
 ### Step-by-Step Setup
@@ -147,7 +149,7 @@ flowchart TD
 3. **Install non-destructive Git hooks (optional):**
    ```bash
    anvil hooks install            # pre-commit lease audit + post-commit event log
-   # Rust repos only:
+   # Rust, Python (uv/ruff/ty), or TypeScript (bun) repos:
    anvil hooks install --pre-push # also blocks git push until HEAD verify stamp is clean
    ```
    Hook blocks are wrapped in `# >>> anvil-managed-hook >>>` markers so existing `.git/hooks/*` scripts stay intact (`anvil hooks uninstall` removes only `anvil`'s block).
@@ -155,9 +157,12 @@ flowchart TD
 4. **Run tasks with `anvil ui`:**
    Open `anvil ui` in the repo root (it opens cleanly even before `.anvil/state.db` exists), press `n` to create a task with `owned_paths` globs, press `w` to open `.anvil/worktrees/<task_id>`, and let your Antigravity agent work inside that worktree.
 
-### Compatibility Scope for Non-Rust Repositories
+### Compatibility Scope by Language
 
 - **Works in any Git repository:** `intent` ledger, Scale Router (`quick`/`standard`/`arch`), timed claims, `handoff` (`!HUMAN`/`!AGENT`), `worktree` isolation & `owned_paths` glob leases, `git-guard` / `git-override`, `pre-commit` / `post-commit` hooks, `finding` ledger, `ctx fence`, `doctor`, `init`, `ui`, `statusline`, `stats`, and `pr-bundle`.
-- **Currently Rust/Cargo-specific:**
-  - `anvil verify` runs `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and `tree-sitter-rust` anti-tautology test lints. In non-Rust repos, do not enable `anvil hooks install --pre-push` and pass `--force` when closing tasks via `anvil intent close`.
-  - `anvil ctx pack` scans `*.rs` files using `tree-sitter-rust`.
+- **Supported by `anvil verify`:**
+  - **Rust:** `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and `tree-sitter-rust` AST anti-tautology test lints.
+  - **Python:** auto-format (`uv run ruff format`), typecheck (`uv run ty check`), lint (`uv run ruff check`), and tests (`uv run pytest`, falling back to `uv run python -m unittest discover`).
+  - **TypeScript:** auto-format (`bun fmt --no-script`), typecheck (`bun check --no-script`), lint (`bun lint --no-script --max-warnings=0`), and tests (`bun test`).
+  - *(Auto-formatting in Python/TypeScript is scoped to `owned_paths` when a task lease is active. In other ecosystems like Go/C++, skip `--pre-push` and pass `--force` to `anvil intent close`.)*
+- **Currently Rust-only:** `anvil ctx pack` and AST anti-tautology test scanning operate on `*.rs` files via `tree-sitter-rust`.

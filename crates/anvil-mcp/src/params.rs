@@ -125,6 +125,8 @@ pub struct VerifyParams {
     pub task_id: Option<String>,
     /// Optional Cargo package scope (`-p <package>`).
     pub package: Option<String>,
+    /// Optional toolchain language override (`rust`, `python`, `typescript`); auto-detected if omitted.
+    pub lang: Option<String>,
     /// Base ref for AST anti-tautology diff scanning.
     pub base_ref: Option<String>,
     /// Scan all tests in the repository instead of only diff-modified tests.

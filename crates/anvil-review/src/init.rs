@@ -24,7 +24,7 @@ const STARTER_AGENTS_MD: &str = "\
 const STARTER_RULE_MD: &str = "\
 ---
 trigger: glob
-globs: \"**/*.rs, Cargo.toml\"
+globs: \"**/*.rs, **/*.py, **/*.ts, **/*.tsx, Cargo.toml, pyproject.toml, package.json, tsconfig.json\"
 description: \"Baseline engineering and verification standards.\"
 ---
 # Engineering Standards
@@ -51,7 +51,7 @@ description: Run AST-aware code review with walkthroughs, Mermaid diagrams, and 
 # Code Review
 
 1. Call `anvil.review_pack` for the active task or branch to collect enclosing AST, blast radius, verify status, and learnings.
-2. Skip compiler/clippy/AST-lint issues already checked by `anvil.verify_run`.
+2. Skip compiler, typecheck, linter, formatting, or AST-lint issues already checked by `anvil.verify_run`.
 3. Emit structured JSON with layer-ordered walkthrough, Mermaid diagram (when multi-module control flow changed), and line-anchored findings via `anvil.review_ingest` or `anvil.finding_open`.
 ";
 

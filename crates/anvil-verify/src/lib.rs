@@ -8,7 +8,7 @@ pub mod runner;
 pub use anti_tautology::lint_tests_in_diff;
 pub use error::{Result, VerifyError};
 pub use model::{
-    Blocker, CheckSummary, LintViolationKind, StampStatus, TestLintViolation, VerifyOptions,
-    VerifyReport,
+    Blocker, CheckSummary, LintViolationKind, StampStatus, TestLintViolation, VerifyLanguage,
+    VerifyOptions, VerifyReport, VerifyStep,
 };
-pub use runner::{compute_tree_blake3, verify_run, verify_status};
+pub use runner::{compute_tree_blake3, detect_languages, verify_run, verify_status};

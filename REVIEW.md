@@ -1,4 +1,5 @@
 ---
+auto_enqueue_on_commit: false
 min_severity: low
 min_confidence: medium
 default_lenses: [correctness, security, design, duplication, complexity, tests]

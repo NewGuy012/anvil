@@ -58,7 +58,7 @@ sequenceDiagram
     participant M as anvil mcp and .anvil
     participant G as Git Worktree and Verify
 
-    H->>M: anvil init and anvil doctor
+    H->>M: anvil init (scaffolds, installs hooks, runs doctor)
     M-->>A: AGENTS.md, rules, and skills discovered
 
     H->>M: Create task ANV-1 with owned_paths globs
@@ -86,11 +86,11 @@ sequenceDiagram
 
 ### How You Supervise in `anvil ui`
 
-Launch `anvil ui` (or `anvil tui`) in a terminal split alongside your Antigravity session. It polls `.anvil/` and Git every 2 seconds across five tabs (`1`–`5` or `Tab`), each using a consistent flex layout (left queue/checklist, top-right Decision Card, bottom-right details):
+Launch `anvil` (or `anvil ui` / `anvil tui`) in a terminal split alongside your Antigravity session. It polls `.anvil/` and Git every 2 seconds across five tabs (`1`–`5` or `Tab`), each using a consistent flex layout (left queue/checklist, top-right Decision Card, bottom-right details):
 
 | Tab | What You Supervise | Operator Actions |
 | --- | --- | --- |
-| **`1 Overview`** | Task queue (`REVIEW` / `AGENT` attention flags), top-right approval verdict (`READY TO APPROVE`, `NEEDS REVIEW`, `BLOCKED`, `APPROVED`), handoff note, and recent activity. | `A` approve & close · `R` request changes · `n` new task · `s` cycle status · `m` toggle `RO`/`RW` · `w` open worktree |
+| **`1 Overview`** | Task queue (`REVIEW` / `AGENT` attention flags), workspace onboarding card when uninitialized (`REPO NOT INITIALIZED`), top-right approval verdict (`READY TO APPROVE`, `NEEDS REVIEW`, `BLOCKED`, `APPROVED`), handoff note, and recent activity. | `I` init repo · `A` approve & close · `R` request changes · `n` new task · `s` cycle status · `m` toggle `RO`/`RW` · `w` open worktree |
 | **`2 Worktrees`** | Isolated `.anvil/worktrees/<task_id>` checkouts, dirty file list, live **`LEASE VIOLATION`** alerts for edits outside `owned_paths`, and Git override token status. | `X` close/prune worktree · `o` issue 120s `ANVIL_GIT_OVERRIDE_TOKEN` |
 | **`3 Verify`** | Structured check suite (`Compile`, `Linter`, `Tests`, `Test quality`), `HEAD` verdict (`VERIFIED ON HEAD`, `CHECKS FAILED`, `STALE`, `UNVERIFIED`), and diagnostics / verified facts. | `v` trigger async `verify_run` · `A` approve task · `j`/`k` scroll diagnostics |
 | **`4 Findings`** | Code-review findings queue, severity verdict, suggested fix diff, source context, discussion comments, and walkthrough/Mermaid view. | `a` apply patch · `x` resolve · `W` skip · `c` comment · `l` save rule · `f` filter · `L` walkthrough |
@@ -99,8 +99,8 @@ Launch `anvil ui` (or `anvil tui`) in a terminal split alongside your Antigravit
 ### Mechanical Guardrails (Enforced Beyond Prompts)
 
 - **Destructive-Git block & override (`anvil git-guard` / `anvil git-override`):** Blocks `reset`, `stash`, `clean`, `commit --amend`, force/delete `push`, and `-c`/`--config-env`/`--exec-path` overrides unless an operator mints a short-lived `0600` token in `.anvil/override_token.json` (`o` in `anvil ui`, or `anvil git-override --ttl-secs 120`) and exports `ANVIL_GIT_OVERRIDE_TOKEN`.
-- **Non-destructive Git hooks (`anvil hooks install`):**
-  - `pre-commit`: runs `worktree audit` inside `.anvil/worktrees/<task_id>` to catch `owned_paths` violations before committing.
+- **Non-destructive Git hooks (`anvil init` / `anvil hooks install`):**
+  - `pre-commit`: installed automatically by `anvil init` in Git repos (`--no-hooks` skips); runs `worktree audit` inside `.anvil/worktrees/<task_id>` to catch `owned_paths` violations before committing.
   - `post-commit`: logs commits into `.anvil/events.jsonl`.
   - `--pre-push` (optional): blocks `git push` unless `anvil verify --status-only` is clean on `HEAD`.
 - **Read-only reviewer MCP (`--read-only`):** `anvil mcp --workspace . --read-only` physically omits all 10 mutating tools and never writes `.anvil/` on disk, letting a reviewer agent audit tasks, diffs, and `ctx_pack` bundles without write access.

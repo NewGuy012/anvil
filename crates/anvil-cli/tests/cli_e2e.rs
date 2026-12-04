@@ -443,3 +443,59 @@ fn cli_review_pack_ingest_apply_learnings_statusline_and_reviewer_mcp_end_to_end
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn cli_init_installs_hooks_runs_doctor_and_respects_flags() {
+    let dir = init_git_repo();
+
+    let no_hooks_out = Command::new(anvil_bin())
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["init", "--no-hooks"])
+        .output()
+        .unwrap();
+    assert!(no_hooks_out.status.success(), "{:?}", no_hooks_out);
+    let stdout = String::from_utf8_lossy(&no_hooks_out.stdout);
+    assert!(stdout.contains("anvil hooks: skipped (--no-hooks)"), "{stdout}");
+    assert!(stdout.contains("anvil doctor: ok=true"), "{stdout}");
+    assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+
+    let json_out = Command::new(anvil_bin())
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["init", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "{:?}", json_out);
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let hooks: Vec<&str> = report["hooks_installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(hooks.contains(&"pre-commit"));
+    assert!(hooks.contains(&"post-commit"));
+    assert!(!hooks.contains(&"pre-push"));
+    assert_eq!(report["doctor"]["ok"].as_bool(), Some(true));
+    assert!(dir.path().join(".git/hooks/pre-commit").exists());
+    assert!(dir.path().join(".git/hooks/post-commit").exists());
+    assert!(!dir.path().join(".git/hooks/pre-push").exists());
+
+    let push_out = Command::new(anvil_bin())
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["init", "--pre-push", "--json"])
+        .output()
+        .unwrap();
+    assert!(push_out.status.success(), "{:?}", push_out);
+    let push_report: Value = serde_json::from_slice(&push_out.stdout).unwrap();
+    let push_hooks: Vec<&str> = push_report["hooks_installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(push_hooks.contains(&"pre-push"));
+    assert!(dir.path().join(".git/hooks/pre-push").exists());
+}

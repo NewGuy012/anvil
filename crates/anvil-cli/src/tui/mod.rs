@@ -185,6 +185,7 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
         KeyCode::Char('x') => app.resolve_selected_finding(FindingStatus::Resolved),
         KeyCode::Char('W') => app.resolve_selected_finding(FindingStatus::WontFix),
         KeyCode::Char('o') => app.issue_git_override(),
+        KeyCode::Char('I') => app.init_workspace_in_tui(),
         _ => {}
     }
 }

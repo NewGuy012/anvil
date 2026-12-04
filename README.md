@@ -55,22 +55,23 @@ Relying on prompt instructions alone when letting AI agents edit a repository le
    ```bash
    cd /path/to/your-repo
    anvil init
-   anvil doctor
-   anvil hooks install   # optional: pre-commit lease audit + post-commit event log
    ```
 
-   *(For Rust, Python, or TypeScript repos, `anvil hooks install --pre-push` also blocks `git push` until `HEAD` verification is clean.)*
+   One command scaffolds `AGENTS.md`, `CLAUDE.md`, `.agents/`, updates `.gitignore`, installs `pre-commit` + `post-commit` hooks inside Git repos (pass `--no-hooks` to skip or `--pre-push` to block `git push` until `HEAD` verification is clean), and runs `doctor`. *(Or launch bare `anvil` and press **`I`** in the TUI Overview.)*
 
 3. **Attach `anvil` in Antigravity:**
 
    `anvil init` scaffolds [`.agents/mcp_config.json`](.agents/mcp_config.json) with read-write (`anvil`), review-ledger-only (`anvil-reviewer` via `--reviewer`), and strict read-only (`anvil-readonly` via `--read-only`) server definitions. Register `anvil` in your Antigravity MCP settings so sessions attach its tools.
 
-4. **Supervise live in `anvil ui`** (recommended):
+4. **Supervise live in `anvil`** (recommended):
 
    ```bash
-   anvil ui
+   anvil
    ```
 
+   *(Bare `anvil` opens the interactive TUI; `anvil ui` / `anvil tui` remain aliases.)*
+
+   - If a repo isn't initialized yet, press **`I`** on **Overview** to scaffold `.agents/`, `AGENTS.md`, hooks, and run `doctor`.
    - Press **`n`** to create a task with `owned_paths` globs, then **`w`** to open `.anvil/worktrees/<task_id>`.
    - Let your Antigravity agent claim the task and edit inside that worktree.
    - Use Tabs **`1`–`5`**: press **`v`** to run `HEAD` verification, **`a`** / **`x`** / **`W`** / **`l`** on Tab 4 to apply patches, resolve, skip, or suppress false positives, and **`A`** to approve and close once checks pass and open findings hit `0`.

@@ -1,15 +1,41 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use anvil_git::hooks_install;
 use serde::{Deserialize, Serialize};
 
+use crate::doctor::{DoctorReport, doctor_check};
 use crate::error::Result;
 
-/// Summary of files created or preserved by `anvil init`.
+/// Summary of files created, Git hooks installed, and health checks run by `anvil init`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitReport {
     pub created: Vec<String>,
     pub skipped: Vec<String>,
+    #[serde(default)]
+    pub hooks_installed: Vec<String>,
+    #[serde(default)]
+    pub doctor: Option<DoctorReport>,
+}
+
+/// Options controlling `anvil init` scaffolding, Git hook installation, and health checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitOptions {
+    pub force: bool,
+    pub install_hooks: bool,
+    pub pre_push: bool,
+    pub anvil_bin: Option<PathBuf>,
+}
+
+impl Default for InitOptions {
+    fn default() -> Self {
+        Self {
+            force: false,
+            install_hooks: true,
+            pre_push: false,
+            anvil_bin: None,
+        }
+    }
 }
 
 const STARTER_AGENTS_MD: &str = "\
@@ -76,9 +102,26 @@ const STARTER_MCP_JSON: &str = "\
 }
 ";
 
-/// Scaffolds Antigravity rules, skills, `AGENTS.md`, `CLAUDE.md` symlink, and `mcp_config.json`.
+/// Scaffolds Antigravity rules, skills, `AGENTS.md`, `CLAUDE.md` symlink, `mcp_config.json`,
+/// installs non-destructive Git hooks when inside a Git repository, and runs `doctor_check`.
 pub fn init_workspace(workspace_root: impl AsRef<Path>, force: bool) -> Result<InitReport> {
+    init_workspace_with_options(
+        workspace_root,
+        InitOptions {
+            force,
+            ..Default::default()
+        },
+    )
+}
+
+/// Scaffolds Antigravity rules, skills, `AGENTS.md`, `CLAUDE.md`, `mcp_config.json`,
+/// optionally installs Git hooks, and runs `doctor_check`.
+pub fn init_workspace_with_options(
+    workspace_root: impl AsRef<Path>,
+    options: InitOptions,
+) -> Result<InitReport> {
     let root = workspace_root.as_ref();
+    let force = options.force;
     let mut created = Vec::new();
     let mut skipped = Vec::new();
 
@@ -148,7 +191,20 @@ pub fn init_workspace(workspace_root: impl AsRef<Path>, force: bool) -> Result<I
         skipped.push(".gitignore".to_string());
     }
 
-    Ok(InitReport { created, skipped })
+    let hooks_installed = if options.install_hooks && root.join(".git").exists() {
+        hooks_install(root, options.anvil_bin.as_deref(), options.pre_push)?
+    } else {
+        Vec::new()
+    };
+
+    let doctor = Some(doctor_check(root)?);
+
+    Ok(InitReport {
+        created,
+        skipped,
+        hooks_installed,
+        doctor,
+    })
 }
 
 fn write_scaffold(

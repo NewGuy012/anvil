@@ -13,8 +13,9 @@ use anvil_intent::{
     TaskStatus, TaskTier, UpdateTaskInput,
 };
 use anvil_review::{
-    DoctorReport, PrBundle, apply_finding_patch, compact_findings, doctor_check, finding_comment,
-    finding_resolve, pr_bundle, promote_wontfix_to_learning, task_close,
+    DoctorReport, InitOptions, PrBundle, apply_finding_patch, compact_findings, doctor_check,
+    finding_comment, finding_resolve, init_workspace_with_options, pr_bundle,
+    promote_wontfix_to_learning, task_close,
 };
 use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
 
@@ -804,6 +805,51 @@ impl App {
                 let _ = self.refresh();
             }
             Err(e) => self.set_error(format!("Failed requesting changes: {e}")),
+        }
+    }
+
+    /// Returns true when the workspace is missing Anvil onboarding files.
+    pub fn needs_workspace_init(&self) -> bool {
+        !self.workspace_root.join("AGENTS.md").exists()
+            || !self.workspace_root.join(".agents/mcp_config.json").exists()
+            || !self.workspace_root.join(".agents/rules").is_dir()
+    }
+
+    /// Scaffolds `.agents/`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`, installs Git hooks, and refreshes.
+    pub fn init_workspace_in_tui(&mut self) {
+        let exe = std::env::current_exe().ok();
+        match init_workspace_with_options(
+            &self.workspace_root,
+            InitOptions {
+                force: false,
+                install_hooks: true,
+                pre_push: false,
+                anvil_bin: exe,
+            },
+        ) {
+            Ok(report) => {
+                let doc_ok = report.doctor.as_ref().is_some_and(|d| d.ok);
+                let hooks_msg = if report.hooks_installed.is_empty() {
+                    "no Git repo".to_string()
+                } else {
+                    format!("hooks: {}", report.hooks_installed.join(", "))
+                };
+                if doc_ok {
+                    self.set_info(format!(
+                        "Initialized repo ({} created, {}; doctor ok).",
+                        report.created.len(),
+                        hooks_msg
+                    ));
+                } else {
+                    self.set_error(format!(
+                        "Initialized repo ({} created, {}; doctor found issues — check Tab 5).",
+                        report.created.len(),
+                        hooks_msg
+                    ));
+                }
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Initialize repo failed: {e}")),
         }
     }
 

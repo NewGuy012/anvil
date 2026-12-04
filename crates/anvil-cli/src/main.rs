@@ -16,11 +16,11 @@ use anvil_intent::{
 };
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
-    IngestReviewInput, ReviewPackOptions, apply_finding_patch, build_review_packet,
-    compact_findings, doctor_check, enqueue_commit_review, finding_comment, finding_comment_list,
-    finding_list, finding_open, finding_resolve, generate_insights, ingest_review_output,
-    init_workspace, load_review_config, pr_bundle_with_walkthrough, refine_task, run_review_job,
-    task_close,
+    DoctorReport, IngestReviewInput, InitOptions, ReviewPackOptions, apply_finding_patch,
+    build_review_packet, compact_findings, doctor_check, enqueue_commit_review, finding_comment,
+    finding_comment_list, finding_list, finding_open, finding_resolve, generate_insights,
+    ingest_review_output, init_workspace_with_options, load_review_config,
+    pr_bundle_with_walkthrough, refine_task, run_review_job, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
 use clap::{Parser, Subcommand};
@@ -32,8 +32,9 @@ struct Cli {
     #[arg(long, global = true, default_value = ".")]
     workspace: PathBuf,
 
+    /// Subcommand to execute (defaults to launching the interactive TUI).
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -149,10 +150,16 @@ enum Commands {
     #[command(visible_alias = "tui")]
     Ui,
 
-    /// Scaffold AGENTS.md, CLAUDE.md symlink, .agents/rules, skills, and mcp_config.json.
+    /// Scaffold AGENTS.md, CLAUDE.md, .agents/, install Git hooks, and run doctor checks.
     Init {
         #[arg(long)]
         force: bool,
+        /// Skip automatic Git hook installation (pre-commit and post-commit).
+        #[arg(long)]
+        no_hooks: bool,
+        /// Also install the optional pre-push branch verification hook.
+        #[arg(long)]
+        pre_push: bool,
         #[arg(long)]
         json: bool,
     },
@@ -490,7 +497,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let ws = &cli.workspace;
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        return run_tui(ws);
+    };
+
+    match command {
         Commands::Mcp {
             read_only,
             reviewer,
@@ -1003,19 +1014,7 @@ fn main() -> Result<()> {
             if json {
                 print_json(&report)?;
             } else {
-                println!(
-                    "anvil doctor: ok={} checks_passed={} errors={} warnings={}",
-                    report.ok,
-                    report.checks_passed,
-                    report.errors.len(),
-                    report.warnings.len()
-                );
-                for err in &report.errors {
-                    println!("  [ERROR] {} ({}): {}", err.check, err.path, err.message);
-                }
-                for warn in &report.warnings {
-                    println!("  [WARN]  {} ({}): {}", warn.check, warn.path, warn.message);
-                }
+                print_doctor_summary(&report);
             }
             if !report.ok {
                 std::process::exit(1);
@@ -1059,8 +1058,22 @@ fn main() -> Result<()> {
         Commands::Ui => {
             run_tui(ws)?;
         }
-        Commands::Init { force, json } => {
-            let report = init_workspace(ws, force)?;
+        Commands::Init {
+            force,
+            no_hooks,
+            pre_push,
+            json,
+        } => {
+            let exe = std::env::current_exe().ok();
+            let report = init_workspace_with_options(
+                ws,
+                InitOptions {
+                    force,
+                    install_hooks: !no_hooks,
+                    pre_push,
+                    anvil_bin: exe,
+                },
+            )?;
             if json {
                 print_json(&report)?;
             } else {
@@ -1071,6 +1084,21 @@ fn main() -> Result<()> {
                 );
                 for f in &report.created {
                     println!("  + {f}");
+                }
+                if report.hooks_installed.is_empty() {
+                    if no_hooks {
+                        println!("anvil hooks: skipped (--no-hooks)");
+                    } else if !ws.join(".git").exists() {
+                        println!("anvil hooks: skipped (not a Git repository)");
+                    }
+                } else {
+                    println!(
+                        "anvil hooks: installed {}",
+                        report.hooks_installed.join(", ")
+                    );
+                }
+                if let Some(doc) = &report.doctor {
+                    print_doctor_summary(doc);
                 }
             }
         }
@@ -1088,4 +1116,52 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_doctor_summary(report: &DoctorReport) {
+    println!(
+        "anvil doctor: ok={} checks_passed={} errors={} warnings={}",
+        report.ok,
+        report.checks_passed,
+        report.errors.len(),
+        report.warnings.len()
+    );
+    for err in &report.errors {
+        println!("  [ERROR] {} ({}): {}", err.check, err.path, err.message);
+    }
+    for warn in &report.warnings {
+        println!("  [WARN]  {} ({}): {}", warn.check, warn.path, warn.message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_bare_invocation_defaults_to_none_subcommand_and_preserves_workspace_flag() {
+        let bare = Cli::try_parse_from(["anvil"]).unwrap();
+        assert!(bare.command.is_none());
+        assert_eq!(bare.workspace, PathBuf::from("."));
+
+        let scoped = Cli::try_parse_from(["anvil", "--workspace", "/tmp/demo"]).unwrap();
+        assert!(scoped.command.is_none());
+        assert_eq!(scoped.workspace, PathBuf::from("/tmp/demo"));
+
+        let init = Cli::try_parse_from(["anvil", "init", "--no-hooks", "--pre-push"]).unwrap();
+        match init.command {
+            Some(Commands::Init {
+                force,
+                no_hooks,
+                pre_push,
+                json,
+            }) => {
+                assert!(!force);
+                assert!(no_hooks);
+                assert!(pre_push);
+                assert!(!json);
+            }
+            other => panic!("expected Init command, got {other:?}"),
+        }
+    }
 }

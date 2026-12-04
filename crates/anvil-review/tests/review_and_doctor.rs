@@ -12,9 +12,9 @@ use anvil_review::{
     CompactActionKind, IngestReviewInput, ReviewPackOptions, apply_finding_patch,
     build_review_packet, compact_findings, doctor_check, enqueue_commit_review, finding_comment,
     finding_comment_list, finding_list, finding_open, finding_resolve, generate_insights,
-    ingest_review_output, init_workspace, load_review_config, parse_review_md, pr_bundle,
-    pr_bundle_with_walkthrough, promote_wontfix_to_learning, refine_task, run_review_job,
-    task_close,
+    ingest_review_output, init_workspace, init_workspace_with_options, load_review_config,
+    parse_review_md, pr_bundle, pr_bundle_with_walkthrough, promote_wontfix_to_learning,
+    refine_task, run_review_job, task_close, InitOptions,
 };
 use tempfile::TempDir;
 
@@ -628,4 +628,59 @@ panel_agents:
     // 3. Unknown frontmatter keys and unclosed delimiters fail cleanly.
     assert!(parse_review_md("---\nunknown_option: true\n---\n").is_err());
     assert!(parse_review_md("---\nmin_severity: high\n# missing close").is_err());
+}
+
+#[test]
+fn init_workspace_installs_git_hooks_and_runs_doctor() {
+    // 1. Non-git directory skips hook installation cleanly while passing doctor_check.
+    let non_git = TempDir::new().unwrap();
+    let non_git_report =
+        init_workspace_with_options(non_git.path(), InitOptions::default()).unwrap();
+    assert!(non_git_report.hooks_installed.is_empty());
+    assert!(non_git_report.doctor.as_ref().is_some_and(|d| d.ok));
+    assert!(non_git.path().join(".agents/mcp_config.json").exists());
+
+    // 2. Git repository respects `install_hooks: false`, then installs pre/post-commit by default.
+    let repo = TempDir::new().unwrap();
+    run_git(repo.path(), &["init"]);
+    let skipped = init_workspace_with_options(
+        repo.path(),
+        InitOptions {
+            install_hooks: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(skipped.hooks_installed.is_empty());
+    assert!(!repo.path().join(".git/hooks/pre-commit").exists());
+    assert!(skipped.doctor.as_ref().is_some_and(|d| d.ok));
+
+    let default_report = init_workspace(repo.path(), false).unwrap();
+    assert!(default_report
+        .hooks_installed
+        .contains(&"pre-commit".to_string()));
+    assert!(default_report
+        .hooks_installed
+        .contains(&"post-commit".to_string()));
+    assert!(!default_report
+        .hooks_installed
+        .contains(&"pre-push".to_string()));
+    assert!(repo.path().join(".git/hooks/pre-commit").exists());
+    assert!(repo.path().join(".git/hooks/post-commit").exists());
+    assert!(!repo.path().join(".git/hooks/pre-push").exists());
+    assert!(default_report.doctor.as_ref().is_some_and(|d| d.ok));
+
+    // 3. `pre_push: true` opts into pre-push hook installation.
+    let push_report = init_workspace_with_options(
+        repo.path(),
+        InitOptions {
+            pre_push: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(push_report
+        .hooks_installed
+        .contains(&"pre-push".to_string()));
+    assert!(repo.path().join(".git/hooks/pre-push").exists());
 }

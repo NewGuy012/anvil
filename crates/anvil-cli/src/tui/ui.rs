@@ -597,6 +597,14 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     // Top-right: Decision Card
     let card = match app.selected_task_ref() {
         Some(t) => evaluate_task_readiness(app, t),
+        None if app.needs_workspace_init() => DecisionCard {
+            title: "Workspace Onboarding",
+            verdict: "REPO NOT INITIALIZED".to_string(),
+            tone: VerdictTone::Warn,
+            summary: "No Anvil scaffolding found (.agents/, AGENTS.md). Initialize repo setup, Git hooks, and health checks in one step.".to_string(),
+            secondary: None,
+            actions: vec![("I", "Initialize repo"), ("n", "New task")],
+        },
         None => DecisionCard {
             title: "Approval Decision",
             verdict: "NO TASK SELECTED".to_string(),
@@ -619,6 +627,18 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     let Some(t) = app.selected_task_ref() else {
+        if app.needs_workspace_init() {
+            return vec![
+                Line::from(Span::styled(
+                    "Workspace is not initialized for Anvil yet.",
+                    Style::default().fg(WARN_FG),
+                )),
+                Line::from(Span::styled(
+                    "Press `I` to scaffold AGENTS.md, CLAUDE.md, .agents/, install Git hooks, and run doctor.",
+                    Style::default().fg(TEXT_MUTED),
+                )),
+            ];
+        }
         return vec![Line::from(Span::styled(
             "Select a task on the left or press `n` to create one.",
             Style::default().fg(TEXT_MUTED),
@@ -1690,6 +1710,12 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 
     let tab_hints: &[(&str, &str)] = match app.tab {
+        Tab::Overview if app.needs_workspace_init() => &[
+            ("I", "Init repo"),
+            ("n", "New"),
+            ("v", "Verify"),
+            ("r", "Refresh"),
+        ],
         Tab::Overview => &[
             ("j/k", "Select"),
             ("A", "Approve"),
@@ -1744,6 +1770,7 @@ fn render_help_modal(frame: &mut Frame<'_>) {
             "Tasks, Worktrees & Checks",
             Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
         )),
+        Line::from("  I                Initialize repo (.agents/, AGENTS.md, hooks, doctor)"),
         Line::from("  n / s / m        New task / Cycle status / Toggle read-only mode"),
         Line::from("  w / X            Open or close isolated worktree"),
         Line::from("  v / o / r        Run HEAD verify / Issue 120s git override / Refresh"),

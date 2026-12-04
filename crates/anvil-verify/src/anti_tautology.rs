@@ -127,6 +127,11 @@ fn collect_diff_line_ranges(
     repo_root: &Path,
     base_ref: Option<&str>,
 ) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
+    if let Some(r) = base_ref
+        && (r.is_empty() || r.starts_with('-') || r.contains('\0') || r.chars().any(char::is_whitespace))
+    {
+        return Err(VerifyError::Command(format!("invalid base_ref `{r}`")));
+    }
     let resolved_base = match base_ref {
         Some(r) => Some(r.to_string()),
         None => default_base_ref(repo_root)?,

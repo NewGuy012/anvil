@@ -376,7 +376,7 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
 
     // 8. Check .anvil/state.db integrity if initialized
     if root.join(".anvil/state.db").exists() {
-        match IntentStore::open(root) {
+        match IntentStore::open_readonly(root) {
             Ok(_) => checks_passed += 1,
             Err(e) => errors.push(DoctorIssue {
                 level: IssueLevel::Error,

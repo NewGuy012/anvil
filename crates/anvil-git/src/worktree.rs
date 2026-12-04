@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anvil_intent::{IntentStore, TaskStatus, UpdateTaskInput};
+use anvil_intent::{IntentStore, TaskStatus, UpdateTaskInput, validate_task_id};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -33,16 +33,7 @@ fn worktrees_dir(workspace_root: &Path) -> PathBuf {
 }
 
 fn sanitize_worktree_name(task_id: &str) -> Result<String> {
-    if task_id.is_empty()
-        || !task_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(GitError::InvalidPath(
-            task_id.to_string(),
-            "task_id must contain only [A-Za-z0-9._-]".to_string(),
-        ));
-    }
+    validate_task_id(task_id)?;
     Ok(task_id.to_string())
 }
 
@@ -157,6 +148,7 @@ pub fn worktree_list(workspace_root: impl AsRef<Path>) -> Result<Vec<WorktreeLea
 
 /// Loads a single worktree lease by task ID.
 pub fn get_lease(workspace_root: impl AsRef<Path>, task_id: &str) -> Result<WorktreeLease> {
+    validate_task_id(task_id)?;
     let lf = lease_file(workspace_root.as_ref(), task_id);
     if !lf.exists() {
         return Err(GitError::WorktreeNotFound(task_id.to_string()));
@@ -174,7 +166,22 @@ pub fn worktree_close(
     let workspace_root = workspace_root.as_ref();
     let lease = get_lease(workspace_root, task_id)?;
 
-    if lease.worktree_path.exists() {
+    let wt_dir = worktrees_dir(workspace_root);
+    if let Ok(meta) = fs::symlink_metadata(&lease.worktree_path) {
+        if meta.file_type().is_symlink() {
+            return Err(GitError::InvalidPath(
+                lease.worktree_path.display().to_string(),
+                "worktree path cannot be a symlink".to_string(),
+            ));
+        }
+        let canon_wt_dir = fs::canonicalize(&wt_dir)?;
+        let canon_wt = fs::canonicalize(&lease.worktree_path)?;
+        if !canon_wt.starts_with(&canon_wt_dir) || canon_wt == canon_wt_dir {
+            return Err(GitError::InvalidPath(
+                lease.worktree_path.display().to_string(),
+                "worktree path lies outside .anvil/worktrees".to_string(),
+            ));
+        }
         let wt_str = lease.worktree_path.to_string_lossy().into_owned();
         let _ = run_git_raw(workspace_root, &["worktree", "remove", "--force", &wt_str]);
         if lease.worktree_path.exists() {
@@ -313,23 +320,21 @@ fn normalize_rel_path(worktree_root: &Path, candidate: &Path) -> Result<PathBuf>
         ));
     }
 
-    // Check existing ancestor symlink safety inside worktree.
+    // Reject live or dangling symlinks along every existing component inside the worktree.
     let canon_root = fs::canonicalize(worktree_root)?;
-    let full = worktree_root.join(&clean);
-    let mut probe = full.as_path();
-    while !probe.exists() {
-        match probe.parent() {
-            Some(p) => probe = p,
-            None => break,
-        }
-    }
-    if probe.exists() {
-        let canon_probe = fs::canonicalize(probe)?;
-        if !canon_probe.starts_with(&canon_root) {
-            return Err(GitError::InvalidPath(
-                candidate.display().to_string(),
-                "symlink escapes worktree root".to_string(),
-            ));
+    let mut cursor = canon_root.clone();
+    for comp in clean.components() {
+        cursor.push(comp);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(GitError::InvalidPath(
+                    candidate.display().to_string(),
+                    "symlinks are forbidden inside leased paths".to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
         }
     }
 

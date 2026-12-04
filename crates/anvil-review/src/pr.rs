@@ -31,7 +31,7 @@ pub fn pr_bundle(
     base_ref: Option<&str>,
 ) -> Result<PrBundle> {
     let root = workspace_root.as_ref();
-    let store = IntentStore::open(root)?;
+    let store = IntentStore::open_readonly(root)?;
 
     let task = resolve_task(&store, task_id)?;
     let target_root = match task.as_ref() {

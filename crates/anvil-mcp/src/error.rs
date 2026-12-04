@@ -32,16 +32,20 @@ pub enum McpServerError {
 impl From<McpServerError> for ErrorData {
     fn from(err: McpServerError) -> Self {
         match err {
-            McpServerError::Intent(anvil_intent::IntentError::InvalidInput(msg)) => {
-                ErrorData::invalid_params(msg, None)
-            }
-            McpServerError::Intent(anvil_intent::IntentError::TaskNotFound(id)) => {
-                ErrorData::invalid_params(format!("task not found: {id}"), None)
-            }
-            McpServerError::Intent(anvil_intent::IntentError::FindingNotFound(id)) => {
-                ErrorData::invalid_params(format!("finding not found: {id}"), None)
-            }
-            McpServerError::Git(anvil_git::GitError::PathLeaseViolation { .. }) => {
+            McpServerError::Intent(
+                anvil_intent::IntentError::InvalidInput(_)
+                | anvil_intent::IntentError::TaskNotFound(_)
+                | anvil_intent::IntentError::FindingNotFound(_),
+            )
+            | McpServerError::Git(
+                anvil_git::GitError::InvalidPath(_, _)
+                | anvil_git::GitError::WorktreeNotFound(_)
+                | anvil_git::GitError::WorktreeExists(_)
+                | anvil_git::GitError::PathLeaseViolation { .. }
+                | anvil_git::GitError::Intent(_),
+            )
+            | McpServerError::Ctx(anvil_ctx::CtxError::InvalidInput(_) | anvil_ctx::CtxError::Glob(_))
+            | McpServerError::Verify(anvil_verify::VerifyError::Intent(_)) => {
                 ErrorData::invalid_params(err.to_string(), None)
             }
             other => ErrorData::internal_error(other.to_string(), None),

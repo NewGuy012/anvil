@@ -99,6 +99,21 @@ fn worktree_enforces_owned_paths_lease_and_audits_unleased_edits() {
         .expect_err("traversal outside worktree must fail");
     assert!(matches!(traversal_err, GitError::InvalidPath(_, _)));
 
+    // Dangling symlink inside leased dir must not allow escaping the worktree.
+    #[cfg(unix)]
+    {
+        let outside = repo.path().join("outside_secret.txt");
+        std::os::unix::fs::symlink(&outside, lease.worktree_path.join("crates/alpha/src/link.rs")).unwrap();
+        let sym_err = leased_write(root, &task.id, "crates/alpha/src/link.rs", b"pwned")
+            .expect_err("dangling symlink write must fail");
+        assert!(matches!(sym_err, GitError::InvalidPath(_, _)));
+        assert!(!outside.exists());
+    }
+
+    // Invalid task_id traversal must be rejected before touching .anvil/leases/.
+    assert!(worktree_open(root, "../escape", None, vec![], None).is_err());
+    assert!(anvil_git::get_lease(root, "..").is_err());
+
     // Even if an external tool edits an unleased file directly, audit detects it.
     fs::write(lease.worktree_path.join("crates/beta/src/lib.rs"), "dirty\n").unwrap();
     let audit_err = audit_worktree_leases(root, &task.id)
@@ -125,7 +140,11 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
         vec!["commit", "--amend", "-m", "rewrite"],
         vec!["clean", "-fd"],
         vec!["push", "--force", "origin", "main"],
+        vec!["push", "-uf", "origin", "main"],
+        vec!["push", "--delete", "origin", "main"],
+        vec!["push", "origin", ":main"],
         vec!["-C", ".", "push", "+main:main"],
+        vec!["-c", "alias.r=reset", "r"],
     ] {
         let args: Vec<String> = destructive.into_iter().map(str::to_string).collect();
         let outcome = execute_git_guard(root, &args, None).expect("guard executes");
@@ -164,8 +183,18 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
     .expect("check invalid token");
     assert!(matches!(bad_override, GuardDecision::Block(_)));
 
-    // Valid short-lived human override token unlocks destructive command.
+    // Valid short-lived human override token unlocks destructive command (only for workspace root).
     let token = issue_override_token(root, 60).expect("issue override token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(root.join(".anvil/override_token.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
     let valid_override = check_git_command(
         root,
         &["stash".to_string()],
@@ -173,4 +202,15 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
     )
     .expect("check valid token");
     assert_eq!(valid_override, GuardDecision::AllowWithOverride);
+
+    // Token planted in an external `-C` directory must not bypass workspace_root guard.
+    let other_dir = TempDir::new().unwrap();
+    let other_tok = issue_override_token(other_dir.path(), 60).unwrap();
+    let cross_dir = check_git_command(
+        root,
+        &["-C".into(), other_dir.path().to_string_lossy().into(), "stash".into()],
+        Some(&other_tok.token),
+    )
+    .expect("check cross-dir token");
+    assert!(matches!(cross_dir, GuardDecision::Block(_)));
 }

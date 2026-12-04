@@ -42,7 +42,7 @@ pub fn render_statusline_from_str(
     };
 
     let workspace = resolve_workspace(cli_workspace, &session);
-    let store = IntentStore::open(&workspace)?;
+    let store = IntentStore::open_readonly(&workspace)?;
     let tasks = store.list_tasks(ListTasksFilter::default())?;
 
     let target_task_id = explicit_task.map(str::to_string).or(session.task_id);

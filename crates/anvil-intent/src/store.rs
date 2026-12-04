@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::error::{IntentError, Result};
 use crate::model::{
@@ -81,6 +81,7 @@ pub struct IntentStore {
     anvil_dir: PathBuf,
     db_path: PathBuf,
     events_path: PathBuf,
+    read_only: bool,
 }
 
 impl IntentStore {
@@ -98,6 +99,7 @@ impl IntentStore {
             anvil_dir,
             db_path,
             events_path,
+            read_only: false,
         };
         let conn = store.connect()?;
         conn.execute_batch(SCHEMA_SQL)?;
@@ -105,6 +107,21 @@ impl IntentStore {
             File::create(&store.events_path)?;
         }
         Ok(store)
+    }
+
+    /// Opens `.anvil/state.db` in strict read-only mode without creating files or directories.
+    pub fn open_readonly(workspace_root: impl AsRef<Path>) -> Result<Self> {
+        let workspace_root = workspace_root.as_ref().to_path_buf();
+        let anvil_dir = workspace_root.join(".anvil");
+        let db_path = anvil_dir.join("state.db");
+        let events_path = anvil_dir.join("events.jsonl");
+        Ok(Self {
+            workspace_root,
+            anvil_dir,
+            db_path,
+            events_path,
+            read_only: true,
+        })
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -124,11 +141,28 @@ impl IntentStore {
     }
 
     fn connect(&self) -> Result<Connection> {
+        if self.read_only {
+            let conn = Connection::open_with_flags(
+                &self.db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.pragma_update(None, "busy_timeout", 5000)?;
+            return Ok(conn);
+        }
         let conn = Connection::open(&self.db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         Ok(conn)
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(IntentError::InvalidInput(
+                "cannot mutate read-only IntentStore".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn next_counter(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<u64> {
@@ -173,6 +207,7 @@ impl IntentStore {
 
     /// Creates a task, writes it to SQLite, and appends an event to `.anvil/events.jsonl`.
     pub fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
+        self.ensure_writable()?;
         if input.title.trim().is_empty() {
             return Err(IntentError::InvalidInput(
                 "task title cannot be empty".to_string(),
@@ -184,7 +219,7 @@ impl IntentStore {
 
         let id = match input.id {
             Some(custom) => {
-                validate_slug_id(&custom)?;
+                validate_task_id(&custom)?;
                 custom
             }
             None => {
@@ -267,6 +302,9 @@ impl IntentStore {
 
     /// Retrieves a single task by ID.
     pub fn get_task(&self, id: &str) -> Result<Task> {
+        if self.read_only && !self.db_path.exists() {
+            return Err(IntentError::TaskNotFound(id.to_string()));
+        }
         let conn = self.connect()?;
         let task = conn
             .query_row(
@@ -284,6 +322,9 @@ impl IntentStore {
 
     /// Lists tasks filtered optionally by status, tier, and mode.
     pub fn list_tasks(&self, filter: ListTasksFilter) -> Result<Vec<Task>> {
+        if self.read_only && !self.db_path.exists() {
+            return Ok(Vec::new());
+        }
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, title, description, tier, mode, status,
@@ -319,6 +360,7 @@ impl IntentStore {
 
     /// Updates mutable task attributes and appends an `intent_updated` event.
     pub fn update_task(&self, input: UpdateTaskInput) -> Result<Task> {
+        self.ensure_writable()?;
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
 
@@ -446,6 +488,7 @@ impl IntentStore {
 
     /// Records a verification run in SQLite and `.anvil/events.jsonl`.
     pub fn record_verify_run(&self, input: RecordVerifyRunInput) -> Result<VerifyRunRecord> {
+        self.ensure_writable()?;
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
 
@@ -527,6 +570,7 @@ impl IntentStore {
 
     /// Opens an adversarial review finding in the SARIF-lite ledger.
     pub fn open_finding(&self, input: OpenFindingInput) -> Result<Finding> {
+        self.ensure_writable()?;
         if input.file.trim().is_empty() || input.mechanism.trim().is_empty() {
             return Err(IntentError::InvalidInput(
                 "finding file and mechanism cannot be empty".to_string(),
@@ -605,6 +649,9 @@ impl IntentStore {
 
     /// Lists findings optionally filtered by task ID and open-only status.
     pub fn list_findings(&self, task_id: Option<&str>, open_only: bool) -> Result<Vec<Finding>> {
+        if self.read_only && !self.db_path.exists() {
+            return Ok(Vec::new());
+        }
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, task_id, severity, file, line, mechanism, repro_cmd,
@@ -638,6 +685,7 @@ impl IntentStore {
         resolved_sha: Option<String>,
         resolution_note: Option<String>,
     ) -> Result<Finding> {
+        self.ensure_writable()?;
         if status == FindingStatus::Open {
             return Err(IntentError::InvalidInput(
                 "resolve_finding requires status 'resolved' or 'wont_fix'".to_string(),
@@ -701,6 +749,9 @@ impl IntentStore {
 
     /// Computes aggregate and per-task quality metrics for `anvil stats`.
     pub fn stats(&self) -> Result<AnvilStats> {
+        if self.read_only && !self.db_path.exists() {
+            return Ok(AnvilStats::default());
+        }
         let conn = self.connect()?;
         let tasks = self.list_tasks(ListTasksFilter::default())?;
         let total_tasks = tasks.len() as i64;
@@ -785,15 +836,18 @@ impl IntentStore {
     }
 }
 
-fn validate_slug_id(id: &str) -> Result<()> {
+/// Validates that a task ID is a safe single path/slug component.
+pub fn validate_task_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 64
+        || id.starts_with('.')
+        || id.contains("..")
         || !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return Err(IntentError::InvalidInput(format!(
-            "invalid task id '{id}'; use 1..64 ASCII [A-Za-z0-9._-] chars"
+            "invalid task id '{id}'; use 1..64 ASCII [A-Za-z0-9._-] chars without leading '.' or '..'"
         )));
     }
     Ok(())

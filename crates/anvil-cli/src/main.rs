@@ -295,12 +295,12 @@ fn main() -> Result<()> {
                 let status = status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
                 let tier = tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
                 let mode = mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let store = IntentStore::open(ws)?;
+                let store = IntentStore::open_readonly(ws)?;
                 let tasks = store.list_tasks(ListTasksFilter { status, tier, mode })?;
                 println!("{}", serde_json::to_string_pretty(&tasks)?);
             }
             IntentCmd::Card { id } => {
-                let store = IntentStore::open(ws)?;
+                let store = IntentStore::open_readonly(ws)?;
                 print!("{}", store.get_card_yaml(&id)?);
             }
             IntentCmd::Update {
@@ -535,7 +535,7 @@ fn main() -> Result<()> {
             println!("{line}");
         }
         Commands::Stats { json } => {
-            let store = IntentStore::open(ws)?;
+            let store = IntentStore::open_readonly(ws)?;
             let stats = store.stats()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&stats)?);

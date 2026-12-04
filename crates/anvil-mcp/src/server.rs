@@ -92,7 +92,7 @@ impl AnvilMcpServer {
                 let status = params.status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
                 let tier = params.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
                 let mode = params.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let store = IntentStore::open(root)?;
+                let store = IntentStore::open_readonly(root)?;
                 let tasks = store.list_tasks(ListTasksFilter { status, tier, mode })?;
                 Ok(serde_json::to_string_pretty(&tasks)?)
             })
@@ -110,7 +110,7 @@ impl AnvilMcpServer {
     ) -> std::result::Result<CallToolResult, ErrorData> {
         let yaml = self
             .run_blocking(move |root| {
-                let store = IntentStore::open(root)?;
+                let store = IntentStore::open_readonly(root)?;
                 Ok(store.get_card_yaml(&params.id)?)
             })
             .await?;

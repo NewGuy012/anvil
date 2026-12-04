@@ -156,4 +156,9 @@ fn verify_catches_broken_and_tautology_tests_on_branch_and_refuses_stamp() {
     assert!(kinds.contains(&LintViolationKind::ZeroAssertions), "expected ZeroAssertions, got {:?}", report.checks.lint_violations);
     assert!(kinds.contains(&LintViolationKind::MocksSymbolUnderTest), "expected MocksSymbolUnderTest, got {:?}", report.checks.lint_violations);
     assert!(report.blocker.is_some());
+
+    // Flag/path injection via options must fail before running commands.
+    assert!(verify_run(root, VerifyOptions { package: Some("--version".into()), ..Default::default() }).is_err());
+    assert!(verify_run(root, VerifyOptions { base_ref: Some("--output=/tmp/x".into()), ..Default::default() }).is_err());
+    assert!(verify_status(root, Some("../escape")).is_err());
 }

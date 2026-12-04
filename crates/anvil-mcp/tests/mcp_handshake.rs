@@ -165,13 +165,14 @@ fn mcp_read_only_mode_physically_omits_mutating_tools() {
         .await;
     assert!(err.is_err(), "calling mutating tool in read-only mode must fail");
 
-    // Calling read-only tool succeeds.
+    // Calling read-only tool succeeds and never initializes `.anvil/` on disk.
     let list_res = client
         .peer()
         .call_tool(CallToolRequestParams::new("intent_list").with_arguments(json_obj(json!({}))))
         .await
         .expect("intent_list succeeds in read-only mode");
     assert_ne!(list_res.is_error, Some(true));
+    assert!(!dir.path().join(".anvil").exists(), "read-only MCP must not mutate disk");
 
     client.cancel().await.expect("cancel client");
     server_handle.abort();

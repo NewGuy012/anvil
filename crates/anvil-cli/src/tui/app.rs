@@ -210,7 +210,7 @@ impl App {
 
     /// Reloads all state from `.anvil/state.db`, `.anvil/events.jsonl`, `.anvil/leases/`, Git, and Doctor.
     pub fn refresh(&mut self) -> Result<()> {
-        let store = IntentStore::open(&self.workspace_root)?;
+        let store = IntentStore::open_readonly(&self.workspace_root)?;
         self.tasks = store.list_tasks(ListTasksFilter::default())?;
         if self.selected_task >= self.tasks.len() {
             self.selected_task = self.tasks.len().saturating_sub(1);

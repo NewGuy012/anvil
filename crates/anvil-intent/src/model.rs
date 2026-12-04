@@ -467,7 +467,7 @@ pub struct TaskStats {
 }
 
 /// Aggregate workspace quality metrics returned by `anvil stats`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnvilStats {
     pub total_tasks: i64,
     pub tasks_done: i64,

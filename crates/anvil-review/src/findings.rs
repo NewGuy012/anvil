@@ -19,7 +19,7 @@ pub fn finding_list(
     task_id: Option<&str>,
     open_only: bool,
 ) -> Result<Vec<Finding>> {
-    let store = IntentStore::open(workspace_root)?;
+    let store = IntentStore::open_readonly(workspace_root)?;
     Ok(store.list_findings(task_id, open_only)?)
 }
 

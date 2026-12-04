@@ -4,12 +4,25 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anvil_git::{current_head_sha, get_lease};
-use anvil_intent::{IntentStore, RecordVerifyRunInput};
+use anvil_intent::{IntentStore, RecordVerifyRunInput, validate_task_id};
 use chrono::Utc;
 
 use crate::anti_tautology::lint_tests_in_diff;
-use crate::error::Result;
+use crate::error::{Result, VerifyError};
 use crate::model::{Blocker, CheckSummary, StampStatus, VerifyOptions, VerifyReport};
+
+fn validate_cli_token(label: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.contains('\0')
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(VerifyError::Command(format!(
+            "invalid {label} `{value}`: must be non-empty without leading `-` or whitespace"
+        )));
+    }
+    Ok(())
+}
 
 fn verify_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".anvil").join("verify")
@@ -78,6 +91,15 @@ fn compute_filtered_blake3(
 /// Runs scoped/workspace `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and AST anti-tautology lints.
 pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Result<VerifyReport> {
     let workspace_root = workspace_root.as_ref();
+    if let Some(ref tid) = opts.task_id {
+        validate_task_id(tid)?;
+    }
+    if let Some(ref pkg) = opts.package {
+        validate_cli_token("package", pkg)?;
+    }
+    if let Some(ref base) = opts.base_ref {
+        validate_cli_token("base_ref", base)?;
+    }
     let target_root = match opts.task_id.as_deref() {
         Some(tid) => match get_lease(workspace_root, tid) {
             Ok(lease) if lease.worktree_path.exists() => lease.worktree_path,
@@ -261,6 +283,9 @@ pub fn verify_status(
     workspace_root: impl AsRef<Path>,
     task_id: Option<&str>,
 ) -> Result<VerifyReport> {
+    if let Some(tid) = task_id {
+        validate_task_id(tid)?;
+    }
     let workspace_root = workspace_root.as_ref();
     let path = match task_id {
         Some(tid) => {

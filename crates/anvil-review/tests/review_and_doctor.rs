@@ -4,12 +4,16 @@ use std::path::Path;
 use std::process::Command;
 
 use anvil_intent::{
-    CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, RecordVerifyRunInput, TaskMode,
+    CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence, FindingSeverity,
+    FindingStatus, IntentStore, RecordVerifyRunInput, ReviewJobStatus, ReviewVerdict, TaskMode,
     TaskTier,
 };
 use anvil_review::{
-    doctor_check, finding_list, finding_open, finding_resolve, init_workspace, pr_bundle,
-    task_close,
+    CompactActionKind, IngestReviewInput, ReviewPackOptions, apply_finding_patch,
+    build_review_packet, compact_findings, doctor_check, enqueue_commit_review, finding_comment,
+    finding_comment_list, finding_list, finding_open, finding_resolve, generate_insights,
+    ingest_review_output, init_workspace, pr_bundle, pr_bundle_with_walkthrough,
+    promote_wontfix_to_learning, refine_task, run_review_job, task_close,
 };
 use tempfile::TempDir;
 
@@ -177,4 +181,368 @@ fn findings_ledger_and_pr_bundle_exclude_transcript_and_emit_three_sections() {
     assert!(task_close(root, &task.id, "no verify json", false).is_err());
     let forced = task_close(root, &task.id, "forced proof", true).expect("forced close");
     assert_eq!(forced.status, anvil_intent::TaskStatus::Done);
+}
+
+#[test]
+fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
+    let dir = setup_healthy_repo();
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod calc;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/calc.rs"),
+        "pub fn divide(a: i32, b: i32) -> i32 {\n    a / b\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/caller.rs"),
+        "use crate::calc::divide;\n\npub fn ratio(x: i32) -> i32 {\n    divide(x, 0)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/calc_test.rs"),
+        "use sample::calc::divide;\n\n#[test]\nfn div_ok() { assert_eq!(divide(6, 2), 3); }\n",
+    )
+    .unwrap();
+    fs::write(root.join("REVIEW.md"), "- Flag division by zero without Option/Result.\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "add sample rust crate"]);
+
+    let store = IntentStore::open(root).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("REV-2".to_string()),
+            title: "Guard division by zero".to_string(),
+            description: "Handle zero divisor safely".to_string(),
+            tier: Some(TaskTier::Arch),
+            mode: Some(TaskMode::Implement),
+            acceptance_criteria: vec!["No divide-by-zero panic".to_string()],
+            owned_paths: vec!["src/**".to_string()],
+        })
+        .unwrap();
+    let lease = anvil_git::worktree_open(
+        root,
+        &task.id,
+        None,
+        vec!["src/**".to_string()],
+        None,
+    )
+    .unwrap();
+
+    // Make a real branch commit inside the task worktree.
+    fs::write(
+        lease.worktree_path.join("src/calc.rs"),
+        "pub fn divide(a: i32, b: i32) -> Option<i32> {\n    if b == 1 { return Some(a); }\n    Some(a / b)\n}\n",
+    )
+    .unwrap();
+    run_git(&lease.worktree_path, &["add", "src/calc.rs"]);
+    run_git(&lease.worktree_path, &["commit", "-m", "wip guard"]);
+    let sha = anvil_git::current_head_sha(&lease.worktree_path).unwrap();
+
+    let queued = enqueue_commit_review(root, &sha, Some(&lease.branch), "wip guard")
+        .unwrap()
+        .expect("commit enqueues review");
+    assert_eq!(queued.status, ReviewJobStatus::Pending);
+
+    // Register a learning that suppresses noisy style comments on src/calc.rs.
+    let rule = store
+        .add_learning(CreateLearningInput {
+            path_glob: "src/**".to_string(),
+            pattern: "missing doc comment".to_string(),
+            rationale: "Internal module functions omit docstrings intentionally".to_string(),
+            source_finding_id: None,
+        })
+        .unwrap();
+
+    let packet = build_review_packet(
+        root,
+        ReviewPackOptions {
+            task_id: Some(task.id.clone()),
+            review_type: Some("panel".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("build review packet");
+    assert!(packet.changed_files.contains(&"src/calc.rs".to_string()));
+    assert!(packet.prompt.contains("Flag division by zero"));
+    assert!(packet.prompt.contains(&rule.id));
+    assert!(packet.ast_context_xml.contains("divide"));
+    assert!(packet.ast_context_xml.contains("src/caller.rs"));
+
+    // Panel outputs from 2 reviewers: overlapping divide-by-zero finding + 1 suppressed learning + 1 nitpick.
+    let out_claude = serde_json::json!({
+        "reviewer_model": "claude",
+        "verdict": "fail",
+        "effort_score": 3,
+        "risk_level": "high",
+        "summary_md": "Checks zero handling in calc::divide",
+        "walkthrough_layers": [{"path": "src/calc.rs", "layer": "Core", "summary": "Updated divide signature"}],
+        "mermaid_diagram": "sequenceDiagram\ncaller->>calc: divide(x, 0)",
+        "findings": [
+            {
+                "severity": "high",
+                "category": "bug",
+                "confidence": "medium",
+                "file": "src/calc.rs",
+                "line_start": 2,
+                "line_end": 3,
+                "mechanism": "Division by zero still panics when b == 0",
+                "suggested_patch": "    if b == 0 { return None; }\n    Some(a / b)"
+            },
+            {
+                "severity": "medium",
+                "category": "design",
+                "confidence": "high",
+                "file": "src/calc.rs",
+                "line_start": 1,
+                "mechanism": "Missing doc comment on public fn divide"
+            }
+        ],
+        "nitpicks": []
+    })
+    .to_string();
+    let out_gemini = format!(
+        "```json\n{}\n```",
+        serde_json::json!({
+            "reviewer_model": "gemini",
+            "verdict": "fail",
+            "effort_score": 4,
+            "risk_level": "high",
+            "summary_md": "Confirmed divide by zero bug",
+            "findings": [
+                {
+                    "severity": "critical",
+                    "category": "bug",
+                    "confidence": "medium",
+                    "file": "src/calc.rs",
+                    "line_start": 3,
+                    "line_end": 3,
+                    "mechanism": "Division by zero still panics when b == 0 on line 3"
+                },
+                {
+                    "severity": "info",
+                    "category": "nitpick",
+                    "confidence": "low",
+                    "file": "src/calc.rs",
+                    "line_start": 1,
+                    "mechanism": "Consider inline attribute"
+                }
+            ]
+        })
+    );
+
+    let ingest = ingest_review_output(
+        root,
+        IngestReviewInput {
+            job_id: Some(queued.id.clone()),
+            task_id: Some(task.id.clone()),
+            commit_sha: Some(sha.clone()),
+            base_ref: Some("main".to_string()),
+            review_type: Some("panel".to_string()),
+            agent_backend: Some("panel".to_string()),
+            prompt_hash: Some(packet.prompt_hash.clone()),
+            panel_outputs: vec![out_claude, out_gemini],
+            ..Default::default()
+        },
+    )
+    .expect("ingest panel review");
+
+    assert_eq!(ingest.job.verdict, Some(ReviewVerdict::Fail));
+    assert_eq!(ingest.job.effort_score, Some(4));
+    assert_eq!(ingest.deduplicated_panel_clusters, 1);
+    assert_eq!(ingest.suppressed_by_learnings, 1);
+    assert_eq!(ingest.filtered_to_nitpicks, 1);
+    assert_eq!(ingest.opened_findings.len(), 1);
+    let opened = &ingest.opened_findings[0];
+    assert_eq!(opened.severity, FindingSeverity::Critical);
+    assert_eq!(opened.confidence, FindingConfidence::High);
+    assert!(opened.reviewer_model.as_deref().unwrap().contains("claude"));
+    assert!(opened.reviewer_model.as_deref().unwrap().contains("gemini"));
+    assert!(opened.hunk_hash.is_some());
+
+    // Verify PR bundle with walkthrough embeds layers + mermaid strictly inside Outcome.
+    let bundle_wt = pr_bundle_with_walkthrough(root, Some(&task.id), Some("main"), true).unwrap();
+    assert!(bundle_wt.walkthrough.is_some());
+    assert!(bundle_wt.outcome.contains("sequenceDiagram"));
+    assert!(bundle_wt.markdown.contains("## Outcome"));
+    assert!(bundle_wt.markdown.contains("## Verification"));
+    assert!(bundle_wt.markdown.contains("## Risk"));
+
+    // Comment on finding, shift lines, compact to re-anchor, then apply patch!
+    let c = finding_comment(root, &opened.id, "dev", "Checking line shift").unwrap();
+    assert_eq!(c.finding_id, opened.id);
+    assert_eq!(finding_comment_list(root, &opened.id).unwrap().len(), 1);
+
+    fs::write(
+        lease.worktree_path.join("src/calc.rs"),
+        "// shifted header 1\n// shifted header 2\npub fn divide(a: i32, b: i32) -> Option<i32> {\n    if b == 1 { return Some(a); }\n    Some(a / b)\n}\n",
+    )
+    .unwrap();
+    let comp = compact_findings(root, Some(&task.id), false).expect("compact shifted lines");
+    assert_eq!(comp.reanchored, 1);
+    assert_eq!(comp.actions[0].action, CompactActionKind::LineReanchored);
+
+    let after_reanchor = store.get_finding(&opened.id).unwrap();
+    assert_eq!(after_reanchor.line, Some(4));
+    assert_eq!(after_reanchor.line_end, Some(5));
+
+    let patched_finding =
+        apply_finding_patch(root, &opened.id, true).expect("apply suggested patch");
+    assert_eq!(patched_finding.status, FindingStatus::Resolved);
+    let patched_src = fs::read_to_string(lease.worktree_path.join("src/calc.rs")).unwrap();
+    assert!(patched_src.contains("if b == 0 { return None; }"));
+
+    // Open a wont_fix finding, promote to learning, and generate insights.
+    let noisy = finding_open(
+        root,
+        anvil_intent::OpenFindingInput {
+            task_id: Some(task.id.clone()),
+            severity: FindingSeverity::Low,
+            category: Some(FindingCategory::Design),
+            file: "src/caller.rs".to_string(),
+            line: Some(3),
+            mechanism: "Hardcoded zero argument in caller".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    finding_resolve(
+        root,
+        &noisy.id,
+        FindingStatus::WontFix,
+        None,
+        Some("Intentional test fixture call".to_string()),
+    )
+    .unwrap();
+
+    let insights_before = generate_insights(root, 1).unwrap();
+    assert_eq!(insights_before.candidate_learnings.len(), 1);
+    let promoted = promote_wontfix_to_learning(root, &noisy.id, None, None).unwrap();
+    assert!(promoted.active);
+    let insights_after = generate_insights(root, 1).unwrap();
+    assert!(insights_after.candidate_learnings.is_empty());
+
+    // Malformed .anvil/review.json is caught by doctor_check.
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    fs::write(root.join(".anvil/review.json"), "{ invalid json").unwrap();
+    let doc_err = doctor_check(root).unwrap();
+    assert!(!doc_err.ok);
+    assert!(doc_err.errors.iter().any(|e| e.check == "review_config"));
+}
+
+#[test]
+fn worker_cli_runner_and_refine_loop_converge_inside_worktree() {
+    let dir = setup_healthy_repo();
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"loop_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn add_one(x: i32) -> i32 { x + 1 }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add_one(1), 2); }\n}\n",
+    )
+    .unwrap();
+
+    // Local executable helper scripts in tempdir acting as synthetic CLI reviewer + fixer.
+    let bin_dir = TempDir::new().unwrap();
+    let rev_script = bin_dir.path().join("mock_rev.sh");
+    let fix_script = bin_dir.path().join("mock_fix.sh");
+    fs::write(
+        &rev_script,
+        "#!/bin/sh\n\
+        cat >/dev/null\n\
+        if grep -q 'SAFE_GUARD' src/lib.rs; then\n\
+          printf '%s\\n' '{\"verdict\":\"pass\",\"effort_score\":1,\"risk_level\":\"low\",\"summary_md\":\"Clean\",\"findings\":[]}'\n\
+        else\n\
+          printf '%s\\n' '{\"verdict\":\"fail\",\"effort_score\":2,\"risk_level\":\"medium\",\"summary_md\":\"Missing guard\",\"findings\":[{\"severity\":\"high\",\"category\":\"bug\",\"confidence\":\"high\",\"file\":\"src/lib.rs\",\"line_start\":1,\"mechanism\":\"Missing SAFE_GUARD marker\",\"suggested_patch\":\"// SAFE_GUARD\\npub fn add_one(x: i32) -> i32 { x + 1 }\"}]}'\n\
+        fi\n",
+    )
+    .unwrap();
+    fs::write(
+        &fix_script,
+        "#!/bin/sh\n\
+        cat >/dev/null\n\
+        printf '// SAFE_GUARD\\npub fn add_one(x: i32) -> i32 { x + 1 }\\n\\n#[cfg(test)]\\nmod tests {\\n    use super::*;\\n    #[test]\\n    fn adds() { assert_eq!(add_one(1), 2); }\\n}\\n' > src/lib.rs\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rev_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&fix_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fs::create_dir_all(root.join(".anvil")).unwrap();
+    let cfg = serde_json::json!({
+        "panel_agents": [{
+            "name": "local-rev",
+            "command": rev_script.to_string_lossy(),
+            "args": [],
+            "model": "local-test-model",
+            "timeout_secs": 30
+        }]
+    });
+    fs::write(root.join(".anvil/review.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    fs::write(root.join(".gitignore"), ".anvil/\n/target/\nCargo.lock\n").unwrap();
+    run_git(root, &["add", ".gitignore", "Cargo.toml", "src/lib.rs"]);
+    run_git(root, &["commit", "-m", "add rust crate"]);
+
+    let store = IntentStore::open(root).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("REF-1".to_string()),
+            title: "Refine crate".to_string(),
+            description: "Converge via worker".to_string(),
+            tier: Some(TaskTier::Standard),
+            mode: Some(TaskMode::Implement),
+            acceptance_criteria: vec![],
+            owned_paths: vec!["src/**".to_string()],
+        })
+        .unwrap();
+    let lease = anvil_git::worktree_open(
+        root,
+        &task.id,
+        None,
+        vec!["src/**".to_string()],
+        None,
+    )
+    .unwrap();
+    let head = anvil_git::current_head_sha(&lease.worktree_path).unwrap();
+    let queued = enqueue_commit_review(root, &head, Some(&lease.branch), "init")
+        .unwrap()
+        .expect("enqueued review");
+    let first = run_review_job(root, Some(&queued.id), Some(&task.id), None, true)
+        .expect("run_review_job");
+    assert_eq!(first.job.verdict, Some(ReviewVerdict::Fail));
+
+    // Closed-loop refine runs 2 iterations: iter 1 detects missing marker and runs fixer;
+    // iter 2 compacts finding (auto-resolving via applied patch), passes verify_run, and passes re-review.
+    let rep = refine_task(
+        root,
+        &task.id,
+        3,
+        &[fix_script.to_string_lossy().into_owned()],
+        None,
+    )
+    .expect("refine task converges");
+    assert!(rep.clean, "expected clean refine report: {rep:?}");
+    assert_eq!(rep.iterations, 2);
+    assert_eq!(rep.final_verdict, Some(ReviewVerdict::Pass));
+    assert_eq!(rep.remaining_open_findings, 0);
 }

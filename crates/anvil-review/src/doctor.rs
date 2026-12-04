@@ -369,6 +369,24 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
         }
     }
 
+    // 9. Optional .anvil/review.json & REVIEW.md validation
+    if root.join(".anvil/review.json").exists() || root.join("REVIEW.md").exists() {
+        match crate::config::load_review_config(root) {
+            Ok(_) => checks_passed += 1,
+            Err(e) => push_issue(
+                &mut errors,
+                IssueLevel::Error,
+                "review_config",
+                if root.join(".anvil/review.json").exists() {
+                    ".anvil/review.json"
+                } else {
+                    "REVIEW.md"
+                },
+                format!("Invalid review configuration: {e}"),
+            ),
+        }
+    }
+
     Ok(DoctorReport {
         ok: errors.is_empty() && warnings.is_empty(),
         checks_passed,

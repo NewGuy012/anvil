@@ -43,12 +43,29 @@ description: Run HEAD-stamped verification before closing or opening a PR.
 2. Resolve all open findings before running `anvil.intent_close` and `anvil.pr_bundle`.
 ";
 
+const STARTER_REVIEW_SKILL_MD: &str = "\
+---
+name: code-review
+description: Run AST-aware code review with walkthroughs, Mermaid diagrams, and patch-backed findings via anvil.
+---
+# Code Review
+
+1. Call `anvil.review_pack` for the active task or branch to collect enclosing AST, blast radius, verify status, and learnings.
+2. Skip compiler/clippy/AST-lint issues already checked by `anvil.verify_run`.
+3. Emit structured JSON with layer-ordered walkthrough, Mermaid diagram (when multi-module control flow changed), and line-anchored findings via `anvil.review_ingest` or `anvil.finding_open`.
+";
+
 const STARTER_MCP_JSON: &str = "\
 {
   \"mcpServers\": {
     \"anvil\": {
       \"command\": \"anvil\",
       \"args\": [\"mcp\", \"--workspace\", \".\"]
+    },
+    \"anvil-reviewer\": {
+      \"command\": \"anvil\",
+      \"args\": [\"mcp\", \"--workspace\", \".\", \"--reviewer\"],
+      \"disabled\": true
     },
     \"anvil-readonly\": {
       \"command\": \"anvil\",
@@ -78,6 +95,14 @@ pub fn init_workspace(workspace_root: impl AsRef<Path>, force: bool) -> Result<I
         root,
         ".agents/skills/verify-branch/SKILL.md",
         STARTER_SKILL_MD,
+        force,
+        &mut created,
+        &mut skipped,
+    )?;
+    write_scaffold(
+        root,
+        ".agents/skills/code-review/SKILL.md",
+        STARTER_REVIEW_SKILL_MD,
         force,
         &mut created,
         &mut skipped,

@@ -161,9 +161,13 @@ dependencies = [
 name = "anvil-review"
 version = "0.1.0"
 dependencies = [
+ "anvil-ctx",
  "anvil-git",
  "anvil-intent",
  "anvil-verify",
+ "blake3",
+ "chrono",
+ "globset",
  "serde",
  "serde_json",
  "tempfile",

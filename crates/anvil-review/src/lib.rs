@@ -1,13 +1,37 @@
-//! SARIF-lite findings store, transcript-free PR distiller, and repo doctor for `anvil`.
+//! SARIF-lite findings store, AST-enriched AI code review engine, transcript-free PR distiller, and repo doctor for `anvil`.
 
+pub mod compact;
+pub mod config;
 pub mod doctor;
 pub mod error;
 pub mod findings;
+pub mod ingest;
 pub mod init;
+pub mod insights;
+pub mod packet;
 pub mod pr;
+pub mod worker;
 
+pub use compact::{
+    CompactActionKind, CompactEntry, CompactReport, apply_finding_patch, compact_findings,
+    finding_comment, finding_comment_list,
+};
+pub use config::{
+    AgentBackendSpec, CustomReviewType, ReviewConfig, lens_instructions, load_review_config,
+    resolve_lenses,
+};
 pub use doctor::{DoctorIssue, DoctorReport, IssueLevel, doctor_check};
 pub use error::{Result, ReviewError};
 pub use findings::{finding_list, finding_open, finding_resolve, task_close};
+pub use ingest::{
+    IngestReviewInput, RawFindingOutput, RawReviewOutput, ReviewIngestReport,
+    extract_json_payload, ingest_review_output,
+};
 pub use init::{InitReport, init_workspace};
-pub use pr::{PrBundle, pr_bundle};
+pub use insights::{
+    CandidateLearning, CategoryStat, HotspotStat, InsightsReport, generate_insights,
+    promote_wontfix_to_learning,
+};
+pub use packet::{ReviewPackOptions, ReviewPacket, build_review_packet};
+pub use pr::{PrBundle, ReviewWalkthroughSummary, pr_bundle, pr_bundle_with_walkthrough};
+pub use worker::{RefineReport, WorkerRunResult, enqueue_commit_review, refine_task, run_review_job};

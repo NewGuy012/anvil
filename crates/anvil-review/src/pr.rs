@@ -1,11 +1,23 @@
 use std::path::Path;
 
 use anvil_git::{compute_diff, default_base_ref, resolve_task_root};
-use anvil_intent::{FindingStatus, IntentStore, Task};
+use anvil_intent::{FindingStatus, IntentStore, ReviewJob, Task, WalkthroughFile};
 use anvil_verify::{StampStatus, verify_status};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+
+/// Latest review walkthrough metadata attached optionally to `PrBundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewWalkthroughSummary {
+    pub job_id: String,
+    pub verdict: Option<String>,
+    pub effort_score: Option<u8>,
+    pub risk_level: Option<String>,
+    pub summary_md: Option<String>,
+    pub walkthrough_layers: Vec<WalkthroughFile>,
+    pub mermaid_diagram: Option<String>,
+}
 
 /// Transcript-free 3-section PR summary bundle extracted strictly from Intent, Git diff, Verification, and Findings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +30,7 @@ pub struct PrBundle {
     pub deletions: usize,
     pub clean_verify_stamp: bool,
     pub open_findings: usize,
+    pub walkthrough: Option<ReviewWalkthroughSummary>,
     pub outcome: String,
     pub verification: String,
     pub risk: String,
@@ -30,11 +43,22 @@ pub fn pr_bundle(
     task_id: Option<&str>,
     base_ref: Option<&str>,
 ) -> Result<PrBundle> {
+    pr_bundle_with_walkthrough(workspace_root, task_id, base_ref, false)
+}
+
+/// Builds a transcript-free 3-section PR bundle, optionally embedding the latest CodeRabbit-style walkthrough inside `Outcome`.
+pub fn pr_bundle_with_walkthrough(
+    workspace_root: impl AsRef<Path>,
+    task_id: Option<&str>,
+    base_ref: Option<&str>,
+    with_walkthrough: bool,
+) -> Result<PrBundle> {
     let root = workspace_root.as_ref();
     let store = IntentStore::open_readonly(root)?;
 
     let task = store.resolve_active_task(task_id)?;
-    let target_root = resolve_task_root(root, task.as_ref().map(|t| t.id.as_str()));
+    let resolved_tid = task.as_ref().map(|t| t.id.as_str());
+    let target_root = resolve_task_root(root, resolved_tid);
 
     let resolved_base = match base_ref {
         Some(r) => r.to_string(),
@@ -45,15 +69,29 @@ pub fn pr_bundle(
     let insertions = diff.insertions;
     let deletions = diff.deletions;
 
-    let verify = verify_status(root, task.as_ref().map(|t| t.id.as_str()))?;
-    let all_findings = store.list_findings(task.as_ref().map(|t| t.id.as_str()), false)?;
+    let verify = verify_status(root, resolved_tid)?;
+    let all_findings = store.list_findings(resolved_tid, false)?;
     let open_findings = all_findings
         .iter()
         .filter(|f| f.status == FindingStatus::Open)
         .count();
     let resolved_findings = all_findings.len().saturating_sub(open_findings);
 
-    let outcome = build_outcome(task.as_ref(), &diff.changed_files, insertions, deletions);
+    let latest_review = if with_walkthrough {
+        store
+            .latest_completed_review(resolved_tid)?
+            .map(walkthrough_from_job)
+    } else {
+        None
+    };
+
+    let outcome = build_outcome(
+        task.as_ref(),
+        &diff.changed_files,
+        insertions,
+        deletions,
+        latest_review.as_ref(),
+    );
     let verification = build_verification(&verify, open_findings, resolved_findings);
     let risk = build_risk(&diff.changed_files, &verify, open_findings);
 
@@ -70,11 +108,24 @@ pub fn pr_bundle(
         deletions,
         clean_verify_stamp: verify.clean_stamp && verify.stamp_status == StampStatus::Clean,
         open_findings,
+        walkthrough: latest_review,
         outcome,
         verification,
         risk,
         markdown,
     })
+}
+
+fn walkthrough_from_job(job: ReviewJob) -> ReviewWalkthroughSummary {
+    ReviewWalkthroughSummary {
+        job_id: job.id,
+        verdict: job.verdict.map(|v| v.to_string()),
+        effort_score: job.effort_score,
+        risk_level: job.risk_level.map(|r| r.to_string()),
+        summary_md: job.summary_md,
+        walkthrough_layers: job.walkthrough_layers,
+        mermaid_diagram: job.mermaid_diagram,
+    }
 }
 
 fn strip_robospeak(text: &str) -> String {
@@ -114,6 +165,7 @@ fn build_outcome(
     changed_files: &[String],
     insertions: usize,
     deletions: usize,
+    walkthrough: Option<&ReviewWalkthroughSummary>,
 ) -> String {
     let mut lines = Vec::new();
     if let Some(t) = task {
@@ -137,6 +189,31 @@ fn build_outcome(
             changed_files.join(", ")
         ));
     }
+
+    if let Some(wt) = walkthrough {
+        lines.push(format!(
+            "- Review `{}`: verdict={}, effort={}/5, risk={}",
+            wt.job_id,
+            wt.verdict.as_deref().unwrap_or("-"),
+            wt.effort_score.map_or_else(|| "-".to_string(), |e| e.to_string()),
+            wt.risk_level.as_deref().unwrap_or("-")
+        ));
+        if let Some(ref sum) = wt.summary_md {
+            lines.push(format!("- Walkthrough: {}", strip_robospeak(sum)));
+        }
+        for wf in &wt.walkthrough_layers {
+            lines.push(format!(
+                "  - [{}] `{}`: {}",
+                wf.layer,
+                wf.path,
+                strip_robospeak(&wf.summary)
+            ));
+        }
+        if let Some(ref diag) = wt.mermaid_diagram {
+            lines.push(format!("\n```mermaid\n{diag}\n```"));
+        }
+    }
+
     lines.join("\n")
 }
 

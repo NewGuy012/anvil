@@ -17,9 +17,18 @@ fn json_obj(val: serde_json::Value) -> serde_json::Map<String, serde_json::Value
     val.as_object().expect("json object").clone()
 }
 
-#[tokio::test]
-async fn mcp_handshake_exposes_all_tools_and_executes_intent_roundtrip() {
-    let dir = TempDir::new().expect("tempdir");
+fn block_on<F: std::future::Future<Output = ()>>(fut: F) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(fut);
+}
+
+#[test]
+fn mcp_handshake_exposes_all_tools_and_executes_intent_roundtrip() {
+    block_on(async {
+        let dir = TempDir::new().expect("tempdir");
     let server = AnvilMcpServer::new(dir.path(), false);
     assert!(!server.is_read_only());
 
@@ -80,9 +89,8 @@ async fn mcp_handshake_exposes_all_tools_and_executes_intent_roundtrip() {
         .and_then(|c| c.as_text())
         .map(|t| t.text.as_str())
         .expect("yaml text content");
-    let yaml: serde_json::Value = serde_yaml::from_str(card_text).expect("valid YAML card");
-    assert_eq!(yaml["id"], "phase-2");
-    assert_eq!(yaml["tier"], "standard");
+    assert!(card_text.contains("id: phase-2\n"));
+    assert!(card_text.contains("tier: standard\n"));
 
     let fenced = client
         .peer()
@@ -104,11 +112,13 @@ async fn mcp_handshake_exposes_all_tools_and_executes_intent_roundtrip() {
 
     client.cancel().await.expect("cancel client");
     server_handle.abort();
+    });
 }
 
-#[tokio::test]
-async fn mcp_read_only_mode_physically_omits_mutating_tools() {
-    let dir = TempDir::new().expect("tempdir");
+#[test]
+fn mcp_read_only_mode_physically_omits_mutating_tools() {
+    block_on(async {
+        let dir = TempDir::new().expect("tempdir");
     let server = AnvilMcpServer::new(dir.path(), true);
     assert!(server.is_read_only());
 
@@ -165,4 +175,5 @@ async fn mcp_read_only_mode_physically_omits_mutating_tools() {
 
     client.cancel().await.expect("cancel client");
     server_handle.abort();
+    });
 }

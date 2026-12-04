@@ -6,9 +6,6 @@ pub enum CtxError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("ignore walk error: {0}")]
-    Ignore(#[from] ignore::Error),
-
     #[error("glob pattern error: {0}")]
     Glob(#[from] globset::Error),
 

@@ -6,8 +6,8 @@ pub enum GitError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("git2 error: {0}")]
-    Git2(#[from] git2::Error),
+    #[error("git error: {0}")]
+    GitCommand(String),
 
     #[error("intent store error: {0}")]
     Intent(#[from] anvil_intent::IntentError),

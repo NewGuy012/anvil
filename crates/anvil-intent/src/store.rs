@@ -441,8 +441,7 @@ impl IntentStore {
 
     /// Serializes a task card as compact YAML for `intent_get_card`.
     pub fn get_card_yaml(&self, id: &str) -> Result<String> {
-        let card = self.get_card(id)?;
-        Ok(serde_yaml::to_string(&card)?)
+        Ok(self.get_card(id)?.to_yaml())
     }
 
     /// Records a verification run in SQLite and `.anvil/events.jsonl`.

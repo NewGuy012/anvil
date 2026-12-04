@@ -9,9 +9,6 @@ pub enum IntentError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    #[error("YAML serialization error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
-
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 

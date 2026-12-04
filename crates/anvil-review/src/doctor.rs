@@ -1,8 +1,8 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use anvil_intent::IntentStore;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -153,7 +153,6 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
             message: "Missing .agents/rules directory".to_string(),
         });
     } else {
-        let snake_re = Regex::new(r"^[a-z]+(_[a-z]+)*$")?;
         let mut rule_count = 0usize;
         for entry in fs::read_dir(&rules_dir)? {
             let entry = entry?;
@@ -184,8 +183,8 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
             }
             match parse_frontmatter(&content) {
                 Ok(Some(fm)) => {
-                    let trigger = fm.get("trigger").and_then(|v| v.as_str()).unwrap_or("");
-                    if trigger.is_empty() || !snake_re.is_match(trigger) {
+                    let trigger = fm.get("trigger").map(String::as_str).unwrap_or("");
+                    if trigger.is_empty() || !is_snake_case(trigger) {
                         errors.push(DoctorIssue {
                             level: IssueLevel::Error,
                             check: "rule_trigger".to_string(),
@@ -207,11 +206,7 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
                             always_on_tokens += content.len().div_ceil(4);
                         }
                         if trigger == "glob"
-                            && fm
-                                .get("globs")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.trim().is_empty())
-                                .unwrap_or(true)
+                            && fm.get("globs").map(|s| s.trim().is_empty()).unwrap_or(true)
                         {
                             errors.push(DoctorIssue {
                                 level: IssueLevel::Error,
@@ -300,8 +295,8 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
             let content = fs::read_to_string(&skill_md)?;
             match parse_frontmatter(&content) {
                 Ok(Some(fm)) => {
-                    let name = fm.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    let desc = fm.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = fm.get("name").map(String::as_str).unwrap_or("");
+                    let desc = fm.get("description").map(String::as_str).unwrap_or("");
                     if name.trim().is_empty() || desc.trim().is_empty() {
                         errors.push(DoctorIssue {
                             level: IssueLevel::Error,
@@ -344,8 +339,7 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
         });
     } else {
         let raw = fs::read_to_string(&mcp_path)?;
-        let var_re = Regex::new(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")?;
-        if var_re.is_match(&raw) {
+        if contains_env_placeholder(&raw) {
             errors.push(DoctorIssue {
                 level: IssueLevel::Error,
                 check: "mcp_env_interpolation".to_string(),
@@ -443,16 +437,90 @@ fn check_rotting_plans(
     Ok(())
 }
 
-fn parse_frontmatter(content: &str) -> std::result::Result<Option<serde_yaml::Value>, String> {
-    let normalized = content.replace("\r\n", "\n");
-    let Some(rest) = normalized.strip_prefix("---\n") else {
+fn is_snake_case(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('_')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+fn contains_env_placeholder(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(idx) = rest.find("${") {
+        let after = &rest[idx + 2..];
+        if let Some(end) = after.find('}') {
+            let name = &after[..end];
+            let mut bytes = name.bytes();
+            if bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return true;
+            }
+        }
+        rest = &rest[idx + 2..];
+    }
+    false
+}
+
+fn parse_frontmatter(
+    content: &str,
+) -> std::result::Result<Option<BTreeMap<String, String>>, String> {
+    let mut lines = content.lines().map(|l| l.strip_suffix('\r').unwrap_or(l));
+    if lines.next() != Some("---") {
         return Ok(None);
-    };
-    let Some(end_idx) = rest.find("\n---") else {
-        return Err("unclosed YAML frontmatter delimiter".to_string());
-    };
-    let yaml_slice = &rest[..end_idx];
-    let val: serde_yaml::Value =
-        serde_yaml::from_str(yaml_slice).map_err(|e| e.to_string())?;
-    Ok(Some(val))
+    }
+    let mut map = BTreeMap::new();
+    let mut last_key: Option<String> = None;
+    for line in lines {
+        if line == "---" || line == "..." {
+            return Ok(Some(map));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(ref key) = last_key {
+                let entry = map.entry(key.clone()).or_insert_with(String::new);
+                if !entry.is_empty() {
+                    entry.push(' ');
+                }
+                entry.push_str(trimmed.strip_prefix("- ").unwrap_or(trimmed).trim());
+                continue;
+            }
+            return Err("unexpected indented line in YAML frontmatter".to_string());
+        }
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            return Err(format!("expected `key: value`, got `{trimmed}`"));
+        };
+        let key = raw_key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!("invalid frontmatter key `{key}`"));
+        }
+        map.insert(key.to_string(), unquote_yaml_scalar(raw_val.trim())?);
+        last_key = Some(key.to_string());
+    }
+    Err("unclosed YAML frontmatter delimiter".to_string())
+}
+
+fn unquote_yaml_scalar(raw: &str) -> std::result::Result<String, String> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        let Some(inner) = rest.strip_suffix('"') else {
+            return Err("unclosed double quote in YAML frontmatter".to_string());
+        };
+        return Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let Some(inner) = rest.strip_suffix('\'') else {
+            return Err("unclosed single quote in YAML frontmatter".to_string());
+        };
+        return Ok(inner.replace("''", "'"));
+    }
+    let no_comment = raw.split(" #").next().unwrap_or(raw).trim();
+    Ok(no_comment.to_string())
 }

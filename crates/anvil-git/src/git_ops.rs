@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::process::{Command, Output};
 
-use git2::{DiffFormat, DiffOptions, Repository, StatusOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{GitError, Result};
+
+const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Structured snapshot of `git status` at a repository or worktree root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,80 +37,114 @@ impl GitStatusSnapshot {
     }
 }
 
+pub(crate) fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<Output> {
+    Ok(Command::new("git").args(args).current_dir(cwd).output()?)
+}
+
+pub(crate) fn run_git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
+    let out = run_git_raw(cwd, args)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(GitError::GitCommand(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            stderr
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub(crate) fn validate_git_ref(r: &str) -> Result<()> {
+    if r.is_empty() || r.starts_with('-') || r.contains('\0') {
+        return Err(GitError::GitCommand(format!("invalid git ref: '{r}'")));
+    }
+    Ok(())
+}
+
+fn ensure_git_repo(repo_path: &Path) -> Result<()> {
+    run_git_stdout(repo_path, &["rev-parse", "--git-dir"]).map(|_| ())
+}
+
 /// Returns the current `HEAD` commit SHA, or `None` if `HEAD` is unborn.
 pub fn try_head_sha(repo_path: impl AsRef<Path>) -> Result<Option<String>> {
-    let repo = Repository::discover(repo_path.as_ref())?;
-    match repo.head() {
-        Ok(head) => Ok(head.peel_to_commit().ok().map(|c| c.id().to_string())),
-        Err(e) if e.code() == git2::ErrorCode::UnbornBranch || e.code() == git2::ErrorCode::NotFound => {
-            Ok(None)
-        }
-        Err(e) => Err(e.into()),
+    let repo = repo_path.as_ref();
+    let out = run_git_raw(repo, &["rev-parse", "--verify", "-q", "HEAD"])?;
+    if out.status.success() {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if sha.is_empty() { None } else { Some(sha) });
     }
+    ensure_git_repo(repo)?;
+    Ok(None)
 }
 
 /// Returns the current `HEAD` commit SHA, failing if `HEAD` cannot be resolved.
 pub fn current_head_sha(repo_path: impl AsRef<Path>) -> Result<String> {
-    let repo = Repository::discover(repo_path.as_ref())?;
-    let head = repo.head()?;
-    let commit = head.peel_to_commit()?;
-    Ok(commit.id().to_string())
+    run_git_stdout(repo_path.as_ref(), &["rev-parse", "--verify", "HEAD^{commit}"])
 }
 
-/// Inspects `git status` via `libgit2` for the repository or worktree at `repo_path`.
+/// Inspects `git status` for the repository or worktree at `repo_path`.
 pub fn git_status_snapshot(repo_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
-    let repo = Repository::discover(repo_path.as_ref())?;
-    let head_ref = repo.head().ok();
-    let branch = head_ref.as_ref().and_then(|r| {
-        if r.is_branch() {
-            r.shorthand().ok().map(str::to_string)
-        } else {
-            None
-        }
-    });
-    let head_sha = head_ref
-        .as_ref()
-        .and_then(|r| r.peel_to_commit().ok().map(|c| c.id().to_string()));
+    let repo = repo_path.as_ref();
+    ensure_git_repo(repo)?;
+    let head_sha = try_head_sha(repo)?;
 
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_ignored(false)
-        .renames_head_to_index(true);
+    let branch_out = run_git_raw(repo, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    let branch = if branch_out.status.success() {
+        let b = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+        if b.is_empty() { None } else { Some(b) }
+    } else {
+        None
+    };
 
-    let statuses = repo.statuses(Some(&mut opts))?;
+    let out = run_git_raw(
+        repo,
+        &[
+            "-c",
+            "status.relativePaths=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(GitError::GitCommand(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+
     let mut staged = Vec::new();
     let mut modified = Vec::new();
     let mut untracked = Vec::new();
     let mut conflicted = Vec::new();
 
-    for entry in statuses.iter() {
-        let Ok(path) = entry.path().map(str::to_string) else {
+    let mut parts = out.stdout.split(|b| *b == 0);
+    while let Some(raw) = parts.next() {
+        if raw.len() < 4 || raw[2] != b' ' {
             continue;
-        };
-        let st = entry.status();
-        if st.is_conflicted() {
-            conflicted.push(path.clone());
         }
-        if st.intersects(
-            git2::Status::INDEX_NEW
-                | git2::Status::INDEX_MODIFIED
-                | git2::Status::INDEX_DELETED
-                | git2::Status::INDEX_RENAMED
-                | git2::Status::INDEX_TYPECHANGE,
-        ) {
-            staged.push(path.clone());
+        let x = raw[0] as char;
+        let y = raw[1] as char;
+        let path = String::from_utf8_lossy(&raw[3..]).into_owned();
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let _ = parts.next(); // consume original path in `git status -z`
         }
-        if st.intersects(
-            git2::Status::WT_MODIFIED
-                | git2::Status::WT_DELETED
-                | git2::Status::WT_RENAMED
-                | git2::Status::WT_TYPECHANGE,
-        ) {
-            modified.push(path.clone());
-        }
-        if st.is_wt_new() {
+
+        let is_conflicted = matches!(
+            (x, y),
+            ('D', 'D') | ('A', 'U') | ('U', 'D') | ('U', 'A') | ('D', 'U') | ('A', 'A') | ('U', 'U')
+        );
+        if is_conflicted {
+            conflicted.push(path);
+        } else if x == '?' && y == '?' {
             untracked.push(path);
+        } else {
+            if !matches!(x, ' ' | '!') {
+                staged.push(path.clone());
+            }
+            if !matches!(y, ' ' | '!') {
+                modified.push(path);
+            }
         }
     }
 
@@ -130,19 +166,23 @@ pub fn git_status_snapshot(repo_path: impl AsRef<Path>) -> Result<GitStatusSnaps
 
 /// Resolves the repository's default integration branch (`main`, `master`, etc.) if present.
 pub fn default_base_ref(repo_path: impl AsRef<Path>) -> Result<Option<String>> {
-    let repo = Repository::discover(repo_path.as_ref())?;
+    let repo = repo_path.as_ref();
+    ensure_git_repo(repo)?;
     for candidate in ["main", "master", "origin/main", "origin/master"] {
-        if repo.revparse_single(candidate).is_ok() {
+        if run_git_raw(repo, &["rev-parse", "--verify", "-q", candidate])?
+            .status
+            .success()
+        {
             return Ok(Some(candidate.to_string()));
         }
     }
-    if repo.head().is_ok() {
+    if try_head_sha(repo)?.is_some() {
         return Ok(Some("HEAD".to_string()));
     }
     Ok(None)
 }
 
-/// Summary of changed files and unified diff relative to `base_ref` (including uncommitted changes if `include_workdir` is true).
+/// Summary of changed files and unified diff relative to `base_ref`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffSummary {
     pub base_ref: String,
@@ -159,54 +199,99 @@ pub fn compute_diff(
     base_ref: Option<&str>,
     include_workdir: bool,
 ) -> Result<DiffSummary> {
-    let repo = Repository::discover(repo_path.as_ref())?;
-    let head_sha = try_head_sha(repo_path.as_ref())?;
+    let repo = repo_path.as_ref();
+    let head_sha = try_head_sha(repo)?;
     let resolved_base = match base_ref {
-        Some(r) => r.to_string(),
-        None => default_base_ref(repo_path.as_ref())?.unwrap_or_else(|| "HEAD".to_string()),
+        Some(r) => {
+            validate_git_ref(r)?;
+            r.to_string()
+        }
+        None => default_base_ref(repo)?.unwrap_or_else(|| "HEAD".to_string()),
     };
 
-    let base_tree = repo
-        .revparse_single(&resolved_base)
-        .ok()
-        .and_then(|obj| obj.peel_to_tree().ok());
-    let head_tree = repo
-        .head()
-        .ok()
-        .and_then(|h| h.peel_to_tree().ok());
+    if !include_workdir && head_sha.is_none() {
+        return Ok(DiffSummary {
+            base_ref: resolved_base,
+            head_sha: None,
+            changed_files: Vec::new(),
+            insertions: 0,
+            deletions: 0,
+            unified_diff: String::new(),
+        });
+    }
 
-    let mut diff_opts = DiffOptions::new();
-    diff_opts.include_untracked(include_workdir);
-    diff_opts.recurse_untracked_dirs(include_workdir);
-
-    let diff = if include_workdir {
-        repo.diff_tree_to_workdir_with_index(base_tree.as_ref(), Some(&mut diff_opts))?
+    let base_arg = format!("{resolved_base}^{{tree}}");
+    let base_tree_out = run_git_raw(repo, &["rev-parse", "--verify", "-q", &base_arg])?;
+    let base_tree = if base_tree_out.status.success() {
+        String::from_utf8_lossy(&base_tree_out.stdout).trim().to_string()
     } else {
-        repo.diff_tree_to_tree(base_tree.as_ref(), head_tree.as_ref(), Some(&mut diff_opts))?
+        EMPTY_TREE_OID.to_string()
     };
 
-    let stats = diff.stats()?;
-    let insertions = stats.insertions();
-    let deletions = stats.deletions();
+    let mut numstat_args = vec!["diff", "--numstat", "-z", &base_tree];
+    let mut patch_args = vec!["diff", "--no-color", "--no-ext-diff", &base_tree];
+    if !include_workdir {
+        numstat_args.push("HEAD");
+        patch_args.push("HEAD");
+    }
 
+    let numstat_out = run_git_raw(repo, &numstat_args)?;
+    if !numstat_out.status.success() {
+        return Err(GitError::GitCommand(
+            String::from_utf8_lossy(&numstat_out.stderr).trim().to_string(),
+        ));
+    }
+
+    let mut insertions = 0usize;
+    let mut deletions = 0usize;
     let mut changed = BTreeSet::new();
-    for delta in diff.deltas() {
-        if let Some(p) = delta.new_file().path().or_else(|| delta.old_file().path()) {
-            changed.insert(p.to_string_lossy().to_string());
+
+    let mut parts = numstat_out.stdout.split(|b| *b == 0);
+    while let Some(rec) = parts.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        let mut fields = line.splitn(3, '\t');
+        let (Some(ins_s), Some(del_s), Some(path_part)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        insertions += ins_s.parse::<usize>().unwrap_or(0);
+        deletions += del_s.parse::<usize>().unwrap_or(0);
+        let path = if path_part.is_empty() {
+            let _old = parts.next();
+            parts
+                .next()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default()
+        } else {
+            path_part.to_string()
+        };
+        if !path.is_empty() {
+            changed.insert(path);
         }
     }
 
-    let mut unified = String::new();
-    diff.print(DiffFormat::Patch, |_delta, _hunk, line| {
-        match line.origin() {
-            '+' | '-' | ' ' => unified.push(line.origin()),
-            _ => {}
+    if include_workdir {
+        let untracked = run_git_raw(repo, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+        if untracked.status.success() {
+            for raw in untracked.stdout.split(|b| *b == 0) {
+                if !raw.is_empty() {
+                    changed.insert(String::from_utf8_lossy(raw).into_owned());
+                }
+            }
         }
-        if let Ok(s) = std::str::from_utf8(line.content()) {
-            unified.push_str(s);
-        }
-        true
-    })?;
+    }
+
+    let patch_out = run_git_raw(repo, &patch_args)?;
+    if !patch_out.status.success() {
+        return Err(GitError::GitCommand(
+            String::from_utf8_lossy(&patch_out.stderr).trim().to_string(),
+        ));
+    }
+    let unified_diff = String::from_utf8_lossy(&patch_out.stdout).into_owned();
 
     Ok(DiffSummary {
         base_ref: resolved_base,
@@ -214,6 +299,6 @@ pub fn compute_diff(
         changed_files: changed.into_iter().collect(),
         insertions,
         deletions,
-        unified_diff: unified,
+        unified_diff,
     })
 }

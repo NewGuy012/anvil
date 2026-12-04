@@ -191,6 +191,84 @@ pub struct TaskCard {
     pub updated_at: DateTime<Utc>,
 }
 
+impl TaskCard {
+    /// Formats this task card as deterministic, valid YAML without external YAML crates.
+    pub fn to_yaml(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(out, "id: {}", yaml_scalar(&self.id));
+        let _ = writeln!(out, "title: {}", yaml_scalar(&self.title));
+        let _ = writeln!(out, "status: {}", self.status);
+        let _ = writeln!(out, "tier: {}", self.tier);
+        let _ = writeln!(out, "mode: {}", self.mode);
+        let _ = writeln!(out, "scale_route:");
+        let _ = writeln!(out, "  tier: {}", self.scale_route.tier);
+        let _ = writeln!(out, "  mode: {}", self.scale_route.mode);
+        let _ = writeln!(out, "  ceremony_bypassed: {}", self.scale_route.ceremony_bypassed);
+        let _ = writeln!(out, "  requires_spec: {}", self.scale_route.requires_spec);
+        let _ = writeln!(out, "  requires_plan: {}", self.scale_route.requires_plan);
+        let _ = writeln!(out, "  requires_adversarial_review: {}", self.scale_route.requires_adversarial_review);
+        let _ = writeln!(out, "  allows_mutations: {}", self.scale_route.allows_mutations);
+        let _ = writeln!(out, "  verification_scope: {}", yaml_scalar(&self.scale_route.verification_scope));
+        write_yaml_list(&mut out, "  recommended_skills", &self.scale_route.recommended_skills, "  ");
+        let _ = writeln!(out, "  rationale: {}", yaml_scalar(&self.scale_route.rationale));
+        let _ = writeln!(out, "description: {}", yaml_scalar(&self.description));
+        write_yaml_list(&mut out, "acceptance_criteria", &self.acceptance_criteria, "");
+        let _ = writeln!(out, "worktree_path: {}", yaml_opt_str(self.worktree_path.as_deref()));
+        let _ = writeln!(out, "branch: {}", yaml_opt_str(self.branch.as_deref()));
+        write_yaml_list(&mut out, "owned_paths", &self.owned_paths, "");
+        let _ = writeln!(out, "last_verified_sha: {}", yaml_opt_str(self.last_verified_sha.as_deref()));
+        let _ = writeln!(
+            out,
+            "last_verify_passed: {}",
+            self.last_verify_passed.map_or_else(|| "null".to_string(), |b| b.to_string())
+        );
+        let _ = writeln!(out, "verify_runs: {}", self.verify_runs);
+        let _ = writeln!(out, "open_findings: {}", self.open_findings);
+        let _ = writeln!(out, "resolved_findings: {}", self.resolved_findings);
+        let _ = writeln!(out, "updated_at: {}", yaml_scalar(&self.updated_at.to_rfc3339()));
+        out
+    }
+}
+
+fn yaml_opt_str(val: Option<&str>) -> String {
+    val.map_or_else(|| "null".to_string(), yaml_scalar)
+}
+
+fn write_yaml_list(out: &mut String, key: &str, items: &[String], indent: &str) {
+    use std::fmt::Write;
+    if items.is_empty() {
+        let _ = writeln!(out, "{key}: []");
+    } else {
+        let _ = writeln!(out, "{key}:");
+        for item in items {
+            let _ = writeln!(out, "{indent}- {}", yaml_scalar(item));
+        }
+    }
+}
+
+fn yaml_scalar(s: &str) -> String {
+    let plain = !s.is_empty()
+        && !s.starts_with([
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
+            '@', '`', ' ',
+        ])
+        && !s.ends_with(' ')
+        && !s.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+        )
+        && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        && !s.contains(": ")
+        && !s.contains(" #");
+    if plain {
+        s.to_string()
+    } else {
+        serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    }
+}
+
 /// Parameters for creating a new task.
 #[derive(Debug, Clone, Default)]
 pub struct CreateTaskInput {

@@ -1,10 +1,11 @@
-use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 use anyhow::Result;
 use anvil_git::{
-    GitStatusSnapshot, OverrideToken, WorktreeLease, audit_worktree_leases,
-    git_status_snapshot, issue_override_token, worktree_close, worktree_open, worktree_list,
+    GitStatusSnapshot, OverrideToken, WorktreeLease, active_override_token,
+    audit_worktree_leases, git_status_snapshot, issue_override_token, worktree_close,
+    worktree_list, worktree_open,
 };
 use anvil_intent::{
     AnvilStats, CreateTaskInput, Finding, FindingStatus, IntentEvent, IntentStore,
@@ -13,8 +14,6 @@ use anvil_intent::{
 };
 use anvil_review::{DoctorReport, PrBundle, doctor_check, finding_list, finding_resolve, pr_bundle};
 use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
-use chrono::Utc;
-use tokio::sync::mpsc;
 
 /// Active tab in the `anvil` command center TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,13 +153,13 @@ pub struct App {
 
     // Async verify runner
     pub verifying: bool,
-    verify_tx: mpsc::UnboundedSender<std::result::Result<VerifyReport, String>>,
-    verify_rx: mpsc::UnboundedReceiver<std::result::Result<VerifyReport, String>>,
+    verify_tx: mpsc::Sender<std::result::Result<VerifyReport, String>>,
+    verify_rx: mpsc::Receiver<std::result::Result<VerifyReport, String>>,
 }
 
 impl App {
     pub fn new(workspace_root: PathBuf) -> Result<Self> {
-        let (verify_tx, verify_rx) = mpsc::unbounded_channel();
+        let (verify_tx, verify_rx) = mpsc::channel();
         let mut app = Self {
             workspace_root,
             tab: Tab::Overview,
@@ -254,7 +253,7 @@ impl App {
         }
 
         self.repo_git = git_status_snapshot(&self.workspace_root).ok();
-        self.active_override = load_active_override(&self.workspace_root);
+        self.active_override = active_override_token(&self.workspace_root);
 
         let task_id_opt = self.selected_task_ref().map(|t| t.id.clone());
         self.verify_report = verify_status(&self.workspace_root, task_id_opt.as_deref()).ok();
@@ -365,7 +364,7 @@ impl App {
             None => "Running workspace HEAD-stamped verification...".to_string(),
         });
 
-        tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || {
             let res = verify_run(
                 &ws,
                 VerifyOptions {
@@ -598,16 +597,5 @@ impl App {
     pub fn set_error(&mut self, msg: impl Into<String>) {
         self.banner_message = msg.into();
         self.banner_is_error = true;
-    }
-}
-
-fn load_active_override(workspace_root: &std::path::Path) -> Option<OverrideToken> {
-    let path = workspace_root.join(".anvil/override_token.json");
-    let raw = fs::read_to_string(path).ok()?;
-    let tok: OverrideToken = serde_json::from_str(&raw).ok()?;
-    if Utc::now() <= tok.expires_at {
-        Some(tok)
-    } else {
-        None
     }
 }

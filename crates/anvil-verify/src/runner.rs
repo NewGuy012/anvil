@@ -363,7 +363,11 @@ pub fn verify_status(
 }
 
 fn run_cargo_command(cwd: &Path, args: &[String]) -> Result<(bool, Vec<String>)> {
-    let out = Command::new("cargo").args(args).current_dir(cwd).output()?;
+    let out = Command::new("cargo")
+        .args(args)
+        .env("CARGO_TERM_COLOR", "never")
+        .current_dir(cwd)
+        .output()?;
     let ok = out.status.success();
     let combined = format!(
         "{}\n{}",
@@ -375,7 +379,11 @@ fn run_cargo_command(cwd: &Path, args: &[String]) -> Result<(bool, Vec<String>)>
 }
 
 fn run_cargo_test(cwd: &Path, args: &[String]) -> Result<(bool, String, Vec<String>)> {
-    let out = Command::new("cargo").args(args).current_dir(cwd).output()?;
+    let out = Command::new("cargo")
+        .args(args)
+        .env("CARGO_TERM_COLOR", "never")
+        .current_dir(cwd)
+        .output()?;
     let ok = out.status.success();
     let stdout = strip_ansi(&out.stdout);
     let stderr = strip_ansi(&out.stderr);
@@ -384,8 +392,38 @@ fn run_cargo_test(cwd: &Path, args: &[String]) -> Result<(bool, String, Vec<Stri
 }
 
 fn strip_ansi(bytes: &[u8]) -> String {
-    let stripped = strip_ansi_escapes::strip(bytes);
-    String::from_utf8_lossy(&stripped).into_owned()
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some(&'[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(&']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' || (ch == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if ch == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn extract_diagnostic_blocks(text: &str) -> Vec<String> {

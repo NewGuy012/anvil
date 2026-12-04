@@ -8,7 +8,6 @@ repository.workspace = true
 [dependencies]
 anvil-intent = { path = "../anvil-intent" }
 chrono = { workspace = true }
-git2 = { workspace = true }
 globset = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

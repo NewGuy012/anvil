@@ -1,6 +1,5 @@
 use anvil_intent::{FindingSeverity, FindingStatus, TaskMode, TaskStatus, TaskTier};
 use anvil_verify::StampStatus;
-use chrono::Utc;
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -422,7 +421,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
     match &app.active_override {
         Some(tok) => {
-            let rem = (tok.expires_at - Utc::now()).num_seconds().max(0);
+            let rem = tok.remaining_secs();
             lines.push(Line::from(Span::styled(
                 format!("Active Git Override Token: {} ({rem}s remaining)", tok.token),
                 Style::default().fg(Color::Yellow),

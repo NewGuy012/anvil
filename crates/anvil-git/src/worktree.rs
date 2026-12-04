@@ -3,12 +3,11 @@ use std::path::{Component, Path, PathBuf};
 
 use anvil_intent::{IntentStore, TaskStatus, UpdateTaskInput};
 use chrono::{DateTime, Utc};
-use git2::{BranchType, Repository, WorktreeAddOptions, WorktreePruneOptions};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
-use crate::git_ops::git_status_snapshot;
+use crate::git_ops::{git_status_snapshot, run_git_raw, run_git_stdout, validate_git_ref};
 
 /// Lease binding a task to a worktree directory and optional `owned_paths` allowlist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,24 +71,33 @@ pub fn worktree_open(
     // Validate glob patterns upfront before modifying git or DB state.
     build_globset(&owned_paths)?;
 
-    let repo = Repository::discover(workspace_root)?;
     let branch = branch_name
         .map(str::to_string)
         .unwrap_or_else(|| format!("anvil/{task_id}"));
+    validate_git_ref(&branch)?;
+    if let Some(r) = base_ref {
+        validate_git_ref(r)?;
+    }
 
     let base_commit = match base_ref {
-        Some(r) => repo.revparse_single(r)?.peel_to_commit()?,
-        None => repo.head()?.peel_to_commit()?,
+        Some(r) => run_git_stdout(workspace_root, &["rev-parse", "--verify", &format!("{r}^{{commit}}")])?,
+        None => run_git_stdout(workspace_root, &["rev-parse", "--verify", "HEAD^{commit}"])?,
     };
 
-    let branch_ref = match repo.find_branch(&branch, BranchType::Local) {
-        Ok(b) => b.into_reference(),
-        Err(_) => repo.branch(&branch, &base_commit, false)?.into_reference(),
-    };
+    let branch_ref = format!("refs/heads/{branch}");
+    let branch_exists = run_git_raw(workspace_root, &["show-ref", "--verify", "--quiet", &branch_ref])?
+        .status
+        .success();
 
-    let mut add_opts = WorktreeAddOptions::new();
-    add_opts.reference(Some(&branch_ref));
-    repo.worktree(&worktree_name, &wt_path, Some(&add_opts))?;
+    let wt_path_str = wt_path.to_string_lossy().into_owned();
+    if branch_exists {
+        run_git_stdout(workspace_root, &["worktree", "add", &wt_path_str, &branch])?;
+    } else {
+        run_git_stdout(
+            workspace_root,
+            &["worktree", "add", "-b", &branch, &wt_path_str, &base_commit],
+        )?;
+    }
 
     let lease = WorktreeLease {
         task_id: task_id.to_string(),
@@ -165,20 +173,18 @@ pub fn worktree_close(
 ) -> Result<()> {
     let workspace_root = workspace_root.as_ref();
     let lease = get_lease(workspace_root, task_id)?;
-    let repo = Repository::discover(workspace_root)?;
 
     if lease.worktree_path.exists() {
-        fs::remove_dir_all(&lease.worktree_path)?;
+        let wt_str = lease.worktree_path.to_string_lossy().into_owned();
+        let _ = run_git_raw(workspace_root, &["worktree", "remove", "--force", &wt_str]);
+        if lease.worktree_path.exists() {
+            fs::remove_dir_all(&lease.worktree_path)?;
+        }
     }
+    let _ = run_git_raw(workspace_root, &["worktree", "prune"]);
 
-    if let Ok(wt) = repo.find_worktree(&lease.worktree_name) {
-        let mut prune_opts = WorktreePruneOptions::new();
-        prune_opts.valid(true).working_tree(true);
-        wt.prune(Some(&mut prune_opts))?;
-    }
-
-    if delete_branch && let Ok(mut branch) = repo.find_branch(&lease.branch, BranchType::Local) {
-        let _ = branch.delete();
+    if delete_branch && validate_git_ref(&lease.branch).is_ok() {
+        let _ = run_git_raw(workspace_root, &["branch", "-D", &lease.branch]);
     }
 
     let lf = lease_file(workspace_root, task_id);

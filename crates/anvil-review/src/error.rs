@@ -14,18 +14,6 @@ pub enum ReviewError {
 
     #[error("verify error: {0}")]
     Verify(#[from] anvil_verify::VerifyError),
-
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("YAML error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
-
-    #[error("regex error: {0}")]
-    Regex(#[from] regex::Error),
-
-    #[error("invalid input: {0}")]
-    InvalidInput(String),
 }
 
 pub type Result<T> = std::result::Result<T, ReviewError>;

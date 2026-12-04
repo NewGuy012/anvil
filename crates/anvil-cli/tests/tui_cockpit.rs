@@ -82,8 +82,8 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
     out
 }
 
-#[tokio::test]
-async fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
+#[test]
+fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     let repo = init_supervised_repo();
     let root = repo.path();
     let store = IntentStore::open(root).expect("open store");

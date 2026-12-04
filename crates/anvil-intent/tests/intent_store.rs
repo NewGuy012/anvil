@@ -62,10 +62,9 @@ fn task_lifecycle_persists_sqlite_and_jsonl_across_reopen() {
     assert_eq!(listed[0].id, "ANV-1");
 
     let yaml_card = reopened.get_card_yaml("quick-fix").expect("get yaml card");
-    let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml_card).expect("valid yaml card");
-    assert_eq!(parsed["id"].as_str(), Some("quick-fix"));
-    assert_eq!(parsed["scale_route"]["ceremony_bypassed"].as_bool(), Some(true));
-    assert_eq!(parsed["scale_route"]["requires_plan"].as_bool(), Some(false));
+    assert!(yaml_card.contains("id: quick-fix\n"));
+    assert!(yaml_card.contains("  ceremony_bypassed: true\n"));
+    assert!(yaml_card.contains("  requires_plan: false\n"));
 
     let events = reopened.read_events().expect("read events jsonl");
     assert_eq!(events.len(), 3);

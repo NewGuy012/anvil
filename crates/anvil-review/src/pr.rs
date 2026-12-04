@@ -3,9 +3,7 @@ use std::path::Path;
 use anvil_git::{compute_diff, default_base_ref, get_lease};
 use anvil_intent::{IntentStore, ListTasksFilter, Task, TaskStatus};
 use anvil_verify::{StampStatus, verify_status};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use similar::{ChangeTag, TextDiff};
 
 use crate::error::Result;
 
@@ -50,9 +48,8 @@ pub fn pr_bundle(
     };
 
     let diff = compute_diff(&target_root, Some(&resolved_base), false)?;
-    let (hunk_additions, hunk_deletions) = analyze_diff_lines(&diff.unified_diff);
-    let insertions = diff.insertions.max(hunk_additions);
-    let deletions = diff.deletions.max(hunk_deletions);
+    let insertions = diff.insertions;
+    let deletions = diff.deletions;
 
     let verify = verify_status(root, task.as_ref().map(|t| t.id.as_str()))?;
     let all_findings = store.list_findings(task.as_ref().map(|t| t.id.as_str()), false)?;
@@ -99,29 +96,35 @@ fn resolve_task(store: &IntentStore, task_id: Option<&str>) -> Result<Option<Tas
     Ok(active)
 }
 
-fn analyze_diff_lines(unified: &str) -> (usize, usize) {
-    let diff = TextDiff::from_lines("", unified);
-    let mut added_plus = 0usize;
-    let mut added_minus = 0usize;
-    for change in diff.iter_all_changes() {
-        if change.tag() == ChangeTag::Insert {
-            let line = change.value();
-            if line.starts_with('+') && !line.starts_with("+++") {
-                added_plus += 1;
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                added_minus += 1;
-            }
+fn strip_robospeak(text: &str) -> String {
+    const PHRASES: &[&str] = &[
+        "delighted to",
+        "comprehensive solution",
+        "seamlessly",
+        "robustly",
+        "leveraging",
+        "cutting-edge",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut cleaned = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let matched = PHRASES.iter().find(|p| {
+            lower[i..].starts_with(**p)
+                && (i == 0 || !is_word(bytes[i - 1]))
+                && (i + p.len() == bytes.len() || !is_word(bytes[i + p.len()]))
+        });
+        if let Some(p) = matched {
+            i += p.len();
+        } else if let Some(ch) = text[i..].chars().next() {
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
         }
     }
-    (added_plus, added_minus)
-}
-
-fn strip_robospeak(text: &str) -> String {
-    let re = Regex::new(
-        r"(?i)\b(delighted to|comprehensive solution|seamlessly|robustly|leveraging|cutting-edge)\b",
-    )
-    .expect("valid robospeak regex");
-    let cleaned = re.replace_all(text, "");
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

@@ -247,15 +247,18 @@ enum FindingCmd {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
     let ws = &cli.workspace;
 
     match cli.command {
         Commands::Mcp { read_only } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("failed to start tokio runtime")?;
             let server = AnvilMcpServer::new(ws, read_only);
-            server.serve_stdio().await?;
+            rt.block_on(server.serve_stdio())?;
         }
         Commands::Intent { action } => match action {
             IntentCmd::Create {

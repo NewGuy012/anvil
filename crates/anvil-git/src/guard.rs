@@ -19,6 +19,12 @@ pub struct OverrideToken {
     pub expires_at: DateTime<Utc>,
 }
 
+impl OverrideToken {
+    pub fn remaining_secs(&self) -> i64 {
+        (self.expires_at - Utc::now()).num_seconds().max(0)
+    }
+}
+
 /// Structured JSON payload returned when `anvil git-guard` blocks a destructive command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardBlockedReport {
@@ -80,18 +86,19 @@ pub fn issue_override_token(workspace_root: impl AsRef<Path>, ttl_secs: u64) -> 
     Ok(record)
 }
 
+/// Returns the currently valid override token for `workspace_root`, if any.
+pub fn active_override_token(workspace_root: impl AsRef<Path>) -> Option<OverrideToken> {
+    let raw = fs::read_to_string(override_token_path(workspace_root.as_ref())).ok()?;
+    let record: OverrideToken = serde_json::from_str(&raw).ok()?;
+    (Utc::now() <= record.expires_at).then_some(record)
+}
+
 fn verify_override_token(workspace_root: &Path, candidate: Option<&str>) -> bool {
     let Some(candidate) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let path = override_token_path(workspace_root);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(record) = serde_json::from_str::<OverrideToken>(&raw) else {
-        return false;
-    };
-    Utc::now() <= record.expires_at && constant_time_eq(&record.token, candidate)
+    active_override_token(workspace_root)
+        .is_some_and(|record| constant_time_eq(&record.token, candidate))
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {

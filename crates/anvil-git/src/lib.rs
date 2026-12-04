@@ -12,7 +12,7 @@ pub use git_ops::{
 };
 pub use guard::{
     GuardBlockedReport, GuardDecision, GuardExecOutcome, OVERRIDE_ENV_VAR, OverrideToken,
-    check_git_command, execute_git_guard, issue_override_token,
+    active_override_token, check_git_command, execute_git_guard, issue_override_token,
 };
 pub use worktree::{
     WorktreeLease, audit_worktree_leases, check_path_lease, get_lease, leased_write,

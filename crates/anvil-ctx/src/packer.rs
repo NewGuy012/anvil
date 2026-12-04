@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
@@ -176,33 +176,33 @@ fn collect_rust_files(
     scope_globs: &GlobSet,
     raw_scopes: &[String],
 ) -> Result<Vec<(String, PathBuf)>> {
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != ".anvil" && name != "target"
-        });
+    let mut candidates = Vec::new();
+    let git_out = Command::new("git")
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .current_dir(root)
+        .output();
+
+    if let Ok(out) = git_out
+        && out.status.success()
+    {
+        for raw in out.stdout.split(|b| *b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(raw).replace('\\', "/");
+            if rel.ends_with(".rs") && !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
+                let abs = root.join(&rel);
+                if abs.is_file() {
+                    candidates.push((rel, abs));
+                }
+            }
+        }
+    } else {
+        walk_rust_dir(root, root, &mut candidates)?;
+    }
 
     let mut out = Vec::new();
-    for res in builder.build() {
-        let entry = res?;
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-
+    for (rel, abs) in candidates {
         if !raw_scopes.is_empty() {
             let matches_prefix = raw_scopes.iter().any(|s| {
                 let s = s.trim_end_matches('/');
@@ -212,10 +212,33 @@ fn collect_rust_files(
                 continue;
             }
         }
-        out.push((rel, path.to_path_buf()));
+        out.push((rel, abs));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+fn walk_rust_dir(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some(".git" | ".anvil" | "target")) {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        let path = entry.path();
+        if ft.is_dir() {
+            walk_rust_dir(root, &path, out)?;
+        } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
 }
 
 fn extract_file_symbols(parser: &mut Parser, source: &str, include_private: bool) -> Vec<String> {

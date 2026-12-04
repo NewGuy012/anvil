@@ -9,12 +9,8 @@ repository.workspace = true
 anvil-git = { path = "../anvil-git" }
 anvil-intent = { path = "../anvil-intent" }
 anvil-verify = { path = "../anvil-verify" }
-chrono = { workspace = true }
-regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
-similar = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

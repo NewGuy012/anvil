@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/anvil-logo.jpg" alt="anvil logo" width="200" />
+<img src="docs/assets/anvil-logo.jpg" alt="anvil logo" width="180" />
 
 # anvil
 
-**Local-first CLI, TUI cockpit, and stdio MCP server for safe, verifiable agentic coding in Google Antigravity.**
+**Guardrails, isolated workspaces, and a live supervision UI for AI coding agents.**
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-E44D26?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-rmcp-0EA5E9?style=flat-square)](https://modelcontextprotocol.io/)
@@ -15,58 +15,56 @@
 
 ---
 
-## Why anvil?
+`anvil` is a single-binary CLI, terminal dashboard, and MCP server (built for Google Antigravity) that keeps AI agents organized, isolated, and verifiable.
 
-- **Isolated worktrees & path leases:** Confine edits to `.anvil/worktrees/<task_id>` with glob `owned_paths` allowlists and symlink-safe checks.
-- **Destructive-Git guard:** `anvil git-guard` blocks `reset`, `stash`, `clean`, `commit --amend`, `-c` alias overrides, and force/delete pushes unless an operator issues a short-lived `0600` override token.
-- **Deterministic HEAD verification:** `anvil verify` stamps `cargo check`, `clippy`, `test`, and Tree-sitter AST anti-tautology lints with the current `HEAD` SHA and workspace `blake3` digest.
-- **Multi-agent task discipline:** Local SQLite + JSONL ledger with timed claims, revision checks, attention flags (`needs_human`/`needs_agent`), structured handoffs, evidence-gated closing, and transcript-free PR summaries.
+## What it does
+
+- **Isolates edits:** Runs tasks in separate Git worktrees (`.anvil/worktrees/<task_id>`) with file-path allowlists (`owned_paths`).
+- **Blocks Git accidents:** Guards against destructive Git commands (`reset`, `stash`, `clean`, `--amend`, force-push) unless you issue a temporary override token.
+- **Verifies real behavior** *(Rust/Cargo)*: Runs `cargo check`, `clippy`, `cargo test`, and AST checks for hollow/fake tests, stamped to `HEAD`.
+- **Manages tasks & reviews:** Tracks task handoffs, local code-review findings, learnings, and clean 3-section PR summaries (`Outcome`, `Verification`, `Risk`).
+- **Live supervision TUI:** `anvil ui` gives you a 5-tab dashboard to monitor agents, inspect diffs/leases, trigger checks, and approve work.
 
 ## Quickstart
 
 ```bash
-# 1. Build the single release binary
-cargo build --release -p anvil-cli
+# 1. Install onto PATH
+cargo install --path crates/anvil-cli
 
-# 2. Bootstrap a repository (AGENTS.md, CLAUDE.md symlink, rules, skills, mcp_config.json)
-./target/release/anvil init
-./target/release/anvil doctor
+# 2. Initialize a repository (skips existing files)
+cd /path/to/your-repo
+anvil init
+anvil doctor
 
-# 3. Typical task loop
-./target/release/anvil intent create --title "Harden parser" --own "src/**"
-./target/release/anvil worktree open ANV-1 --own "src/**"
-./target/release/anvil worktree exec ANV-1 --audit -- cargo test
-./target/release/anvil verify --task ANV-1 --scan-all-tests
-./target/release/anvil intent close ANV-1 --evidence "cargo test + clippy clean"
-./target/release/anvil pr-bundle --task ANV-1
-
-# 4. Launch the interactive 5-tab supervision TUI
-./target/release/anvil ui
+# 3. Launch the live supervision dashboard
+anvil ui
 ```
 
-## CLI Commands
+Run `anvil --help` to see all CLI commands (`intent`, `worktree`, `verify`, `review`, `finding`, `learning`, `pr-bundle`, `git-guard`, `hooks`, `ui`).
 
-| Group | Commands | Purpose |
-| --- | --- | --- |
-| **Tasks & Handoff** | `intent create`, `list`, `card`, `update`, `claim`, `handoff`, `close`, `sweep-claims` | Task ledger, scale routing (`quick`/`standard`/`arch`), TTL claims, attention flags, and gated close |
-| **Worktrees & Hooks** | `worktree open`, `list`, `exec`, `audit`, `check-lease`, `prune`, `close` · `hooks install`, `uninstall` | Isolated checkouts, `owned_paths` enforcement, merged cleanup, and non-destructive Git hooks |
-| **Git Safety** | `git-guard <args...>` · `git-override [--ttl-secs 120]` | Blocks destructive Git commands unless overridden by an operator token |
-| **Verify & Context** | `verify [--status-only] [--scan-all-tests]` · `ctx pack` · `ctx fence` | `HEAD` + `blake3` Cargo verification, AST anti-tautology lints, Tree-sitter symbol packing, XML fencing |
-| **Review & Cockpit** | `finding open`, `list`, `resolve` · `pr-bundle` · `doctor` · `init` · `ui` · `statusline` · `stats` | SARIF-lite findings ledger, 3-section PR summary, repo hygiene check, and supervision TUI |
-
-## Antigravity MCP Server
-
-[`.agents/mcp_config.json`](.agents/mcp_config.json) registers both read-write (`anvil`) and read-only (`anvil-readonly`) stdio servers:
+<details>
+<summary>Example CLI task workflow</summary>
 
 ```bash
-./target/release/anvil mcp --workspace .              # Full toolset
-./target/release/anvil mcp --workspace . --read-only  # Omits mutating tools & never writes .anvil/
+anvil intent create --title "Harden parser" --own "src/**"
+anvil worktree open ANV-1 --own "src/**"
+anvil worktree exec ANV-1 --audit -- cargo test
+anvil verify --task ANV-1
+anvil intent close ANV-1 --evidence "tests and clippy clean"
+anvil pr-bundle --task ANV-1
 ```
+
+</details>
+
+## Antigravity MCP & Compatibility
+
+- **MCP modes:** `anvil init` generates [`.agents/mcp_config.json`](.agents/mcp_config.json) with read-write (`anvil`), review-only (`--reviewer`), and strict read-only (`--read-only`) servers. Register `anvil` in your Antigravity MCP settings to attach it across sessions.
+- **Non-Rust repos:** Task tracking, worktrees, path leases, `git-guard`, findings, `anvil ui`, and `pr-bundle` work in **any** Git repo. Only `anvil verify` and `anvil ctx pack` are Rust/Cargo-specific (pass `--force` to `anvil intent close`).
 
 ## Documentation
 
-- [`docs/architecture/antigravity-supervision.md`](docs/architecture/antigravity-supervision.md) — High-level diagrams, Antigravity integration channels, `anvil ui` human supervision workflow, and adopting `anvil` in existing repositories.
-- [`docs/architecture/overview.md`](docs/architecture/overview.md) — Crate boundaries, `.anvil/` storage layout, and Antigravity global permissions baseline.
+- [Supervision & Integration Guide](docs/architecture/antigravity-supervision.md) — Architecture, `anvil ui` controls, and existing-repo setup.
+- [Architecture Overview](docs/architecture/overview.md) — Crate layout, `.anvil/` storage, and permissions baseline.
 
 ## License
 

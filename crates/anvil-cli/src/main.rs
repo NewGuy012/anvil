@@ -595,6 +595,7 @@ fn main() -> Result<()> {
                         mechanism,
                         repro_cmd: repro,
                         reviewer_model: model,
+                        ..Default::default()
                     },
                 )?;
                 print_json(&finding)?;

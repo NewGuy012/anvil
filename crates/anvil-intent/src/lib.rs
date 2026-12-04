@@ -2,14 +2,18 @@
 
 pub mod error;
 pub mod model;
+pub mod review_store;
 pub mod router;
 pub mod store;
 
 pub use error::{IntentError, Result};
 pub use model::{
-    AnvilStats, AttentionState, CreateTaskInput, Finding, FindingSeverity, FindingStatus,
-    IntentEvent, ListTasksFilter, OpenFindingInput, RecordVerifyRunInput, ScaleRoute, Task,
+    AnvilStats, AttentionState, CompleteReviewJobInput, CreateLearningInput, CreateTaskInput,
+    EnqueueReviewJobInput, Finding, FindingCategory, FindingComment, FindingConfidence,
+    FindingSeverity, FindingStatus, IntentEvent, LearningRule, ListTasksFilter, OpenFindingInput,
+    RecordVerifyRunInput, ReviewJob, ReviewJobStatus, ReviewVerdict, RiskLevel, ScaleRoute, Task,
     TaskCard, TaskMode, TaskStats, TaskStatus, TaskTier, UpdateTaskInput, VerifyRunRecord,
+    WalkthroughFile,
 };
 pub use router::{route_task, suggest_tier};
 pub use store::{IntentStore, validate_task_id, write_atomic};

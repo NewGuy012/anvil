@@ -18,6 +18,7 @@ pub fn route_task(tier: TaskTier, mode: TaskMode) -> ScaleRoute {
             } else {
                 vec![]
             },
+            review_lenses: vec![],
             rationale: "Quick tier bypasses spec and plan ceremony; run scoped verification before closing.".to_string(),
         },
         TaskTier::Standard => ScaleRoute {
@@ -33,12 +34,14 @@ pub fn route_task(tier: TaskTier, mode: TaskMode) -> ScaleRoute {
                 vec![
                     "worktree-start".to_string(),
                     "spec-converge".to_string(),
+                    "code-review".to_string(),
                     "verify-branch".to_string(),
                     "pr-distill".to_string(),
                 ]
             } else {
-                vec!["spec-converge".to_string()]
+                vec!["spec-converge".to_string(), "code-review".to_string()]
             },
+            review_lenses: vec!["correctness".to_string(), "tests".to_string()],
             rationale: "Standard tier uses a focused plan, worktree isolation, workspace verification, and adversarial findings convergence.".to_string(),
         },
         TaskTier::Arch => ScaleRoute {
@@ -54,12 +57,18 @@ pub fn route_task(tier: TaskTier, mode: TaskMode) -> ScaleRoute {
                 vec![
                     "worktree-start".to_string(),
                     "spec-converge".to_string(),
+                    "code-review".to_string(),
                     "verify-branch".to_string(),
                     "pr-distill".to_string(),
                 ]
             } else {
-                vec!["spec-converge".to_string()]
+                vec!["spec-converge".to_string(), "code-review".to_string()]
             },
+            review_lenses: vec![
+                "correctness".to_string(),
+                "security".to_string(),
+                "design".to_string(),
+            ],
             rationale: "Arch tier requires explicit specification convergence, worktree leases, full workspace verification, and zero open adversarial findings.".to_string(),
         },
     }

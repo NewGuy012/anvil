@@ -10,9 +10,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::error::{IntentError, Result};
 use crate::model::{
-    AnvilStats, AttentionState, CreateTaskInput, Finding, FindingStatus, IntentEvent,
-    ListTasksFilter, OpenFindingInput, RecordVerifyRunInput, Task, TaskCard, TaskMode, TaskStats,
-    TaskStatus, UpdateTaskInput, VerifyRunRecord,
+    AnvilStats, AttentionState, CreateTaskInput, Finding, FindingCategory, FindingConfidence,
+    FindingStatus, IntentEvent, ListTasksFilter, OpenFindingInput, RecordVerifyRunInput, Task,
+    TaskCard, TaskMode, TaskStats, TaskStatus, UpdateTaskInput, VerifyRunRecord,
 };
 use crate::router::{route_task, suggest_tier};
 
@@ -70,17 +70,69 @@ CREATE TABLE IF NOT EXISTS findings (
     id TEXT PRIMARY KEY,
     task_id TEXT,
     severity TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'bug',
+    confidence TEXT NOT NULL DEFAULT 'high',
     file TEXT NOT NULL,
     line INTEGER,
+    line_end INTEGER,
     mechanism TEXT NOT NULL,
     repro_cmd TEXT,
     reviewer_model TEXT,
+    hunk_hash TEXT,
+    suggested_patch TEXT,
+    commit_sha TEXT,
+    review_job_id TEXT,
     status TEXT NOT NULL,
     resolved_sha TEXT,
     resolution_note TEXT,
     created_at TEXT NOT NULL,
     resolved_at TEXT,
     FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS finding_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id TEXT NOT NULL,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(finding_id) REFERENCES findings(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS review_jobs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT,
+    commit_sha TEXT,
+    base_ref TEXT,
+    review_type TEXT NOT NULL,
+    panel_models_json TEXT NOT NULL DEFAULT '[]',
+    agent_backend TEXT,
+    status TEXT NOT NULL,
+    verdict TEXT,
+    effort_score INTEGER,
+    risk_level TEXT,
+    summary_md TEXT,
+    walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
+    mermaid_diagram TEXT,
+    nitpicks_json TEXT NOT NULL DEFAULT '[]',
+    prompt_hash TEXT,
+    error_msg TEXT,
+    duration_ms INTEGER,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS learnings (
+    id TEXT PRIMARY KEY,
+    path_glob TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    source_finding_id TEXT,
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(source_finding_id) REFERENCES findings(id) ON DELETE SET NULL
 );
 "#;
 
@@ -99,7 +151,12 @@ const LEGACY_TASK_COLS: &str = "id, title, description, tier, mode, status, \
     created_at, updated_at";
 
 const FINDING_COLS: &str = "id, task_id, severity, file, line, mechanism, repro_cmd, \
-    reviewer_model, status, resolved_sha, resolution_note, created_at, resolved_at";
+    reviewer_model, status, resolved_sha, resolution_note, created_at, resolved_at, \
+    line_end, category, confidence, hunk_hash, suggested_patch, commit_sha, review_job_id";
+
+const LEGACY_FINDING_COLS: &str = "id, task_id, severity, file, line, mechanism, repro_cmd, \
+    reviewer_model, status, resolved_sha, resolution_note, created_at, resolved_at, \
+    NULL, 'bug', 'high', NULL, NULL, NULL, NULL";
 
 /// Local-first system of record backed by `.anvil/state.db` and `.anvil/events.jsonl`.
 #[derive(Debug, Clone)]
@@ -138,11 +195,11 @@ impl IntentStore {
         })
     }
 
-    fn has_readable_db(&self) -> bool {
+    pub(crate) fn has_readable_db(&self) -> bool {
         !(self.read_only && !self.db_path.exists())
     }
 
-    fn connect(&self) -> Result<Connection> {
+    pub(crate) fn connect(&self) -> Result<Connection> {
         if self.read_only {
             let conn = Connection::open_with_flags(
                 &self.db_path,
@@ -158,7 +215,7 @@ impl IntentStore {
         Ok(conn)
     }
 
-    fn ensure_writable(&self) -> Result<()> {
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.read_only {
             return Err(IntentError::InvalidInput(
                 "cannot mutate read-only IntentStore".to_string(),
@@ -167,7 +224,7 @@ impl IntentStore {
         Ok(())
     }
 
-    fn next_counter(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<u64> {
+    pub(crate) fn next_counter(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<u64> {
         tx.execute(
             "INSERT INTO counters (name, value) VALUES (?1, 1)
              ON CONFLICT(name) DO UPDATE SET value = value + 1",
@@ -181,7 +238,7 @@ impl IntentStore {
         Ok(val as u64)
     }
 
-    fn ensure_task_exists(tx: &rusqlite::Transaction<'_>, tid: &str) -> Result<()> {
+    pub(crate) fn ensure_task_exists(tx: &rusqlite::Transaction<'_>, tid: &str) -> Result<()> {
         let exists: Option<String> = tx
             .query_row("SELECT id FROM tasks WHERE id = ?1", params![tid], |r| r.get(0))
             .optional()?;
@@ -191,7 +248,7 @@ impl IntentStore {
         Ok(())
     }
 
-    fn prepare_event(
+    pub(crate) fn prepare_event(
         tx: &rusqlite::Transaction<'_>,
         kind: &str,
         task_id: Option<&str>,
@@ -206,7 +263,7 @@ impl IntentStore {
         })
     }
 
-    fn write_event(&self, event: &IntentEvent) -> Result<()> {
+    pub(crate) fn write_event(&self, event: &IntentEvent) -> Result<()> {
         let mut line = serde_json::to_string(event)?;
         line.push('\n');
         let mut file = OpenOptions::new()
@@ -749,22 +806,31 @@ impl IntentStore {
 
         let id = format!("F-{}", Self::next_counter(&tx, "finding_seq")?);
         let now = Utc::now();
+        let category = input.category.unwrap_or_default();
+        let confidence = input.confidence.unwrap_or_default();
 
         tx.execute(
             "INSERT INTO findings (
-                id, task_id, severity, file, line, mechanism,
-                repro_cmd, reviewer_model, status, resolved_sha,
-                resolution_note, created_at, resolved_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', NULL, NULL, ?9, NULL)",
+                id, task_id, severity, category, confidence, file, line, line_end, mechanism,
+                repro_cmd, reviewer_model, hunk_hash, suggested_patch, commit_sha, review_job_id,
+                status, resolved_sha, resolution_note, created_at, resolved_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'open', NULL, NULL, ?16, NULL)",
             params![
                 &id,
                 &input.task_id,
                 input.severity.as_str(),
+                category.as_str(),
+                confidence.as_str(),
                 &input.file,
                 input.line.map(i64::from),
+                input.line_end.map(i64::from),
                 &input.mechanism,
                 &input.repro_cmd,
                 &input.reviewer_model,
+                &input.hunk_hash,
+                &input.suggested_patch,
+                &input.commit_sha,
+                &input.review_job_id,
                 now.to_rfc3339(),
             ],
         )?;
@@ -780,11 +846,18 @@ impl IntentStore {
             id: id.clone(),
             task_id: input.task_id.clone(),
             severity: input.severity,
+            category,
+            confidence,
             file: input.file,
             line: input.line,
+            line_end: input.line_end,
             mechanism: input.mechanism,
             repro_cmd: input.repro_cmd,
             reviewer_model: input.reviewer_model,
+            hunk_hash: input.hunk_hash,
+            suggested_patch: input.suggested_patch,
+            commit_sha: input.commit_sha,
+            review_job_id: input.review_job_id,
             status: FindingStatus::Open,
             resolved_sha: None,
             resolution_note: None,
@@ -803,13 +876,27 @@ impl IntentStore {
         Ok(finding)
     }
 
+    /// Retrieves a single adversarial finding by ID.
+    pub fn get_finding(&self, id: &str) -> Result<Finding> {
+        if !self.has_readable_db() {
+            return Err(IntentError::FindingNotFound(id.to_string()));
+        }
+        let conn = self.connect()?;
+        let cols = finding_columns(&conn)?;
+        let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
+        conn.query_row(&sql, params![id], row_to_finding)
+            .optional()?
+            .ok_or_else(|| IntentError::FindingNotFound(id.to_string()))
+    }
+
     /// Lists findings optionally filtered by task ID and open-only status.
     pub fn list_findings(&self, task_id: Option<&str>, open_only: bool) -> Result<Vec<Finding>> {
         if !self.has_readable_db() {
             return Ok(Vec::new());
         }
         let conn = self.connect()?;
-        let sql = format!("SELECT {FINDING_COLS} FROM findings ORDER BY created_at ASC, id ASC");
+        let cols = finding_columns(&conn)?;
+        let sql = format!("SELECT {cols} FROM findings ORDER BY created_at ASC, id ASC");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_finding)?;
         let mut out = Vec::new();
@@ -824,6 +911,47 @@ impl IntentStore {
             out.push(f);
         }
         Ok(out)
+    }
+
+    /// Updates a finding's line anchor and hunk digest after branch movement or compaction.
+    pub fn reanchor_finding(
+        &self,
+        id: &str,
+        line: Option<u32>,
+        line_end: Option<u32>,
+        hunk_hash: Option<String>,
+    ) -> Result<Finding> {
+        self.ensure_writable()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let cols = finding_columns(&tx)?;
+        let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
+        let mut finding = tx
+            .query_row(&sql, params![id], row_to_finding)
+            .optional()?
+            .ok_or_else(|| IntentError::FindingNotFound(id.to_string()))?;
+
+        finding.line = line;
+        finding.line_end = line_end;
+        finding.hunk_hash = hunk_hash;
+        tx.execute(
+            "UPDATE findings SET line = ?2, line_end = ?3, hunk_hash = ?4 WHERE id = ?1",
+            params![
+                &finding.id,
+                finding.line.map(i64::from),
+                finding.line_end.map(i64::from),
+                &finding.hunk_hash,
+            ],
+        )?;
+        let event = Self::prepare_event(
+            &tx,
+            "finding_reanchored",
+            finding.task_id.as_deref(),
+            serde_json::to_value(&finding)?,
+        )?;
+        tx.commit()?;
+        self.write_event(&event)?;
+        Ok(finding)
     }
 
     /// Resolves (or marks `wont_fix`) an adversarial finding with a resolved commit SHA.
@@ -844,7 +972,8 @@ impl IntentStore {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
 
-        let sql = format!("SELECT {FINDING_COLS} FROM findings WHERE id = ?1");
+        let cols = finding_columns(&tx)?;
+        let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
         let mut finding = tx
             .query_row(&sql, params![id], row_to_finding)
             .optional()?
@@ -951,6 +1080,29 @@ impl IntentStore {
             })
             .collect();
 
+        let (pending_reviews, completed_reviews): (i64, i64) = if table_exists(&conn, "review_jobs")? {
+            conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status IN ('pending', 'running') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
+                 FROM review_jobs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            (0, 0)
+        };
+
+        let active_learnings: i64 = if table_exists(&conn, "learnings")? {
+            conn.query_row(
+                "SELECT COUNT(*) FROM learnings WHERE active = 1",
+                [],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
+
         Ok(AnvilStats {
             total_tasks,
             tasks_done,
@@ -959,6 +1111,9 @@ impl IntentStore {
             total_findings,
             open_findings,
             resolved_findings,
+            pending_reviews,
+            completed_reviews,
+            active_learnings,
             tasks: task_stats,
         })
     }
@@ -990,6 +1145,29 @@ fn task_columns(conn: &Connection) -> Result<&'static str> {
     Ok(if cols.contains("revision") { TASK_COLS } else { LEGACY_TASK_COLS })
 }
 
+fn finding_columns(conn: &Connection) -> Result<&'static str> {
+    let mut stmt = conn.prepare("PRAGMA table_info(findings)")?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(if cols.contains("line_end") {
+        FINDING_COLS
+    } else {
+        LEGACY_FINDING_COLS
+    })
+}
+
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
 fn migrate_schema(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
     let existing: HashSet<String> = stmt
@@ -1008,6 +1186,26 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
         ("close_evidence", "ALTER TABLE tasks ADD COLUMN close_evidence TEXT"),
     ] {
         if !existing.contains(col) {
+            conn.execute(ddl, [])?;
+        }
+    }
+
+    let mut fstmt = conn.prepare("PRAGMA table_info(findings)")?;
+    let fcols: HashSet<String> = fstmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(fstmt);
+
+    for (col, ddl) in [
+        ("line_end", "ALTER TABLE findings ADD COLUMN line_end INTEGER"),
+        ("category", "ALTER TABLE findings ADD COLUMN category TEXT NOT NULL DEFAULT 'bug'"),
+        ("confidence", "ALTER TABLE findings ADD COLUMN confidence TEXT NOT NULL DEFAULT 'high'"),
+        ("hunk_hash", "ALTER TABLE findings ADD COLUMN hunk_hash TEXT"),
+        ("suggested_patch", "ALTER TABLE findings ADD COLUMN suggested_patch TEXT"),
+        ("commit_sha", "ALTER TABLE findings ADD COLUMN commit_sha TEXT"),
+        ("review_job_id", "ALTER TABLE findings ADD COLUMN review_job_id TEXT"),
+    ] {
+        if !fcols.contains(col) {
             conn.execute(ddl, [])?;
         }
     }
@@ -1090,7 +1288,7 @@ pub fn write_atomic(target: &Path, contents: &[u8], restricted: bool) -> std::io
     Ok(())
 }
 
-fn parse_rfc3339(s: &str) -> rusqlite::Result<DateTime<Utc>> {
+pub(crate) fn parse_rfc3339(s: &str) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| {
@@ -1098,7 +1296,7 @@ fn parse_rfc3339(s: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
-fn parse_enum<T: FromStr>(s: &str) -> rusqlite::Result<T>
+pub(crate) fn parse_enum<T: FromStr>(s: &str) -> rusqlite::Result<T>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
 {
@@ -1161,16 +1359,26 @@ fn row_to_finding(row: &rusqlite::Row<'_>) -> rusqlite::Result<Finding> {
     let status_str: String = row.get(8)?;
     let created_str: String = row.get(11)?;
     let resolved_str: Option<String> = row.get(12)?;
+    let line_end_i64: Option<i64> = row.get(13)?;
+    let category_str: String = row.get(14)?;
+    let confidence_str: String = row.get(15)?;
 
     Ok(Finding {
         id: row.get(0)?,
         task_id: row.get(1)?,
         severity: parse_enum(&sev_str)?,
+        category: parse_enum::<FindingCategory>(&category_str)?,
+        confidence: parse_enum::<FindingConfidence>(&confidence_str)?,
         file: row.get(3)?,
         line: line_i64.and_then(|v| u32::try_from(v).ok()),
+        line_end: line_end_i64.and_then(|v| u32::try_from(v).ok()),
         mechanism: row.get(5)?,
         repro_cmd: row.get(6)?,
         reviewer_model: row.get(7)?,
+        hunk_hash: row.get(16)?,
+        suggested_patch: row.get(17)?,
+        commit_sha: row.get(18)?,
+        review_job_id: row.get(19)?,
         status: parse_enum(&status_str)?,
         resolved_sha: row.get(9)?,
         resolution_note: row.get(10)?,

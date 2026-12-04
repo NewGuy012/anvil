@@ -10,7 +10,10 @@ macro_rules! define_str_enum {
     (
         $(#[$meta:meta])*
         pub enum $name:ident {
-            $($variant:ident => ($canon:literal $(, $alias:literal)*)),+ $(,)?
+            $(
+                $(#[$vmeta:meta])*
+                $variant:ident => ($canon:literal $(, $alias:literal)*)
+            ),+ $(,)?
         }
         err: $err_label:literal
     ) => {
@@ -18,7 +21,10 @@ macro_rules! define_str_enum {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum $name {
-            $($variant),+
+            $(
+                $(#[$vmeta])*
+                $variant
+            ),+
         }
 
         impl $name {
@@ -105,6 +111,7 @@ pub struct ScaleRoute {
     pub allows_mutations: bool,
     pub verification_scope: String,
     pub recommended_skills: Vec<String>,
+    pub review_lenses: Vec<String>,
     pub rationale: String,
 }
 
@@ -195,6 +202,7 @@ impl TaskCard {
         let _ = writeln!(out, "  allows_mutations: {}", self.scale_route.allows_mutations);
         let _ = writeln!(out, "  verification_scope: {}", yaml_scalar(&self.scale_route.verification_scope));
         write_yaml_list(&mut out, "  recommended_skills", &self.scale_route.recommended_skills, "  ");
+        write_yaml_list(&mut out, "  review_lenses", &self.scale_route.review_lenses, "  ");
         let _ = writeln!(out, "  rationale: {}", yaml_scalar(&self.scale_route.rationale));
         let _ = writeln!(out, "description: {}", yaml_scalar(&self.description));
         write_yaml_list(&mut out, "acceptance_criteria", &self.acceptance_criteria, "");
@@ -293,14 +301,45 @@ pub struct ListTasksFilter {
 
 define_str_enum! {
     /// Severity levels for SARIF-lite adversarial review findings.
+    #[derive(Default)]
     pub enum FindingSeverity {
         Critical => ("critical"),
         High => ("high"),
+        #[default]
         Medium => ("medium", "med"),
         Low => ("low"),
         Info => ("info", "note"),
     }
     err: "finding severity"
+}
+
+define_str_enum! {
+    /// Defect category for CodeRabbit-style structured review findings.
+    #[derive(Default)]
+    pub enum FindingCategory {
+        #[default]
+        Bug => ("bug"),
+        Security => ("security", "sec"),
+        Concurrency => ("concurrency", "race"),
+        ErrorHandling => ("error_handling", "error-handling", "errors"),
+        Performance => ("performance", "perf"),
+        TestGap => ("test_gap", "test-gap", "tests"),
+        Design => ("design", "architecture"),
+        Nitpick => ("nitpick", "nit", "style"),
+    }
+    err: "finding category"
+}
+
+define_str_enum! {
+    /// Reviewer confidence score for noise filtering.
+    #[derive(Default)]
+    pub enum FindingConfidence {
+        #[default]
+        High => ("high"),
+        Medium => ("medium", "med"),
+        Low => ("low"),
+    }
+    err: "finding confidence"
 }
 
 define_str_enum! {
@@ -319,11 +358,18 @@ pub struct Finding {
     pub id: String,
     pub task_id: Option<String>,
     pub severity: FindingSeverity,
+    pub category: FindingCategory,
+    pub confidence: FindingConfidence,
     pub file: String,
     pub line: Option<u32>,
+    pub line_end: Option<u32>,
     pub mechanism: String,
     pub repro_cmd: Option<String>,
     pub reviewer_model: Option<String>,
+    pub hunk_hash: Option<String>,
+    pub suggested_patch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub review_job_id: Option<String>,
     pub status: FindingStatus,
     pub resolved_sha: Option<String>,
     pub resolution_note: Option<String>,
@@ -332,7 +378,7 @@ pub struct Finding {
 }
 
 /// Input to open a new adversarial finding.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OpenFindingInput {
     pub task_id: Option<String>,
     pub severity: FindingSeverity,
@@ -341,6 +387,141 @@ pub struct OpenFindingInput {
     pub mechanism: String,
     pub repro_cmd: Option<String>,
     pub reviewer_model: Option<String>,
+    pub line_end: Option<u32>,
+    pub category: Option<FindingCategory>,
+    pub confidence: Option<FindingConfidence>,
+    pub hunk_hash: Option<String>,
+    pub suggested_patch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub review_job_id: Option<String>,
+}
+
+/// Discussion / rebuttal comment attached to an adversarial finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingComment {
+    pub id: i64,
+    pub finding_id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+define_str_enum! {
+    /// Execution status of a queued or completed AI code review job.
+    pub enum ReviewJobStatus {
+        Pending => ("pending"),
+        Running => ("running"),
+        Completed => ("completed"),
+        Failed => ("failed"),
+        Superseded => ("superseded"),
+    }
+    err: "review job status"
+}
+
+define_str_enum! {
+    /// Synthesized verdict emitted by a code review job.
+    pub enum ReviewVerdict {
+        Pass => ("pass"),
+        PassWithNitpicks => ("pass_with_nitpicks", "pass-with-nitpicks"),
+        Fail => ("fail"),
+    }
+    err: "review verdict"
+}
+
+define_str_enum! {
+    /// Overall change risk rating for walkthroughs.
+    pub enum RiskLevel {
+        Minimal => ("minimal"),
+        Low => ("low"),
+        Medium => ("medium", "med"),
+        High => ("high"),
+        Critical => ("critical"),
+    }
+    err: "risk level"
+}
+
+/// Layer-ordered file entry inside a CodeRabbit-style PR/branch walkthrough.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalkthroughFile {
+    pub path: String,
+    pub layer: String,
+    pub summary: String,
+}
+
+/// Queued or completed review job persisted in `.anvil/state.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewJob {
+    pub id: String,
+    pub task_id: Option<String>,
+    pub commit_sha: Option<String>,
+    pub base_ref: Option<String>,
+    pub review_type: String,
+    pub panel_models: Vec<String>,
+    pub agent_backend: Option<String>,
+    pub status: ReviewJobStatus,
+    pub verdict: Option<ReviewVerdict>,
+    pub effort_score: Option<u8>,
+    pub risk_level: Option<RiskLevel>,
+    pub summary_md: Option<String>,
+    pub walkthrough_layers: Vec<WalkthroughFile>,
+    pub mermaid_diagram: Option<String>,
+    pub nitpicks: Vec<String>,
+    pub prompt_hash: Option<String>,
+    pub error_msg: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Input to enqueue a background or interactive code review job.
+#[derive(Debug, Clone, Default)]
+pub struct EnqueueReviewJobInput {
+    pub task_id: Option<String>,
+    pub commit_sha: Option<String>,
+    pub base_ref: Option<String>,
+    pub review_type: String,
+    pub panel_models: Vec<String>,
+    pub agent_backend: Option<String>,
+    pub prompt_hash: Option<String>,
+}
+
+/// Input to finalize a review job with synthesized walkthrough and metrics.
+#[derive(Debug, Clone)]
+pub struct CompleteReviewJobInput {
+    pub id: String,
+    pub verdict: ReviewVerdict,
+    pub effort_score: Option<u8>,
+    pub risk_level: Option<RiskLevel>,
+    pub summary_md: Option<String>,
+    pub walkthrough_layers: Vec<WalkthroughFile>,
+    pub mermaid_diagram: Option<String>,
+    pub nitpicks: Vec<String>,
+    pub panel_models: Option<Vec<String>>,
+    pub agent_backend: Option<String>,
+    pub prompt_hash: Option<String>,
+    pub duration_ms: Option<i64>,
+}
+
+/// Persistent reviewer learning rule suppressing recurring false positives or encoding repo conventions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearningRule {
+    pub id: String,
+    pub path_glob: String,
+    pub pattern: String,
+    pub rationale: String,
+    pub source_finding_id: Option<String>,
+    pub hit_count: i64,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Input to register a new persistent review learning rule.
+#[derive(Debug, Clone)]
+pub struct CreateLearningInput {
+    pub path_glob: String,
+    pub pattern: String,
+    pub rationale: String,
+    pub source_finding_id: Option<String>,
 }
 
 /// Verification run summary persisted for per-task quality metrics.
@@ -399,6 +580,9 @@ pub struct AnvilStats {
     pub total_findings: i64,
     pub open_findings: i64,
     pub resolved_findings: i64,
+    pub pending_reviews: i64,
+    pub completed_reviews: i64,
+    pub active_learnings: i64,
     pub tasks: Vec<TaskStats>,
 }
 

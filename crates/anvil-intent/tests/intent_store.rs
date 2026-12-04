@@ -150,6 +150,7 @@ fn stats_aggregates_verify_runs_and_findings_per_task() {
             mechanism: "Did not invalidate stamp on edit".to_string(),
             repro_cmd: Some("cargo test -p anvil-verify".to_string()),
             reviewer_model: Some("claude".to_string()),
+            ..Default::default()
         })
         .expect("open finding");
 
@@ -199,4 +200,193 @@ fn stats_aggregates_verify_runs_and_findings_per_task() {
         .expect("close gated task");
     assert_eq!(closed.status, TaskStatus::Done);
     assert_eq!(closed.attention, AttentionState::None);
+}
+
+#[test]
+fn review_jobs_comments_learnings_and_legacy_migration_work_end_to_end() {
+    use anvil_intent::{
+        CompleteReviewJobInput, CreateLearningInput, EnqueueReviewJobInput, FindingCategory,
+        FindingConfidence, ReviewJobStatus, ReviewVerdict, RiskLevel, WalkthroughFile,
+    };
+
+    // 1. Seed a legacy SQLite DB without the new findings columns or review tables.
+    let legacy_dir = TempDir::new().expect("legacy tempdir");
+    let anvil_dir = legacy_dir.path().join(".anvil");
+    std::fs::create_dir_all(&anvil_dir).unwrap();
+    {
+        let conn = rusqlite::Connection::open(anvil_dir.join("state.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
+                tier TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
+                acceptance_criteria_json TEXT NOT NULL, worktree_path TEXT, branch TEXT,
+                owned_paths_json TEXT NOT NULL, last_verified_sha TEXT, last_verify_passed INTEGER,
+                verify_runs INTEGER NOT NULL DEFAULT 0, findings_opened INTEGER NOT NULL DEFAULT 0,
+                findings_resolved INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             CREATE TABLE verify_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, head_sha TEXT NOT NULL,
+                tree_blake3 TEXT NOT NULL, clean_stamp INTEGER NOT NULL, check_ok INTEGER NOT NULL,
+                clippy_ok INTEGER NOT NULL, test_ok INTEGER NOT NULL, anti_tautology_ok INTEGER NOT NULL,
+                tests_passed INTEGER NOT NULL, tests_failed INTEGER NOT NULL, created_at TEXT NOT NULL
+             );
+             CREATE TABLE findings (
+                id TEXT PRIMARY KEY, task_id TEXT, severity TEXT NOT NULL, file TEXT NOT NULL,
+                line INTEGER, mechanism TEXT NOT NULL, repro_cmd TEXT, reviewer_model TEXT,
+                status TEXT NOT NULL, resolved_sha TEXT, resolution_note TEXT,
+                created_at TEXT NOT NULL, resolved_at TEXT
+             );
+             INSERT INTO findings VALUES (
+                'F-1', NULL, 'high', 'src/lib.rs', 10, 'Legacy bug', NULL, 'claude',
+                'open', NULL, NULL, '2026-01-01T00:00:00Z', NULL
+             );",
+        )
+        .unwrap();
+    }
+
+    // Read-only store reads legacy DB without failing or creating tables.
+    let ro = IntentStore::open_readonly(legacy_dir.path()).expect("open readonly legacy");
+    let legacy_findings = ro.list_findings(None, true).expect("read legacy findings");
+    assert_eq!(legacy_findings.len(), 1);
+    assert_eq!(legacy_findings[0].category, FindingCategory::Bug);
+    assert_eq!(legacy_findings[0].confidence, FindingConfidence::High);
+    assert!(ro.list_review_jobs(None, None).unwrap().is_empty());
+    assert_eq!(ro.stats().unwrap().pending_reviews, 0);
+
+    // Writable open migrates schema seamlessly.
+    let migrated = IntentStore::open(legacy_dir.path()).expect("migrate legacy store");
+    let after_mig = migrated.get_finding("F-1").expect("get migrated finding");
+    assert_eq!(after_mig.mechanism, "Legacy bug");
+
+    // 2. Full review_jobs, extended findings, comments, and learnings roundtrip.
+    let dir = TempDir::new().expect("tempdir");
+    let store = IntentStore::open(dir.path()).expect("open store");
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("REV-X".to_string()),
+            title: "Build review engine".to_string(),
+            description: "Cross-crate review pipeline".to_string(),
+            tier: Some(TaskTier::Arch),
+            mode: Some(TaskMode::Implement),
+            acceptance_criteria: vec![],
+            owned_paths: vec!["crates/**".to_string()],
+        })
+        .unwrap();
+
+    let job1 = store
+        .enqueue_review_job(EnqueueReviewJobInput {
+            task_id: Some(task.id.clone()),
+            commit_sha: Some("1111111".to_string()),
+            base_ref: Some("main".to_string()),
+            review_type: "panel".to_string(),
+            panel_models: vec!["gemini".to_string(), "claude".to_string()],
+            agent_backend: None,
+            prompt_hash: Some("hash1".to_string()),
+        })
+        .expect("enqueue job1");
+    assert_eq!(job1.status, ReviewJobStatus::Pending);
+
+    let job2 = store
+        .enqueue_review_job(EnqueueReviewJobInput {
+            task_id: Some(task.id.clone()),
+            commit_sha: Some("2222222".to_string()),
+            base_ref: Some("main".to_string()),
+            review_type: "panel".to_string(),
+            panel_models: vec!["gemini".to_string()],
+            ..Default::default()
+        })
+        .expect("enqueue job2");
+
+    let superseded = store
+        .supersede_pending_reviews(Some(&task.id), Some(&job2.id))
+        .expect("supersede old pending");
+    assert_eq!(superseded, 1);
+    assert_eq!(
+        store.get_review_job(&job1.id).unwrap().status,
+        ReviewJobStatus::Superseded
+    );
+
+    let running = store
+        .mark_review_job_running(&job2.id, Some("antigravity"))
+        .expect("mark running");
+    assert_eq!(running.status, ReviewJobStatus::Running);
+
+    let completed = store
+        .complete_review_job(CompleteReviewJobInput {
+            id: job2.id.clone(),
+            verdict: ReviewVerdict::Fail,
+            effort_score: Some(4),
+            risk_level: Some(RiskLevel::High),
+            summary_md: Some("Found potential race condition.".to_string()),
+            walkthrough_layers: vec![WalkthroughFile {
+                path: "crates/anvil-intent/src/store.rs".to_string(),
+                layer: "Data/Store".to_string(),
+                summary: "Adds review_jobs table".to_string(),
+            }],
+            mermaid_diagram: Some("sequenceDiagram\nA->>B: review".to_string()),
+            nitpicks: vec!["Consider helper rename".to_string()],
+            panel_models: None,
+            agent_backend: None,
+            prompt_hash: Some("hash2".to_string()),
+            duration_ms: Some(1250),
+        })
+        .expect("complete review job");
+    assert_eq!(completed.status, ReviewJobStatus::Completed);
+    assert_eq!(completed.effort_score, Some(4));
+    assert_eq!(completed.risk_level, Some(RiskLevel::High));
+    assert_eq!(completed.walkthrough_layers.len(), 1);
+
+    let f = store
+        .open_finding(OpenFindingInput {
+            task_id: Some(task.id.clone()),
+            severity: FindingSeverity::High,
+            file: "crates/anvil-intent/src/store.rs".to_string(),
+            line: Some(120),
+            line_end: Some(125),
+            category: Some(FindingCategory::Concurrency),
+            confidence: Some(FindingConfidence::High),
+            mechanism: "Non-atomic read-then-write".to_string(),
+            repro_cmd: Some("cargo test -p anvil-intent".to_string()),
+            reviewer_model: Some("gemini+claude".to_string()),
+            hunk_hash: Some("blake3abc".to_string()),
+            suggested_patch: Some("let tx = conn.transaction()?;".to_string()),
+            commit_sha: Some("2222222".to_string()),
+            review_job_id: Some(job2.id.clone()),
+        })
+        .expect("open rich finding");
+    assert_eq!(f.category, FindingCategory::Concurrency);
+    assert_eq!(f.line_end, Some(125));
+
+    let reanchored = store
+        .reanchor_finding(&f.id, Some(124), Some(129), Some("blake3def".to_string()))
+        .expect("reanchor finding");
+    assert_eq!(reanchored.line, Some(124));
+    assert_eq!(reanchored.hunk_hash.as_deref(), Some("blake3def"));
+
+    let comment = store
+        .add_finding_comment(&f.id, "developer", "Wrapped in transaction now.")
+        .expect("add comment");
+    assert_eq!(comment.author, "developer");
+    assert_eq!(store.list_finding_comments(&f.id).unwrap().len(), 1);
+
+    let learning = store
+        .add_learning(CreateLearningInput {
+            path_glob: "crates/anvil-intent/**".to_string(),
+            pattern: "unwrap_or_default on read_events".to_string(),
+            rationale: "Intentional fallback in TUI fast refresh".to_string(),
+            source_finding_id: Some(f.id.clone()),
+        })
+        .expect("add learning");
+    assert!(learning.active);
+    store.increment_learning_hit(&learning.id).unwrap();
+    assert_eq!(store.list_learnings(true).unwrap()[0].hit_count, 1);
+
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.completed_reviews, 1);
+    assert_eq!(stats.active_learnings, 1);
+
+    store.deactivate_learning(&learning.id).unwrap();
+    assert!(store.list_learnings(true).unwrap().is_empty());
+    assert_eq!(store.list_learnings(false).unwrap().len(), 1);
 }

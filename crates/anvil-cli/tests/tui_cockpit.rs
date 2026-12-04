@@ -136,6 +136,7 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
             mechanism: "Missing bounds check".to_string(),
             repro_cmd: Some("cargo test".to_string()),
             reviewer_model: Some("claude".to_string()),
+            ..Default::default()
         })
         .expect("open finding");
 

@@ -18,6 +18,12 @@ pub enum IntentError {
     #[error("finding not found: {0}")]
     FindingNotFound(String),
 
+    #[error("review job not found: {0}")]
+    ReviewJobNotFound(String),
+
+    #[error("learning rule not found: {0}")]
+    LearningNotFound(String),
+
     #[error("invalid input: {0}")]
     InvalidInput(String),
 }

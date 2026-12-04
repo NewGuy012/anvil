@@ -148,6 +148,7 @@ fn findings_ledger_and_pr_bundle_exclude_transcript_and_emit_three_sections() {
             mechanism: "Missing validation on v2".to_string(),
             repro_cmd: Some("cargo test".to_string()),
             reviewer_model: Some("gpt-oss".to_string()),
+            ..Default::default()
         },
     )
     .expect("open finding");

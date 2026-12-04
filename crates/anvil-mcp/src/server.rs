@@ -395,6 +395,7 @@ impl AnvilMcpServer {
                     mechanism: params.mechanism,
                     repro_cmd: params.repro_cmd,
                     reviewer_model: params.reviewer_model,
+                    ..Default::default()
                 },
             )?)
         })

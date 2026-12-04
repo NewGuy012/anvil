@@ -161,8 +161,8 @@ flowchart TD
 
 - **Works in any Git repository:** `intent` ledger, Scale Router (`quick`/`standard`/`arch`), timed claims, `handoff` (`!HUMAN`/`!AGENT`), `worktree` isolation & `owned_paths` glob leases, `git-guard` / `git-override`, `pre-commit` / `post-commit` hooks, `finding` ledger, `ctx fence`, `doctor`, `init`, `ui`, `statusline`, `stats`, and `pr-bundle`.
 - **Supported by `anvil verify`:**
-  - **Rust:** `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and `tree-sitter-rust` AST anti-tautology test lints.
+  - **Rust:** auto-format (`cargo fmt` / lease-scoped `rustfmt`), `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and `tree-sitter-rust` AST anti-tautology test lints.
   - **Python:** auto-format (`uv run ruff format`), typecheck (`uv run ty check`), lint (`uv run ruff check`), and tests (`uv run pytest`, falling back to `uv run python -m unittest discover`).
   - **TypeScript:** auto-format (`bun fmt --no-script`), typecheck (`bun check --no-script`), lint (`bun lint --no-script --max-warnings=0`), and tests (`bun test`).
-  - *(Auto-formatting in Python/TypeScript is scoped to `owned_paths` when a task lease is active. In other ecosystems like Go/C++, skip `--pre-push` and pass `--force` to `anvil intent close`.)*
+  - *(Auto-formatting across Rust, Python, and TypeScript is scoped to `owned_paths` when a task lease is active. In other ecosystems like Go/C++, skip `--pre-push` and pass `--force` to `anvil intent close`.)*
 - **Currently Rust-only:** `anvil ctx pack` and AST anti-tautology test scanning operate on `*.rs` files via `tree-sitter-rust`.

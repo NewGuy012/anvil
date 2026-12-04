@@ -221,6 +221,7 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         workspace_root,
         &target_root,
         opts.task_id.as_deref(),
+        opts.package.as_deref(),
         &languages,
         &mut state,
     )?;
@@ -367,6 +368,10 @@ fn step_group_ok(steps: &[VerifyStep], kind: &str) -> bool {
     seen
 }
 
+fn is_rust_source(rel: &str) -> bool {
+    rel.ends_with(".rs")
+}
+
 fn is_python_source(rel: &str) -> bool {
     rel.ends_with(".py") || rel.ends_with(".pyi")
 }
@@ -375,6 +380,28 @@ fn is_ts_js_source(rel: &str) -> bool {
     [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
         .iter()
         .any(|ext| rel.ends_with(ext))
+}
+
+fn detect_rust_edition(target_root: &Path) -> &'static str {
+    let Ok(toml) = fs::read_to_string(target_root.join("Cargo.toml")) else {
+        return "2021";
+    };
+    for line in toml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("edition")
+            && let Some(rhs) = rest.trim_start().strip_prefix('=')
+        {
+            let val = rhs.trim().trim_matches(['"', '\'']);
+            return match val {
+                "2024" => "2024",
+                "2021" => "2021",
+                "2018" => "2018",
+                "2015" => "2015",
+                _ => "2021",
+            };
+        }
+    }
+    "2021"
 }
 
 fn run_chunked_tool(
@@ -401,12 +428,14 @@ fn run_auto_format(
     workspace_root: &Path,
     target_root: &Path,
     task_id: Option<&str>,
+    package: Option<&str>,
     languages: &[VerifyLanguage],
     state: &mut RunState,
 ) -> Result<()> {
+    let needs_rs = languages.contains(&VerifyLanguage::Rust);
     let needs_py = languages.contains(&VerifyLanguage::Python);
     let needs_ts = languages.contains(&VerifyLanguage::Typescript);
-    if !needs_py && !needs_ts {
+    if !needs_rs && !needs_py && !needs_ts {
         return Ok(());
     }
 
@@ -416,6 +445,7 @@ fn run_auto_format(
             .unwrap_or(false)
     });
 
+    let mut rs_files = Vec::new();
     let mut py_files = Vec::new();
     let mut ts_files = Vec::new();
     for rel in git_ls_files(target_root, false)? {
@@ -427,11 +457,47 @@ fn run_auto_format(
         {
             continue;
         }
-        if needs_py && is_python_source(&rel) {
+        if needs_rs && is_rust_source(&rel) {
+            rs_files.push(rel);
+        } else if needs_py && is_python_source(&rel) {
             py_files.push(rel);
         } else if needs_ts && is_ts_js_source(&rel) {
             ts_files.push(rel);
         }
+    }
+
+    if needs_rs {
+        let (fmt_ok, fmt_diags, cmd_label) = if leased_tid.is_some() {
+            if rs_files.is_empty() {
+                (true, Vec::new(), "rustfmt (no leased Rust files)".to_string())
+            } else {
+                let edition = detect_rust_edition(target_root);
+                let (ok, diags) =
+                    run_chunked_tool(target_root, "rustfmt", &["--edition", edition], &rs_files)?;
+                (ok, diags, format!("rustfmt --edition {edition}"))
+            }
+        } else {
+            let mut fmt_args = vec!["fmt".to_string()];
+            if let Some(pkg) = package {
+                fmt_args.extend(["-p".to_string(), pkg.to_string()]);
+            } else {
+                fmt_args.push("--all".to_string());
+            }
+            let (ok, _, diags) = run_tool_capture(target_root, "cargo", &fmt_args, true)?;
+            (ok, diags, format!("cargo {}", fmt_args.join(" ")))
+        };
+        let fact = format!("{cmd_label} passed: {fmt_ok}");
+        state.record_step(
+            VerifyStep {
+                language: VerifyLanguage::Rust,
+                kind: "format".to_string(),
+                label: "Format (Rust)".to_string(),
+                command: cmd_label,
+                passed: fmt_ok,
+            },
+            fmt_diags,
+            fact,
+        );
     }
 
     if needs_py {

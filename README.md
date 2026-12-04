@@ -38,7 +38,7 @@ Relying on prompt instructions alone when letting AI agents edit a repository le
 | :--- | :--- |
 | **Isolated Worktrees & Path Leases** | Runs each task in `.anvil/worktrees/<task_id>` with `owned_paths` glob allowlists (`.anvil/leases/<task_id>.json`) audited before/after edits and on commit. |
 | **Mechanical Git Guardrails** | `anvil git-guard` blocks destructive Git commands (`reset`, `stash`, `clean`, `--amend`, force/delete `push`) unless you mint a short-lived `0600` override token (`anvil git-override` or `o` in `anvil ui`). |
-| **`HEAD`-Stamped Verification** *(Rust, Python, TypeScript)* | `anvil verify` auto-detects your stack (or takes `--lang`) and stamps results to `HEAD` + `blake3` tree digest:<br>• **Rust:** `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and AST anti-tautology test lints.<br>• **Python:** auto-format (`uv run ruff format`), typecheck (`uv run ty check`), lint (`uv run ruff check`), and tests (`uv run pytest` / `unittest`).<br>• **TypeScript:** auto-format (`bun fmt --no-script`), typecheck (`bun check --no-script`), lint (`bun lint --no-script --max-warnings=0`), and tests (`bun test`). |
+| **`HEAD`-Stamped Verification** *(Rust, Python, TypeScript)* | `anvil verify` auto-detects your stack (or takes `--lang`), auto-formats first (scoped to `owned_paths` when leased), and stamps results to `HEAD` + `blake3` tree digest:<br>• **Rust:** auto-format (`cargo fmt` / `rustfmt`), `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, and AST anti-tautology test lints.<br>• **Python:** auto-format (`uv run ruff format`), typecheck (`uv run ty check`), lint (`uv run ruff check`), and tests (`uv run pytest` / `unittest`).<br>• **TypeScript:** auto-format (`bun fmt --no-script`), typecheck (`bun check --no-script`), lint (`bun lint --no-script --max-warnings=0`), and tests (`bun test`). |
 | **Local AI Code Review** | Configured via [`REVIEW.md`](REVIEW.md), `anvil review` queues commit diffs with AST blast-radius context, runs Antigravity subagents (`--reviewer`) or CLI panels (`anvil review run`), deduplicates findings, and tracks patches/rebuttals/learnings. |
 | **Live Supervision TUI (`anvil ui`)** | 5-tab cockpit (`Overview`, `Worktrees`, `Verify`, `Findings`, `Summary & PR`) polling `.anvil/` every 2s so you can monitor agents, verify `HEAD`, resolve or patch findings, approve tasks, and build clean `Outcome` / `Verification` / `Risk` PR summaries (`anvil pr-bundle`). |
 
@@ -93,7 +93,7 @@ Run `anvil --help` to see all CLI commands (`mcp`, `intent`, `worktree`, `git-gu
 
 ## Compatibility
 
-- **Full verification & workflow:** Rust (`cargo`), Python (`uv`, `ruff`, `ty`), and TypeScript (`bun` toolchain). Auto-formatting in Python and TypeScript is automatically scoped to `owned_paths` when an active task lease exists.
+- **Full verification & workflow:** Rust (`cargo`), Python (`uv`, `ruff`, `ty`), and TypeScript (`bun` toolchain). Auto-formatting (`cargo fmt`/`rustfmt`, `uv run ruff format`, `bun fmt`) is automatically scoped to `owned_paths` when an active task lease exists.
 - **Any other Git repository:** Task tracking (`intent`), worktree isolation, `owned_paths` leases, `git-guard` / `git-override`, `pre-commit` / `post-commit` hooks, code-review queues & findings, `anvil ui`, `statusline`, `stats`, and `pr-bundle` all work out of the box (skip `--pre-push` and pass `--force` to `anvil intent close`).
 - **Currently Rust-only:** `anvil ctx pack` and AST anti-tautology test scanning operate on `*.rs` files via `tree-sitter-rust`.
 

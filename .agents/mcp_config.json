@@ -9,8 +9,7 @@
     },
     "anvil-reviewer": {
       "command": "./target/release/anvil",
-      "args": ["mcp", "--workspace", ".", "--reviewer"],
-      "disabled": true
+      "args": ["mcp", "--workspace", ".", "--reviewer"]
     },
     "anvil-readonly": {
       "command": "./target/release/anvil",

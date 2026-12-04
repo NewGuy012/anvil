@@ -9,7 +9,7 @@
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-E44D26?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-rmcp-0EA5E9?style=flat-square)](https://modelcontextprotocol.io/)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20%2B%20JSONL-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://sqlite.org/)
-[![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-64748B?style=flat-square)](#license)
+[![License](https://img.shields.io/badge/License-BSD--3--Clause-64748B?style=flat-square)](LICENSE)
 
 </div>
 
@@ -123,4 +123,4 @@ Run `anvil --help` to see all CLI commands (`mcp`, `intent`, `worktree`, `git-gu
 
 ## License
 
-Dual-licensed under [MIT](https://opensource.org/licenses/MIT) or [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
+Licensed under the [BSD-3-Clause License](LICENSE).

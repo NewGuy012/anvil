@@ -7,7 +7,10 @@ use anvil_intent::{
     CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, RecordVerifyRunInput, TaskMode,
     TaskTier,
 };
-use anvil_review::{doctor_check, finding_list, finding_open, finding_resolve, pr_bundle};
+use anvil_review::{
+    doctor_check, finding_list, finding_open, finding_resolve, init_workspace, pr_bundle,
+    task_close,
+};
 use tempfile::TempDir;
 
 fn run_git(cwd: &Path, args: &[&str]) {
@@ -87,6 +90,13 @@ fn doctor_passes_healthy_repo_and_flags_violations() {
     assert!(dirty.errors.iter().any(|e| e.check == "rule_trigger"));
     assert!(dirty.errors.iter().any(|e| e.check == "mcp_env_interpolation"));
     assert!(dirty.warnings.iter().any(|w| w.check == "rotting_plans"));
+
+    // Fresh workspace scaffolded with `init_workspace` passes `doctor_check` with zero issues.
+    let fresh = TempDir::new().unwrap();
+    let init = init_workspace(fresh.path(), false).expect("init fresh workspace");
+    assert!(!init.created.is_empty());
+    let fresh_doc = doctor_check(fresh.path()).expect("doctor on initialized repo");
+    assert!(fresh_doc.ok, "init should satisfy doctor: {fresh_doc:?}");
 }
 
 #[test]
@@ -161,4 +171,9 @@ fn findings_ledger_and_pr_bundle_exclude_transcript_and_emit_three_sections() {
     assert!(bundle.markdown.contains("## Outcome"));
     assert!(bundle.markdown.contains("## Verification"));
     assert!(bundle.markdown.contains("## Risk"));
+
+    // Gated close refuses when no live verify report file exists, and succeeds when forced.
+    assert!(task_close(root, &task.id, "no verify json", false).is_err());
+    let forced = task_close(root, &task.id, "forced proof", true).expect("forced close");
+    assert_eq!(forced.status, anvil_intent::TaskStatus::Done);
 }

@@ -39,6 +39,8 @@ pub struct IntentCreateParams {
 pub struct IntentUpdateParams {
     /// Task ID to update.
     pub id: String,
+    /// Optional optimistic concurrency revision check.
+    pub expected_revision: Option<i64>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub tier: Option<String>,
@@ -46,6 +48,35 @@ pub struct IntentUpdateParams {
     pub status: Option<String>,
     pub acceptance_criteria: Option<Vec<String>>,
     pub owned_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct IntentClaimParams {
+    pub id: String,
+    /// Worker or agent claiming the task.
+    pub actor: String,
+    /// Lease duration in seconds (default 1800).
+    pub ttl_secs: Option<u64>,
+    pub if_unowned: Option<bool>,
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct IntentHandoffParams {
+    pub id: String,
+    /// Structured summary for the next human or agent.
+    pub note: String,
+    /// Attention state: needs_human (default), needs_agent, or none.
+    pub attention: Option<String>,
+    pub attention_msg: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct IntentCloseParams {
+    pub id: String,
+    /// Verification proof summary.
+    pub evidence: String,
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

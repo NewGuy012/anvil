@@ -4,10 +4,13 @@ use std::sync::Arc;
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{worktree_close, worktree_open};
 use anvil_intent::{
-    CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, ListTasksFilter,
-    OpenFindingInput, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, route_task,
+    AttentionState, CreateTaskInput, FindingSeverity, FindingStatus, IntentStore,
+    ListTasksFilter, OpenFindingInput, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
+    route_task,
 };
-use anvil_review::{doctor_check, finding_list, finding_open, finding_resolve, pr_bundle};
+use anvil_review::{
+    doctor_check, finding_list, finding_open, finding_resolve, pr_bundle, task_close,
+};
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
@@ -20,8 +23,9 @@ use serde::Serialize;
 use crate::error::{McpServerError, Result as McpResult};
 use crate::params::{
     CtxFenceParams, CtxPackParams, FindingListParams, FindingOpenParams, FindingResolveParams,
-    IntentCreateParams, IntentGetCardParams, IntentListParams, IntentUpdateParams, PrBundleParams,
-    VerifyParams, VerifyStatusParams, WorktreeCloseParams, WorktreeOpenParams,
+    IntentClaimParams, IntentCloseParams, IntentCreateParams, IntentGetCardParams,
+    IntentHandoffParams, IntentListParams, IntentUpdateParams, PrBundleParams, VerifyParams,
+    VerifyStatusParams, WorktreeCloseParams, WorktreeOpenParams,
 };
 
 /// Official `rmcp` MCP server exposing `anvil` tools with optional `--read-only` tool omission.
@@ -241,6 +245,7 @@ impl AnvilMcpServer {
             let status = params.status.as_deref().map(str::parse::<TaskStatus>).transpose()?;
             Ok(IntentStore::open(root)?.update_task(UpdateTaskInput {
                 id: params.id,
+                expected_revision: params.expected_revision,
                 title: params.title,
                 description: params.description,
                 tier,
@@ -250,6 +255,65 @@ impl AnvilMcpServer {
                 owned_paths: params.owned_paths,
                 ..Default::default()
             })?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "intent_claim",
+        description = "Acquire or renew a timed claim lease on a task to coordinate multi-agent execution."
+    )]
+    async fn intent_claim_tool(
+        &self,
+        Parameters(params): Parameters<IntentClaimParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(IntentStore::open(root)?.claim_task(
+                &params.id,
+                &params.actor,
+                params.ttl_secs.unwrap_or(1800),
+                params.if_unowned.unwrap_or(false),
+                params.force.unwrap_or(false),
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "intent_handoff",
+        description = "Release a task claim and leave a structured handoff note and attention flag."
+    )]
+    async fn intent_handoff_tool(
+        &self,
+        Parameters(params): Parameters<IntentHandoffParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            let attention = params
+                .attention
+                .as_deref()
+                .map(str::parse::<AttentionState>)
+                .transpose()?
+                .unwrap_or(AttentionState::NeedsHuman);
+            Ok(IntentStore::open(root)?.handoff_task(
+                &params.id,
+                &params.note,
+                attention,
+                params.attention_msg,
+            )?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "intent_close",
+        description = "Close a task with verification evidence; requires clean HEAD verification and zero open findings unless forced."
+    )]
+    async fn intent_close_tool(
+        &self,
+        Parameters(params): Parameters<IntentCloseParams>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.run_json(move |root| {
+            Ok(task_close(root, &params.id, &params.evidence, params.force.unwrap_or(false))?)
         })
         .await
     }

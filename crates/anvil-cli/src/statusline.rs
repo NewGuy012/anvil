@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use anvil_git::git_status_snapshot;
-use anvil_intent::IntentStore;
+use anvil_intent::{AttentionState, IntentStore};
 use anvil_verify::{StampStatus, verify_status};
 use serde::Deserialize;
 
@@ -49,20 +49,26 @@ pub fn render_statusline_from_str(
         .ok()
         .flatten();
 
-    let (task_label, tier_label, worktree_label, task_id_opt) = match active_task {
+    let (task_label, tier_label, worktree_label, task_id_opt, att_badge) = match active_task {
         Some(t) => {
             let wt = t
                 .worktree_path
                 .clone()
                 .or(t.branch.clone())
                 .unwrap_or_else(|| "main-wt".to_string());
-            (t.id.clone(), t.tier.to_string(), wt, Some(t.id))
+            let att = match t.attention {
+                AttentionState::NeedsHuman => " | !HUMAN",
+                AttentionState::NeedsAgent => " | !AGENT",
+                AttentionState::None => "",
+            };
+            (t.id.clone(), t.tier.to_string(), wt, Some(t.id), att)
         }
         None => (
             "no-task".to_string(),
             "-".to_string(),
             "main-wt".to_string(),
             None,
+            "",
         ),
     };
 
@@ -104,7 +110,7 @@ pub fn render_statusline_from_str(
         .unwrap_or(0);
 
     Ok(format!(
-        "[{task_label} | {tier_label} | {branch_or_wt} | HEAD: {head_state} | {open_findings} open findings]"
+        "[{task_label} | {tier_label} | {branch_or_wt} | HEAD: {head_state} | {open_findings} open findings{att_badge}]"
     ))
 }
 

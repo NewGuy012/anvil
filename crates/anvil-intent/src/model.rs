@@ -83,6 +83,16 @@ define_str_enum! {
     err: "task status"
 }
 
+define_str_enum! {
+    /// Signals whether a task needs human review or agent pickup.
+    pub enum AttentionState {
+        None => ("none"),
+        NeedsHuman => ("needs_human", "needs-human", "human"),
+        NeedsAgent => ("needs_agent", "needs-agent", "agent"),
+    }
+    err: "attention state"
+}
+
 /// Routing policy produced by the Task-Scale Router.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaleRoute {
@@ -116,6 +126,14 @@ pub struct Task {
     pub verify_runs: i64,
     pub findings_opened: i64,
     pub findings_resolved: i64,
+    pub revision: i64,
+    pub claimed_by: Option<String>,
+    pub claim_expires_at: Option<DateTime<Utc>>,
+    pub attention: AttentionState,
+    pub attention_msg: Option<String>,
+    pub handoff_note: Option<String>,
+    pub closed_sha: Option<String>,
+    pub close_evidence: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -139,6 +157,14 @@ pub struct TaskCard {
     pub verify_runs: i64,
     pub open_findings: i64,
     pub resolved_findings: i64,
+    pub revision: i64,
+    pub claimed_by: Option<String>,
+    pub claim_expires_at: Option<DateTime<Utc>>,
+    pub attention: AttentionState,
+    pub attention_msg: Option<String>,
+    pub handoff_note: Option<String>,
+    pub closed_sha: Option<String>,
+    pub close_evidence: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -152,6 +178,13 @@ impl TaskCard {
         let _ = writeln!(out, "status: {}", self.status);
         let _ = writeln!(out, "tier: {}", self.tier);
         let _ = writeln!(out, "mode: {}", self.mode);
+        let _ = writeln!(out, "revision: {}", self.revision);
+        let _ = writeln!(out, "claimed_by: {}", yaml_opt_str(self.claimed_by.as_deref()));
+        let claim_exp = self.claim_expires_at.map(|t| t.to_rfc3339());
+        let _ = writeln!(out, "claim_expires_at: {}", yaml_opt_str(claim_exp.as_deref()));
+        let _ = writeln!(out, "attention: {}", self.attention);
+        let _ = writeln!(out, "attention_msg: {}", yaml_opt_str(self.attention_msg.as_deref()));
+        let _ = writeln!(out, "handoff_note: {}", yaml_opt_str(self.handoff_note.as_deref()));
         let _ = writeln!(out, "scale_route:");
         let _ = writeln!(out, "  tier: {}", self.scale_route.tier);
         let _ = writeln!(out, "  mode: {}", self.scale_route.mode);
@@ -177,6 +210,8 @@ impl TaskCard {
         let _ = writeln!(out, "verify_runs: {}", self.verify_runs);
         let _ = writeln!(out, "open_findings: {}", self.open_findings);
         let _ = writeln!(out, "resolved_findings: {}", self.resolved_findings);
+        let _ = writeln!(out, "closed_sha: {}", yaml_opt_str(self.closed_sha.as_deref()));
+        let _ = writeln!(out, "close_evidence: {}", yaml_opt_str(self.close_evidence.as_deref()));
         let _ = writeln!(out, "updated_at: {}", yaml_scalar(&self.updated_at.to_rfc3339()));
         out
     }
@@ -236,6 +271,7 @@ pub struct CreateTaskInput {
 #[derive(Debug, Clone, Default)]
 pub struct UpdateTaskInput {
     pub id: String,
+    pub expected_revision: Option<i64>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub tier: Option<TaskTier>,

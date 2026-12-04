@@ -195,4 +195,17 @@ fn cli_doctor_passes_against_actual_workspace_root() {
     assert_eq!(report["ok"], true);
     assert_eq!(report["errors"].as_array().unwrap().len(), 0);
     assert_eq!(report["warnings"].as_array().unwrap().len(), 0);
+
+    // `anvil init` on a fresh dir satisfies `anvil doctor` out of the box.
+    let fresh = TempDir::new().unwrap();
+    let init = Command::new(anvil_bin())
+        .args(["--workspace", fresh.path().to_str().unwrap(), "init", "--json"])
+        .output()
+        .expect("run anvil init");
+    assert!(init.status.success());
+    let doc = Command::new(anvil_bin())
+        .args(["--workspace", fresh.path().to_str().unwrap(), "doctor", "--json"])
+        .output()
+        .expect("run anvil doctor on initialized dir");
+    assert!(doc.status.success(), "{}", String::from_utf8_lossy(&doc.stdout));
 }

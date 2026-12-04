@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use anvil_intent::{IntentStore, TaskStatus, UpdateTaskInput, validate_task_id, write_atomic};
 use chrono::{DateTime, Utc};
@@ -8,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
 use crate::git_ops::{
-    GitStatusSnapshot, git_status_snapshot, run_git_raw, run_git_stdout, validate_git_ref,
+    GitStatusSnapshot, default_base_ref, git_status_snapshot, run_git_raw, run_git_stdout,
+    validate_git_ref,
 };
 
 /// Lease binding a task to a worktree directory and optional `owned_paths` allowlist.
@@ -310,6 +312,63 @@ pub fn audit_worktree_leases(workspace_root: impl AsRef<Path>, task_id: &str) ->
     let lease = get_lease(workspace_root.as_ref(), task_id)?;
     let snapshot = git_status_snapshot(&lease.worktree_path)?;
     audit_snapshot_against_lease(&lease, &snapshot)
+}
+
+/// Runs a command inside `task_id`'s worktree and optionally enforces `owned_paths` afterwards.
+pub fn worktree_exec(
+    workspace_root: impl AsRef<Path>,
+    task_id: &str,
+    command: &[String],
+    audit_after: bool,
+) -> Result<i32> {
+    if command.is_empty() || command[0].trim().is_empty() {
+        return Err(GitError::GitCommand("worktree exec requires a command".to_string()));
+    }
+    let root = workspace_root.as_ref();
+    let lease = get_lease(root, task_id)?;
+    if !lease.worktree_path.exists() {
+        return Err(GitError::WorktreeNotFound(task_id.to_string()));
+    }
+    let status = Command::new(&command[0])
+        .args(&command[1..])
+        .current_dir(&lease.worktree_path)
+        .env("ANVIL_TASK_ID", task_id)
+        .env("ANVIL_WORKTREE", &lease.worktree_path)
+        .status()?;
+    if audit_after {
+        audit_worktree_leases(root, task_id)?;
+    }
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Prunes missing, completed (`done`/`cancelled`), or merged clean worktrees.
+pub fn worktree_prune(workspace_root: impl AsRef<Path>, dry_run: bool) -> Result<Vec<String>> {
+    let root = workspace_root.as_ref();
+    let store = IntentStore::open_readonly(root)?;
+    let base_ref = default_base_ref(root)?;
+    let mut pruned = Vec::new();
+
+    for lease in worktree_list(root)? {
+        let missing = !lease.worktree_path.exists();
+        let is_clean = !missing
+            && git_status_snapshot(&lease.worktree_path).is_ok_and(|s| s.clean);
+        let task_closed = store
+            .get_task(&lease.task_id)
+            .is_ok_and(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled));
+        let branch_merged = is_clean
+            && base_ref.as_deref().is_some_and(|base| {
+                run_git_raw(root, &["merge-base", "--is-ancestor", &lease.branch, base])
+                    .is_ok_and(|out| out.status.success())
+            });
+
+        if missing || (is_clean && (task_closed || branch_merged)) {
+            if !dry_run {
+                worktree_close(root, &lease.task_id, false)?;
+            }
+            pruned.push(lease.task_id);
+        }
+    }
+    Ok(pruned)
 }
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet> {

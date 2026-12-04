@@ -1,4 +1,6 @@
-use anvil_intent::{FindingSeverity, FindingStatus, TaskMode, TaskStatus, TaskTier, route_task};
+use anvil_intent::{
+    AttentionState, FindingSeverity, FindingStatus, TaskMode, TaskStatus, TaskTier, route_task,
+};
 use anvil_verify::StampStatus;
 use ratatui::{
     Frame,
@@ -190,13 +192,19 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     Some(false) => Span::styled("✗ ", Style::default().fg(Color::Red)),
                     None => Span::styled("· ", Style::default().fg(Color::DarkGray)),
                 };
-                ListItem::new(Line::from(vec![
+                let mut spans = vec![
                     verify_dot,
                     Span::styled(format!("{:<8} ", t.id), Style::default().add_modifier(Modifier::BOLD)),
                     Span::styled(format!("[{:<11}] ", t.status.as_str()), status_style),
                     Span::styled(format!("{tier_tag}/{mode_tag} "), Style::default().fg(Color::Gray)),
-                    Span::raw(&t.title),
-                ]))
+                ];
+                if t.attention == AttentionState::NeedsHuman {
+                    spans.push(Span::styled("!HUMAN ", Style::default().fg(Color::Black).bg(Color::Red)));
+                } else if t.attention == AttentionState::NeedsAgent {
+                    spans.push(Span::styled("!AGENT ", Style::default().fg(Color::Black).bg(Color::Cyan)));
+                }
+                spans.push(Span::raw(&t.title));
+                ListItem::new(Line::from(spans))
             })
             .collect()
     };
@@ -303,9 +311,27 @@ fn build_task_inspector_lines(app: &App) -> Vec<Line<'static>> {
         }
     )));
     lines.push(Line::from(format!(
-        "Metrics: verify_runs={}  findings_opened={}  findings_resolved={}",
-        t.verify_runs, t.findings_opened, t.findings_resolved
+        "Metrics: rev={}  verify_runs={}  findings_opened={}  findings_resolved={}",
+        t.revision, t.verify_runs, t.findings_opened, t.findings_resolved
     )));
+    if t.claimed_by.is_some() || t.attention != AttentionState::None {
+        lines.push(Line::from(format!(
+            "Claim: {}   Attention: {} {}",
+            t.claimed_by.as_deref().unwrap_or("unclaimed"),
+            t.attention,
+            t.attention_msg.as_deref().unwrap_or("")
+        )));
+    }
+    if let Some(ref note) = t.handoff_note {
+        lines.push(Line::from(format!("Handoff: {note}")));
+    }
+    if let Some(ref sha) = t.closed_sha {
+        lines.push(Line::from(format!(
+            "Closed: {} ({})",
+            sha.chars().take(7).collect::<String>(),
+            t.close_evidence.as_deref().unwrap_or("-")
+        )));
+    }
     if !t.acceptance_criteria.is_empty() {
         lines.push(Line::from(Span::styled(
             "Acceptance Criteria:",

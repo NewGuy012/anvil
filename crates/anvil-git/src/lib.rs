@@ -3,6 +3,7 @@
 pub mod error;
 pub mod git_ops;
 pub mod guard;
+pub mod hooks;
 pub mod worktree;
 
 pub use error::{GitError, Result};
@@ -14,7 +15,9 @@ pub use guard::{
     GuardBlockedReport, GuardDecision, GuardExecOutcome, OVERRIDE_ENV_VAR, OverrideToken,
     active_override_token, check_git_command, execute_git_guard, issue_override_token,
 };
+pub use hooks::{hooks_install, hooks_uninstall};
 pub use worktree::{
     WorktreeLease, audit_snapshot_against_lease, audit_worktree_leases, check_path_lease,
-    get_lease, leased_write, resolve_task_root, worktree_close, worktree_list, worktree_open,
+    get_lease, leased_write, resolve_task_root, worktree_close, worktree_exec, worktree_list,
+    worktree_open, worktree_prune,
 };

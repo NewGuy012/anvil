@@ -1,5 +1,5 @@
 use anvil_intent::{
-    CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, ListTasksFilter,
+    AttentionState, CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, ListTasksFilter,
     OpenFindingInput, RecordVerifyRunInput, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
     route_task,
 };
@@ -172,4 +172,31 @@ fn stats_aggregates_verify_runs_and_findings_per_task() {
     assert_eq!(stats.tasks[0].verify_runs, 2);
     assert_eq!(stats.tasks[0].clean_verify_runs, 1);
     assert_eq!(stats.tasks[0].findings_resolved, 1);
+
+    // Claims, optimistic revision, handoff, and gated close.
+    let claimed = store.claim_task(&t.id, "agent-a", 60, true, false).expect("claim task");
+    assert_eq!(claimed.claimed_by.as_deref(), Some("agent-a"));
+    assert!(store.claim_task(&t.id, "agent-b", 60, true, false).is_err());
+
+    let handed = store
+        .handoff_task(&t.id, "Ready for human review", AttentionState::NeedsHuman, Some("check API".into()))
+        .expect("handoff");
+    assert!(handed.claimed_by.is_none());
+    assert_eq!(handed.attention, AttentionState::NeedsHuman);
+    assert!(
+        store
+            .update_task(UpdateTaskInput {
+                id: t.id.clone(),
+                expected_revision: Some(1),
+                ..Default::default()
+            })
+            .is_err(),
+        "stale revision must fail"
+    );
+
+    let closed = store
+        .close_task(&t.id, Some("abc1234".into()), "cargo test green", false)
+        .expect("close gated task");
+    assert_eq!(closed.status, TaskStatus::Done);
+    assert_eq!(closed.attention, AttentionState::None);
 }

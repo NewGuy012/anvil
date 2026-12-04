@@ -5,15 +5,20 @@ use anyhow::{Context, Result};
 use anvil_cli::{statusline::render_statusline, tui::run_tui};
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
-    GuardExecOutcome, OVERRIDE_ENV_VAR, check_path_lease, execute_git_guard,
-    issue_override_token, worktree_close, worktree_list, worktree_open,
+    GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease,
+    execute_git_guard, hooks_install, hooks_uninstall, issue_override_token, worktree_close,
+    worktree_exec, worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{
-    CreateTaskInput, FindingSeverity, FindingStatus, IntentStore, ListTasksFilter,
-    OpenFindingInput, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, route_task,
+    AttentionState, CreateTaskInput, FindingSeverity, FindingStatus, IntentStore,
+    ListTasksFilter, OpenFindingInput, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
+    route_task,
 };
 use anvil_mcp::AnvilMcpServer;
-use anvil_review::{doctor_check, finding_list, finding_open, finding_resolve, pr_bundle};
+use anvil_review::{
+    doctor_check, finding_list, finding_open, finding_resolve, init_workspace, pr_bundle,
+    task_close,
+};
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
 use clap::{Parser, Subcommand};
 
@@ -120,6 +125,29 @@ enum Commands {
     /// Launch the interactive central human supervision command center (TUI).
     #[command(visible_alias = "tui")]
     Ui,
+
+    /// Scaffold AGENTS.md, CLAUDE.md symlink, .agents/rules, skills, and mcp_config.json.
+    Init {
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage non-destructive Git hooks (pre-commit lease audit, post-commit log, optional pre-push).
+    Hooks {
+        #[command(subcommand)]
+        action: HooksCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HooksCmd {
+    Install {
+        #[arg(long)]
+        pre_push: bool,
+    },
+    Uninstall,
 }
 
 #[derive(Debug, Subcommand)]
@@ -154,6 +182,8 @@ enum IntentCmd {
     Update {
         id: String,
         #[arg(long)]
+        if_match: Option<i64>,
+        #[arg(long)]
         title: Option<String>,
         #[arg(long)]
         description: Option<String>,
@@ -163,6 +193,43 @@ enum IntentCmd {
         mode: Option<TaskMode>,
         #[arg(long)]
         status: Option<TaskStatus>,
+    },
+    Claim {
+        id: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long, default_value_t = 1800)]
+        ttl_secs: u64,
+        #[arg(long)]
+        if_unowned: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    SweepClaims,
+    Handoff {
+        id: String,
+        #[arg(long)]
+        note: String,
+        #[arg(long, default_value = "needs_human")]
+        attention: AttentionState,
+        #[arg(long)]
+        message: Option<String>,
+    },
+    Close {
+        id: String,
+        #[arg(long)]
+        evidence: String,
+        #[arg(long)]
+        force: bool,
+    },
+    #[command(hide = true)]
+    RecordCommit {
+        #[arg(long)]
+        sha: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, default_value = "")]
+        subject: String,
     },
 }
 
@@ -186,6 +253,20 @@ enum WorktreeCmd {
     CheckLease {
         task_id: String,
         path: PathBuf,
+    },
+    Audit {
+        task_id: String,
+    },
+    Exec {
+        task_id: String,
+        #[arg(long)]
+        audit: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+    Prune {
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -297,6 +378,7 @@ fn main() -> Result<()> {
             }
             IntentCmd::Update {
                 id,
+                if_match,
                 title,
                 description,
                 tier,
@@ -305,6 +387,7 @@ fn main() -> Result<()> {
             } => {
                 let updated = IntentStore::open(ws)?.update_task(UpdateTaskInput {
                     id,
+                    expected_revision: if_match,
                     title,
                     description,
                     tier,
@@ -313,6 +396,46 @@ fn main() -> Result<()> {
                     ..Default::default()
                 })?;
                 print_json(&updated)?;
+            }
+            IntentCmd::Claim {
+                id,
+                actor,
+                ttl_secs,
+                if_unowned,
+                force,
+            } => {
+                let task = IntentStore::open(ws)?
+                    .claim_task(&id, &actor, ttl_secs, if_unowned, force)?;
+                print_json(&task)?;
+            }
+            IntentCmd::SweepClaims => {
+                let swept = IntentStore::open(ws)?.sweep_expired_claims()?;
+                print_json(&swept)?;
+            }
+            IntentCmd::Handoff {
+                id,
+                note,
+                attention,
+                message,
+            } => {
+                let task =
+                    IntentStore::open(ws)?.handoff_task(&id, &note, attention, message)?;
+                print_json(&task)?;
+            }
+            IntentCmd::Close {
+                id,
+                evidence,
+                force,
+            } => {
+                let task = task_close(ws, &id, &evidence, force)?;
+                print_json(&task)?;
+            }
+            IntentCmd::RecordCommit {
+                sha,
+                branch,
+                subject,
+            } => {
+                IntentStore::open(ws)?.record_commit_event(&sha, branch.as_deref(), &subject)?;
             }
         },
         Commands::Worktree { action } => match action {
@@ -344,6 +467,24 @@ fn main() -> Result<()> {
             WorktreeCmd::CheckLease { task_id, path } => {
                 let abs = check_path_lease(ws, &task_id, path)?;
                 print_json(&serde_json::json!({ "allowed": true, "resolved_path": abs }))?;
+            }
+            WorktreeCmd::Audit { task_id } => {
+                let dirty = audit_worktree_leases(ws, &task_id)?;
+                print_json(&serde_json::json!({ "task_id": task_id, "clean": true, "dirty": dirty }))?;
+            }
+            WorktreeCmd::Exec {
+                task_id,
+                audit,
+                command,
+            } => {
+                let code = worktree_exec(ws, &task_id, &command, audit)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            WorktreeCmd::Prune { dry_run } => {
+                let pruned = worktree_prune(ws, dry_run)?;
+                print_json(&serde_json::json!({ "dry_run": dry_run, "pruned": pruned }))?;
             }
         },
         Commands::GitGuard { git_args } => {
@@ -539,6 +680,32 @@ fn main() -> Result<()> {
         Commands::Ui => {
             run_tui(ws)?;
         }
+        Commands::Init { force, json } => {
+            let report = init_workspace(ws, force)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "anvil init: {} created, {} skipped",
+                    report.created.len(),
+                    report.skipped.len()
+                );
+                for f in &report.created {
+                    println!("  + {f}");
+                }
+            }
+        }
+        Commands::Hooks { action } => match action {
+            HooksCmd::Install { pre_push } => {
+                let exe = std::env::current_exe().ok();
+                let installed = hooks_install(ws, exe.as_deref(), pre_push)?;
+                print_json(&serde_json::json!({ "installed": installed }))?;
+            }
+            HooksCmd::Uninstall => {
+                let removed = hooks_uninstall(ws)?;
+                print_json(&serde_json::json!({ "removed": removed }))?;
+            }
+        },
     }
 
     Ok(())

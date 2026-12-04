@@ -1,17 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::error::{IntentError, Result};
 use crate::model::{
-    AnvilStats, CreateTaskInput, Finding, FindingStatus, IntentEvent, ListTasksFilter,
-    OpenFindingInput, RecordVerifyRunInput, Task, TaskCard, TaskMode, TaskStats, TaskStatus,
-    UpdateTaskInput, VerifyRunRecord,
+    AnvilStats, AttentionState, CreateTaskInput, Finding, FindingStatus, IntentEvent,
+    ListTasksFilter, OpenFindingInput, RecordVerifyRunInput, Task, TaskCard, TaskMode, TaskStats,
+    TaskStatus, UpdateTaskInput, VerifyRunRecord,
 };
 use crate::router::{route_task, suggest_tier};
 
@@ -37,6 +38,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     verify_runs INTEGER NOT NULL DEFAULT 0,
     findings_opened INTEGER NOT NULL DEFAULT 0,
     findings_resolved INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 1,
+    claimed_by TEXT,
+    claim_expires_at TEXT,
+    attention TEXT NOT NULL DEFAULT 'none',
+    attention_msg TEXT,
+    handoff_note TEXT,
+    closed_sha TEXT,
+    close_evidence TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -78,7 +87,16 @@ CREATE TABLE IF NOT EXISTS findings (
 const TASK_COLS: &str = "id, title, description, tier, mode, status, \
     acceptance_criteria_json, worktree_path, branch, owned_paths_json, \
     last_verified_sha, last_verify_passed, verify_runs, \
-    findings_opened, findings_resolved, created_at, updated_at";
+    findings_opened, findings_resolved, \
+    revision, claimed_by, claim_expires_at, attention, attention_msg, handoff_note, closed_sha, close_evidence, \
+    created_at, updated_at";
+
+const LEGACY_TASK_COLS: &str = "id, title, description, tier, mode, status, \
+    acceptance_criteria_json, worktree_path, branch, owned_paths_json, \
+    last_verified_sha, last_verify_passed, verify_runs, \
+    findings_opened, findings_resolved, \
+    1, NULL, NULL, 'none', NULL, NULL, NULL, NULL, \
+    created_at, updated_at";
 
 const FINDING_COLS: &str = "id, task_id, severity, file, line, mechanism, repro_cmd, \
     reviewer_model, status, resolved_sha, resolution_note, created_at, resolved_at";
@@ -103,6 +121,7 @@ impl IntentStore {
         };
         let conn = store.connect()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&conn)?;
         if !store.events_path.exists() {
             File::create(&store.events_path)?;
         }
@@ -178,9 +197,8 @@ impl IntentStore {
         task_id: Option<&str>,
         payload: serde_json::Value,
     ) -> Result<IntentEvent> {
-        let seq = Self::next_counter(tx, "event_seq")?;
         Ok(IntentEvent {
-            seq,
+            seq: Self::next_counter(tx, "event_seq")?,
             ts: Utc::now(),
             kind: kind.to_string(),
             task_id: task_id.map(str::to_string),
@@ -200,13 +218,30 @@ impl IntentStore {
         Ok(())
     }
 
+    /// Appends a commit record event from Git post-commit hooks into `.anvil/events.jsonl`.
+    pub fn record_commit_event(&self, sha: &str, branch: Option<&str>, subject: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let active_id = list_tasks_with_conn(&tx, &ListTasksFilter::default())?
+            .into_iter()
+            .find(|t| t.status == TaskStatus::InProgress || t.branch.as_deref() == branch)
+            .map(|t| t.id);
+        let event = Self::prepare_event(
+            &tx,
+            "commit_recorded",
+            active_id.as_deref(),
+            serde_json::json!({ "sha": sha, "branch": branch, "subject": subject }),
+        )?;
+        tx.commit()?;
+        self.write_event(&event)
+    }
+
     /// Creates a task, writes it to SQLite, and appends an event to `.anvil/events.jsonl`.
     pub fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
         self.ensure_writable()?;
         if input.title.trim().is_empty() {
-            return Err(IntentError::InvalidInput(
-                "task title cannot be empty".to_string(),
-            ));
+            return Err(IntentError::InvalidInput("task title cannot be empty".to_string()));
         }
 
         let mut conn = self.connect()?;
@@ -241,8 +276,9 @@ impl IntentStore {
                 id, title, description, tier, mode, status,
                 acceptance_criteria_json, worktree_path, branch, owned_paths_json,
                 last_verified_sha, last_verify_passed, verify_runs,
-                findings_opened, findings_resolved, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, NULL, NULL, 0, 0, 0, ?9, ?10)",
+                findings_opened, findings_resolved, revision, attention,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, NULL, NULL, 0, 0, 0, 1, 'none', ?9, ?10)",
             params![
                 &id,
                 &input.title,
@@ -273,6 +309,14 @@ impl IntentStore {
             verify_runs: 0,
             findings_opened: 0,
             findings_resolved: 0,
+            revision: 1,
+            claimed_by: None,
+            claim_expires_at: None,
+            attention: AttentionState::None,
+            attention_msg: None,
+            handoff_note: None,
+            closed_sha: None,
+            close_evidence: None,
             created_at: now,
             updated_at: now,
         };
@@ -314,18 +358,24 @@ impl IntentStore {
             .or_else(|| tasks.into_iter().next()))
     }
 
-    /// Updates mutable task attributes and appends a `task_updated` event.
+    /// Updates mutable task attributes (enforcing optional `expected_revision`) and appends `task_updated`.
     pub fn update_task(&self, input: UpdateTaskInput) -> Result<Task> {
         self.ensure_writable()?;
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
 
         let mut task = get_task_with_conn(&tx, &input.id)?;
+        if let Some(exp) = input.expected_revision
+            && task.revision != exp
+        {
+            return Err(IntentError::InvalidInput(format!(
+                "revision mismatch for '{}': expected {}, found {}",
+                task.id, exp, task.revision
+            )));
+        }
         if let Some(title) = input.title {
             if title.trim().is_empty() {
-                return Err(IntentError::InvalidInput(
-                    "task title cannot be empty".to_string(),
-                ));
+                return Err(IntentError::InvalidInput("task title cannot be empty".to_string()));
             }
             task.title = title;
         }
@@ -353,13 +403,14 @@ impl IntentStore {
         if let Some(owned) = input.owned_paths {
             task.owned_paths = owned;
         }
+        task.revision += 1;
         task.updated_at = Utc::now();
 
         tx.execute(
             "UPDATE tasks SET
                 title = ?2, description = ?3, tier = ?4, mode = ?5, status = ?6,
                 acceptance_criteria_json = ?7, worktree_path = ?8, branch = ?9,
-                owned_paths_json = ?10, updated_at = ?11
+                owned_paths_json = ?10, revision = ?11, updated_at = ?12
              WHERE id = ?1",
             params![
                 &task.id,
@@ -372,11 +423,250 @@ impl IntentStore {
                 &task.worktree_path,
                 &task.branch,
                 serde_json::to_string(&task.owned_paths)?,
+                task.revision,
                 task.updated_at.to_rfc3339(),
             ],
         )?;
 
         let event = Self::prepare_event(&tx, "task_updated", Some(&task.id), serde_json::to_value(&task)?)?;
+        tx.commit()?;
+        self.write_event(&event)?;
+        Ok(task)
+    }
+
+    /// Acquires or renews a timed claim lease on a task (`kata`-style multi-agent coordination).
+    pub fn claim_task(
+        &self,
+        id: &str,
+        actor: &str,
+        ttl_secs: u64,
+        if_unowned: bool,
+        force: bool,
+    ) -> Result<Task> {
+        self.ensure_writable()?;
+        if actor.trim().is_empty() {
+            return Err(IntentError::InvalidInput("claim actor cannot be empty".to_string()));
+        }
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut task = get_task_with_conn(&tx, id)?;
+        let now = Utc::now();
+
+        let active_holder = task
+            .claimed_by
+            .as_deref()
+            .filter(|_| task.claim_expires_at.is_none_or(|exp| exp > now));
+        if let Some(holder) = active_holder
+            && holder != actor
+            && (if_unowned || !force)
+        {
+            return Err(IntentError::InvalidInput(format!(
+                "task '{}' is currently claimed by '{holder}'",
+                task.id
+            )));
+        }
+
+        task.claimed_by = Some(actor.trim().to_string());
+        task.claim_expires_at = Some(now + Duration::seconds(ttl_secs.clamp(30, 86_400) as i64));
+        if task.status == TaskStatus::Open {
+            task.status = TaskStatus::InProgress;
+        }
+        task.attention = AttentionState::None;
+        task.attention_msg = None;
+        task.revision += 1;
+        task.updated_at = now;
+
+        tx.execute(
+            "UPDATE tasks SET
+                status = ?2, claimed_by = ?3, claim_expires_at = ?4,
+                attention = ?5, attention_msg = ?6, revision = ?7, updated_at = ?8
+             WHERE id = ?1",
+            params![
+                &task.id,
+                task.status.as_str(),
+                &task.claimed_by,
+                task.claim_expires_at.map(|t| t.to_rfc3339()),
+                task.attention.as_str(),
+                &task.attention_msg,
+                task.revision,
+                now.to_rfc3339(),
+            ],
+        )?;
+
+        let event = Self::prepare_event(&tx, "task_claimed", Some(&task.id), serde_json::to_value(&task)?)?;
+        tx.commit()?;
+        self.write_event(&event)?;
+        Ok(task)
+    }
+
+    /// Expires stale claims across all tasks and flags `attention = needs_human`.
+    pub fn sweep_expired_claims(&self) -> Result<Vec<Task>> {
+        self.ensure_writable()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now();
+        let mut swept = Vec::new();
+        let mut events = Vec::new();
+
+        for mut task in list_tasks_with_conn(&tx, &ListTasksFilter::default())? {
+            if task.claimed_by.is_some()
+                && task.claim_expires_at.is_some_and(|exp| exp <= now)
+            {
+                let prev = task.claimed_by.take().unwrap_or_default();
+                task.claim_expires_at = None;
+                task.attention = AttentionState::NeedsHuman;
+                task.attention_msg = Some(format!("claim by '{prev}' expired without handoff"));
+                task.revision += 1;
+                task.updated_at = now;
+                tx.execute(
+                    "UPDATE tasks SET
+                        claimed_by = NULL, claim_expires_at = NULL,
+                        attention = ?2, attention_msg = ?3, revision = ?4, updated_at = ?5
+                     WHERE id = ?1",
+                    params![
+                        &task.id,
+                        task.attention.as_str(),
+                        &task.attention_msg,
+                        task.revision,
+                        now.to_rfc3339(),
+                    ],
+                )?;
+                events.push(Self::prepare_event(
+                    &tx,
+                    "claim_expired",
+                    Some(&task.id),
+                    serde_json::to_value(&task)?,
+                )?);
+                swept.push(task);
+            }
+        }
+        tx.commit()?;
+        for ev in &events {
+            self.write_event(ev)?;
+        }
+        Ok(swept)
+    }
+
+    /// Releases any active claim, records structured handoff context, and sets attention state.
+    pub fn handoff_task(
+        &self,
+        id: &str,
+        note: &str,
+        attention: AttentionState,
+        attention_msg: Option<String>,
+    ) -> Result<Task> {
+        self.ensure_writable()?;
+        if note.trim().is_empty() {
+            return Err(IntentError::InvalidInput("handoff note cannot be empty".to_string()));
+        }
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut task = get_task_with_conn(&tx, id)?;
+        let now = Utc::now();
+
+        task.claimed_by = None;
+        task.claim_expires_at = None;
+        task.handoff_note = Some(note.trim().to_string());
+        task.attention = attention;
+        task.attention_msg = attention_msg;
+        task.revision += 1;
+        task.updated_at = now;
+
+        tx.execute(
+            "UPDATE tasks SET
+                claimed_by = NULL, claim_expires_at = NULL,
+                handoff_note = ?2, attention = ?3, attention_msg = ?4,
+                revision = ?5, updated_at = ?6
+             WHERE id = ?1",
+            params![
+                &task.id,
+                &task.handoff_note,
+                task.attention.as_str(),
+                &task.attention_msg,
+                task.revision,
+                now.to_rfc3339(),
+            ],
+        )?;
+
+        let event = Self::prepare_event(&tx, "task_handoff", Some(&task.id), serde_json::to_value(&task)?)?;
+        tx.commit()?;
+        self.write_event(&event)?;
+        Ok(task)
+    }
+
+    /// Closes a task with explicit verification proof (`closed_sha` + `evidence`).
+    pub fn close_task(
+        &self,
+        id: &str,
+        closed_sha: Option<String>,
+        evidence: &str,
+        force: bool,
+    ) -> Result<Task> {
+        self.ensure_writable()?;
+        if evidence.trim().is_empty() {
+            return Err(IntentError::InvalidInput(
+                "close_task requires non-empty verification evidence".to_string(),
+            ));
+        }
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut task = get_task_with_conn(&tx, id)?;
+
+        if !force {
+            let open_findings: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM findings WHERE task_id = ?1 AND status = 'open'",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if open_findings > 0 {
+                return Err(IntentError::InvalidInput(format!(
+                    "cannot close '{}': {open_findings} open finding(s) remain",
+                    task.id
+                )));
+            }
+            let verified_clean = task.last_verify_passed == Some(true)
+                && closed_sha
+                    .as_deref()
+                    .is_none_or(|sha| task.last_verified_sha.as_deref() == Some(sha));
+            if !verified_clean {
+                return Err(IntentError::InvalidInput(format!(
+                    "cannot close '{}': clean HEAD-stamped verification is required (or pass --force)",
+                    task.id
+                )));
+            }
+        }
+
+        let now = Utc::now();
+        task.status = TaskStatus::Done;
+        task.claimed_by = None;
+        task.claim_expires_at = None;
+        task.attention = AttentionState::None;
+        task.attention_msg = None;
+        task.closed_sha = closed_sha.or_else(|| task.last_verified_sha.clone());
+        task.close_evidence = Some(evidence.trim().to_string());
+        task.revision += 1;
+        task.updated_at = now;
+
+        tx.execute(
+            "UPDATE tasks SET
+                status = ?2, claimed_by = NULL, claim_expires_at = NULL,
+                attention = 'none', attention_msg = NULL,
+                closed_sha = ?3, close_evidence = ?4, revision = ?5, updated_at = ?6
+             WHERE id = ?1",
+            params![
+                &task.id,
+                task.status.as_str(),
+                &task.closed_sha,
+                &task.close_evidence,
+                task.revision,
+                now.to_rfc3339(),
+            ],
+        )?;
+
+        let event = Self::prepare_event(&tx, "task_closed", Some(&task.id), serde_json::to_value(&task)?)?;
         tx.commit()?;
         self.write_event(&event)?;
         Ok(task)
@@ -413,6 +703,14 @@ impl IntentStore {
             verify_runs: task.verify_runs,
             open_findings,
             resolved_findings: task.findings_resolved,
+            revision: task.revision,
+            claimed_by: task.claimed_by,
+            claim_expires_at: task.claim_expires_at,
+            attention: task.attention,
+            attention_msg: task.attention_msg,
+            handoff_note: task.handoff_note,
+            closed_sha: task.closed_sha,
+            close_evidence: task.close_evidence,
             updated_at: task.updated_at,
         })
     }
@@ -744,15 +1042,49 @@ impl IntentStore {
     }
 }
 
+fn task_columns(conn: &Connection) -> Result<&'static str> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(if cols.contains("revision") { TASK_COLS } else { LEGACY_TASK_COLS })
+}
+
+fn migrate_schema(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(stmt);
+
+    for (col, ddl) in [
+        ("revision", "ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"),
+        ("claimed_by", "ALTER TABLE tasks ADD COLUMN claimed_by TEXT"),
+        ("claim_expires_at", "ALTER TABLE tasks ADD COLUMN claim_expires_at TEXT"),
+        ("attention", "ALTER TABLE tasks ADD COLUMN attention TEXT NOT NULL DEFAULT 'none'"),
+        ("attention_msg", "ALTER TABLE tasks ADD COLUMN attention_msg TEXT"),
+        ("handoff_note", "ALTER TABLE tasks ADD COLUMN handoff_note TEXT"),
+        ("closed_sha", "ALTER TABLE tasks ADD COLUMN closed_sha TEXT"),
+        ("close_evidence", "ALTER TABLE tasks ADD COLUMN close_evidence TEXT"),
+    ] {
+        if !existing.contains(col) {
+            conn.execute(ddl, [])?;
+        }
+    }
+    Ok(())
+}
+
 fn get_task_with_conn(conn: &Connection, id: &str) -> Result<Task> {
-    let sql = format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1");
+    let cols = task_columns(conn)?;
+    let sql = format!("SELECT {cols} FROM tasks WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_task)
         .optional()?
         .ok_or_else(|| IntentError::TaskNotFound(id.to_string()))
 }
 
 fn list_tasks_with_conn(conn: &Connection, filter: &ListTasksFilter) -> Result<Vec<Task>> {
-    let sql = format!("SELECT {TASK_COLS} FROM tasks ORDER BY created_at DESC, id DESC");
+    let cols = task_columns(conn)?;
+    let sql = format!("SELECT {cols} FROM tasks ORDER BY created_at DESC, id DESC");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], row_to_task)?;
     let mut tasks = Vec::new();
@@ -788,7 +1120,6 @@ pub fn validate_task_id(id: &str) -> Result<()> {
 
 /// Atomically writes `contents` to `target` via a sibling temporary file, fsync, and rename.
 pub fn write_atomic(target: &Path, contents: &[u8], restricted: bool) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
@@ -843,8 +1174,10 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let criteria_json: String = row.get(6)?;
     let owned_json: String = row.get(9)?;
     let last_verify_passed_int: Option<i64> = row.get(11)?;
-    let created_str: String = row.get(15)?;
-    let updated_str: String = row.get(16)?;
+    let claim_exp_str: Option<String> = row.get(17)?;
+    let att_str: String = row.get(18)?;
+    let created_str: String = row.get(23)?;
+    let updated_str: String = row.get(24)?;
 
     let acceptance_criteria: Vec<String> = serde_json::from_str(&criteria_json).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
@@ -869,6 +1202,14 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         verify_runs: row.get(12)?,
         findings_opened: row.get(13)?,
         findings_resolved: row.get(14)?,
+        revision: row.get(15)?,
+        claimed_by: row.get(16)?,
+        claim_expires_at: claim_exp_str.as_deref().map(parse_rfc3339).transpose()?,
+        attention: parse_enum(&att_str)?,
+        attention_msg: row.get(19)?,
+        handoff_note: row.get(20)?,
+        closed_sha: row.get(21)?,
+        close_evidence: row.get(22)?,
         created_at: parse_rfc3339(&created_str)?,
         updated_at: parse_rfc3339(&updated_str)?,
     })

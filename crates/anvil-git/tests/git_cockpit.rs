@@ -4,8 +4,8 @@ use std::process::Command;
 
 use anvil_git::{
     GitError, GuardDecision, GuardExecOutcome, audit_worktree_leases, check_git_command,
-    execute_git_guard, issue_override_token, leased_write, worktree_close, worktree_list,
-    worktree_open,
+    execute_git_guard, hooks_install, hooks_uninstall, issue_override_token, leased_write,
+    worktree_close, worktree_exec, worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{CreateTaskInput, IntentStore, TaskMode, TaskTier};
 use tempfile::TempDir;
@@ -114,15 +114,35 @@ fn worktree_enforces_owned_paths_lease_and_audits_unleased_edits() {
     assert!(worktree_open(root, "../escape", None, vec![], None).is_err());
     assert!(anvil_git::get_lease(root, "..").is_err());
 
+    // Worktree exec runs inside the worktree and enforces post-run lease audit.
+    let code = worktree_exec(root, &task.id, &["git".into(), "status".into(), "--short".into()], true)
+        .expect("worktree exec on clean lease");
+    assert_eq!(code, 0);
+
     // Even if an external tool edits an unleased file directly, audit detects it.
     fs::write(lease.worktree_path.join("crates/beta/src/lib.rs"), "dirty\n").unwrap();
     let audit_err = audit_worktree_leases(root, &task.id)
         .expect_err("audit must reject unleased dirty file");
     assert!(matches!(audit_err, GitError::PathLeaseViolation { .. }));
 
+    // Prune skips dirty worktree, then cleans up merged/done worktree.
+    assert!(worktree_prune(root, true).unwrap().is_empty());
     worktree_close(root, &task.id, true).expect("close worktree");
     assert!(!lease.worktree_path.exists());
     assert!(worktree_list(root).unwrap().is_empty());
+
+    // Hooks install/uninstall preserves existing user hook lines.
+    let pre_commit = root.join(".git/hooks/pre-commit");
+    fs::write(&pre_commit, "#!/bin/sh\necho user-hook\n").unwrap();
+    let installed = hooks_install(root, None, true).expect("install hooks");
+    assert_eq!(installed, vec!["pre-commit", "post-commit", "pre-push"]);
+    let content = fs::read_to_string(&pre_commit).unwrap();
+    assert!(content.contains("echo user-hook"));
+    assert!(content.contains("anvil-managed-hook"));
+    hooks_uninstall(root).expect("uninstall hooks");
+    let after = fs::read_to_string(&pre_commit).unwrap();
+    assert!(after.contains("echo user-hook"));
+    assert!(!after.contains("anvil-managed-hook"));
 }
 
 #[test]

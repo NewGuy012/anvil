@@ -1019,3 +1019,81 @@ fn statechart_artifacts_benchmarks_in_pr_bundle_and_arch_close_gate() {
     let closed = task_close(root, "ARCH-1", "runtime + statechart verified", false).unwrap();
     assert_eq!(closed.status.as_str(), "done");
 }
+
+#[test]
+fn doctor_validates_anvil_json_feature_globs_and_garden_audit() {
+    let dir = setup_healthy_repo();
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/mapped.rs"), "pub fn mapped() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        root.join("src/unmapped.rs"),
+        "#[allow(dead_code)]\nfn dead_workaround() {}\n",
+    )
+    .unwrap();
+
+    // 1. Malformed anvil.json fails doctor_check with repo_policy error.
+    fs::write(root.join("anvil.json"), r#"{"command": ["sh"]}"#).unwrap();
+    let bad_doc = doctor_check(root).unwrap();
+    assert!(!bad_doc.ok);
+    assert!(bad_doc.errors.iter().any(|e| e.check == "repo_policy"));
+
+    // 2. Stale Feature Map glob matching 0 files warns cleanly.
+    fs::write(
+        root.join("anvil.json"),
+        r#"{
+            "comment_guard": { "forbid_suppressions": true },
+            "verify_steps": [
+                { "name": "unwired-step", "kind": "runtime", "profiles": ["standard"] }
+            ],
+            "features": {
+                "core": { "description": "Mapped code", "paths": ["src/mapped.rs"] },
+                "ghost": { "description": "Deleted code", "paths": ["src/missing/**"] }
+            }
+        }"#,
+    )
+    .unwrap();
+    let stale_doc = doctor_check(root).unwrap();
+    assert!(!stale_doc.ok);
+    assert!(
+        stale_doc
+            .warnings
+            .iter()
+            .any(|w| w.check == "feature_map_glob")
+    );
+
+    // 3. Garden audit surfaces suppression violations, uncovered sources, unwired verify_steps, and stale worktrees.
+    let store = IntentStore::open(root).unwrap();
+    store
+        .create_task(CreateTaskInput {
+            id: Some("STALE-1".to_string()),
+            title: "Completed worktree task".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let _lease = anvil_git::worktree_open(root, "STALE-1", None, vec![], None).unwrap();
+    store.close_task("STALE-1", None, "done", true).unwrap();
+
+    run_git(root, &["add", "src", "anvil.json"]);
+    run_git(root, &["commit", "-m", "fixture for garden audit"]);
+
+    let garden_doc =
+        anvil_review::doctor_check_with_options(root, anvil_review::DoctorOptions { garden: true })
+            .unwrap();
+    let audit = garden_doc.garden.expect("garden report included");
+    assert!(!garden_doc.ok);
+    assert!(
+        audit
+            .policy_violations
+            .iter()
+            .any(|v| v.file == "src/unmapped.rs" && v.kind == "lint_suppression")
+    );
+    assert!(
+        audit
+            .uncovered_source_files
+            .contains(&"src/unmapped.rs".to_string())
+    );
+    assert_eq!(audit.unwired_verify_steps, vec!["unwired-step"]);
+    assert_eq!(audit.stale_worktrees, vec!["STALE-1"]);
+}

@@ -20,7 +20,10 @@ pub use config::{
     AgentBackendSpec, CustomReviewType, ReviewConfig, WorkerConfig, lens_instructions,
     load_review_config, load_worker_config, parse_review_md, resolve_lenses,
 };
-pub use doctor::{DoctorIssue, DoctorReport, IssueLevel, doctor_check};
+pub use doctor::{
+    DoctorIssue, DoctorOptions, DoctorReport, GardenAudit, GardenViolation, IssueLevel,
+    doctor_check, doctor_check_with_options,
+};
 pub use error::{Result, ReviewError};
 pub use findings::{finding_list, finding_open, finding_resolve, task_close};
 pub use ingest::{

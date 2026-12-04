@@ -156,6 +156,18 @@ pub struct CustomVerifyStep {
     pub benchmark: Option<BenchmarkSpec>,
 }
 
+/// User-facing Feature Map entry in repo-tracked `anvil.json` binding product flows to files and verification steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FeatureSpec {
+    pub description: String,
+    pub paths: Vec<String>,
+    pub entry_points: Vec<String>,
+    pub user_flows: Vec<String>,
+    pub verify_steps: Vec<String>,
+    pub runtime_evidence: Vec<String>,
+}
+
 /// Declarative repository policy loaded from optional root `anvil.json`.
 /// Executable commands belong strictly in untracked `.anvil/worker.json` or `~/.config/anvil/worker.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -165,6 +177,7 @@ pub struct RepoPolicy {
     pub comment_guard: CommentGuardConfig,
     pub structural_rules: Vec<StructuralRule>,
     pub verify_steps: Vec<CustomVerifyStep>,
+    pub features: BTreeMap<String, FeatureSpec>,
 }
 
 /// External agent CLI runner specification configured in untracked `worker.json`.
@@ -406,5 +419,55 @@ pub fn validate_repo_policy(policy: &RepoPolicy) -> Result<()> {
         }
     }
 
+    for (slug, feat) in &policy.features {
+        validate_task_id(slug).map_err(|_| {
+            IntentError::InvalidInput(format!(
+                "invalid feature key '{slug}': must be 1..64 ASCII [A-Za-z0-9._-] chars"
+            ))
+        })?;
+        if feat.description.trim().is_empty() {
+            return Err(IntentError::InvalidInput(format!(
+                "features['{slug}'] must provide a non-empty `description`"
+            )));
+        }
+        if feat.paths.is_empty() || feat.paths.iter().any(|p| p.trim().is_empty()) {
+            return Err(IntentError::InvalidInput(format!(
+                "features['{slug}'] must declare at least one non-empty path glob in `paths`"
+            )));
+        }
+        GlobMatcher::compile(&feat.paths)?;
+        for step_ref in &feat.verify_steps {
+            let trimmed = step_ref.trim();
+            if trimmed.is_empty() || !seen_step_names.contains(trimmed) {
+                return Err(IntentError::InvalidInput(format!(
+                    "features['{slug}'] references unknown verify_step '{step_ref}'"
+                )));
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Resolves a named feature entry from repo-tracked `anvil.json`.
+pub fn resolve_feature(workspace_root: &Path, name: &str) -> Result<FeatureSpec> {
+    let policy = load_repo_policy(workspace_root)?.ok_or_else(|| {
+        IntentError::InvalidInput(format!(
+            "cannot resolve feature '{name}': anvil.json not found in '{}'",
+            workspace_root.display()
+        ))
+    })?;
+    policy.features.get(name).cloned().ok_or_else(|| {
+        let available: Vec<&str> = policy.features.keys().map(String::as_str).collect();
+        if available.is_empty() {
+            IntentError::InvalidInput(format!(
+                "unknown feature '{name}': no `features` entries defined in anvil.json"
+            ))
+        } else {
+            IntentError::InvalidInput(format!(
+                "unknown feature '{name}' in anvil.json (available: {})",
+                available.join(", ")
+            ))
+        }
+    })
 }

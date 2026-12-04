@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
-use anvil_intent::IntentStore;
+use anvil_git::worktree_list;
+use anvil_intent::{GlobMatcher, IntentStore, TaskStatus, load_repo_policy};
+use anvil_verify::{PolicyViolationKind, lint_policy_in_diff};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -28,6 +31,32 @@ pub struct DoctorIssue {
     pub message: String,
 }
 
+/// Options controlling `anvil doctor` audits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DoctorOptions {
+    pub garden: bool,
+}
+
+/// Policy or structural workaround surfaced during `anvil doctor --garden`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GardenViolation {
+    pub rule_id: String,
+    pub kind: String,
+    pub file: String,
+    pub line: usize,
+    pub detail: String,
+    pub remediation: String,
+}
+
+/// Deep codebase gardening report enabled by `anvil doctor --garden`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GardenAudit {
+    pub policy_violations: Vec<GardenViolation>,
+    pub uncovered_source_files: Vec<String>,
+    pub unwired_verify_steps: Vec<String>,
+    pub stale_worktrees: Vec<String>,
+}
+
 /// Structured hygiene report returned by `anvil doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -35,6 +64,8 @@ pub struct DoctorReport {
     pub checks_passed: usize,
     pub errors: Vec<DoctorIssue>,
     pub warnings: Vec<DoctorIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub garden: Option<GardenAudit>,
 }
 
 fn push_issue(
@@ -54,6 +85,14 @@ fn push_issue(
 
 /// Audits Antigravity integration files, rules, skills, symlinks, and repo hygiene.
 pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
+    doctor_check_with_options(workspace_root, DoctorOptions::default())
+}
+
+/// Audits Antigravity integration files, `anvil.json` policy/feature maps, and optional `--garden` hygiene.
+pub fn doctor_check_with_options(
+    workspace_root: impl AsRef<Path>,
+    options: DoctorOptions,
+) -> Result<DoctorReport> {
     let root = workspace_root.as_ref();
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -449,12 +488,258 @@ pub fn doctor_check(workspace_root: impl AsRef<Path>) -> Result<DoctorReport> {
         );
     }
 
+    // 10. Optional repo-tracked anvil.json schema and Feature Map glob validation
+    let mut loaded_policy = None;
+    let workspace_files = collect_workspace_files(root);
+    if root.join("anvil.json").exists() {
+        match load_repo_policy(root) {
+            Ok(Some(policy)) => {
+                checks_passed += 1;
+                if !policy.features.is_empty() {
+                    let mut all_features_valid = true;
+                    for (slug, feat) in &policy.features {
+                        let matcher = GlobMatcher::compile(&feat.paths)?;
+                        if !workspace_files.iter().any(|f| matcher.is_match(f)) {
+                            all_features_valid = false;
+                            push_issue(
+                                &mut warnings,
+                                IssueLevel::Warning,
+                                "feature_map_glob",
+                                format!("anvil.json#features.{slug}"),
+                                format!(
+                                    "Feature `{slug}` paths matched 0 workspace files (stale Feature Map entry)"
+                                ),
+                            );
+                        }
+                    }
+                    if all_features_valid {
+                        checks_passed += 1;
+                    }
+                }
+                loaded_policy = Some(policy);
+            }
+            Ok(None) => {}
+            Err(e) => push_issue(
+                &mut errors,
+                IssueLevel::Error,
+                "repo_policy",
+                "anvil.json",
+                format!("Invalid anvil.json policy: {e}"),
+            ),
+        }
+    }
+
+    // 11. Optional deep codebase gardening audit (`anvil doctor --garden`)
+    let garden = if options.garden {
+        let audit = run_garden_audit(
+            root,
+            loaded_policy.as_ref(),
+            &workspace_files,
+            &mut warnings,
+        )?;
+        if audit.policy_violations.is_empty()
+            && audit.uncovered_source_files.is_empty()
+            && audit.unwired_verify_steps.is_empty()
+            && audit.stale_worktrees.is_empty()
+        {
+            checks_passed += 1;
+        }
+        Some(audit)
+    } else {
+        None
+    };
+
     Ok(DoctorReport {
         ok: errors.is_empty() && warnings.is_empty(),
         checks_passed,
         errors,
         warnings,
+        garden,
     })
+}
+
+fn run_garden_audit(
+    root: &Path,
+    policy: Option<&anvil_intent::RepoPolicy>,
+    workspace_files: &[String],
+    warnings: &mut Vec<DoctorIssue>,
+) -> Result<GardenAudit> {
+    let mut audit = GardenAudit::default();
+
+    if let Some(pol) = policy {
+        let violations = lint_policy_in_diff(root, root, pol, None, None, true)?;
+        for v in violations {
+            let kind = match v.kind {
+                PolicyViolationKind::LintSuppression => "lint_suppression",
+                PolicyViolationKind::SkippedTest => "skipped_test",
+                PolicyViolationKind::ForbiddenImport => "forbidden_import",
+                PolicyViolationKind::ForbiddenPattern => "forbidden_pattern",
+                PolicyViolationKind::InlineComment => "inline_comment",
+                PolicyViolationKind::UnsolicitedMarkdown => "unsolicited_markdown",
+            };
+            push_issue(
+                warnings,
+                IssueLevel::Warning,
+                "garden_policy",
+                format!("{}:{}", v.file, v.line),
+                format!("[{}] {}", v.rule_id, v.detail),
+            );
+            audit.policy_violations.push(GardenViolation {
+                rule_id: v.rule_id,
+                kind: kind.to_string(),
+                file: v.file,
+                line: v.line,
+                detail: v.detail,
+                remediation: v.remediation,
+            });
+        }
+    }
+
+    if let Some(pol) = policy {
+        if !pol.features.is_empty() {
+            let mut all_globs = Vec::new();
+            for feat in pol.features.values() {
+                all_globs.extend(feat.paths.iter().cloned());
+            }
+            let covered = GlobMatcher::compile(&all_globs)?;
+            for file in workspace_files {
+                let is_source = (file.starts_with("src/") || file.contains("/src/"))
+                    && (file.ends_with(".rs")
+                        || file.ends_with(".ts")
+                        || file.ends_with(".tsx")
+                        || file.ends_with(".py")
+                        || file.ends_with(".js"));
+                if is_source && !covered.is_match(file) {
+                    audit.uncovered_source_files.push(file.clone());
+                }
+            }
+            if !audit.uncovered_source_files.is_empty() {
+                push_issue(
+                    warnings,
+                    IssueLevel::Warning,
+                    "garden_feature_coverage",
+                    "anvil.json#features",
+                    format!(
+                        "{} source file(s) are not mapped under any Feature Map entry (first: {})",
+                        audit.uncovered_source_files.len(),
+                        audit.uncovered_source_files[0]
+                    ),
+                );
+            }
+        }
+
+        if !pol.verify_steps.is_empty()
+            && let Ok(worker_cfg) = crate::config::load_worker_config(root)
+        {
+            for step in &pol.verify_steps {
+                if !worker_cfg.verify_commands.contains_key(&step.name) {
+                    audit.unwired_verify_steps.push(step.name.clone());
+                    push_issue(
+                        warnings,
+                        IssueLevel::Warning,
+                        "garden_unwired_verify_step",
+                        ".anvil/worker.json",
+                        format!(
+                            "Declarative verify_step `{}` in anvil.json has no local binding in .anvil/worker.json",
+                            step.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if root.join(".git").exists()
+        && let Ok(leases) = worktree_list(root)
+    {
+        let store = if root.join(".anvil/state.db").exists() {
+            IntentStore::open_readonly(root).ok()
+        } else {
+            None
+        };
+        for wt in leases {
+            let stale = match store.as_ref().and_then(|s| s.get_task(&wt.task_id).ok()) {
+                Some(task) => matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled),
+                None => store.is_some(),
+            };
+            if stale {
+                audit.stale_worktrees.push(wt.task_id.clone());
+                push_issue(
+                    warnings,
+                    IssueLevel::Warning,
+                    "garden_stale_worktree",
+                    wt.worktree_path.display().to_string(),
+                    format!(
+                        "Worktree `{}` belongs to a closed/missing task; prune with `anvil worktree close`",
+                        wt.task_id
+                    ),
+                );
+            }
+        }
+    }
+
+    Ok(audit)
+}
+
+fn collect_workspace_files(root: &Path) -> Vec<String> {
+    let git_out = Command::new("git")
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .current_dir(root)
+        .output();
+    if let Ok(out) = git_out
+        && out.status.success()
+    {
+        let mut set = BTreeSet::new();
+        for raw in out.stdout.split(|b| *b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(raw).replace('\\', "/");
+            if !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
+                set.insert(rel);
+            }
+        }
+        return set.into_iter().collect();
+    }
+    let mut files = Vec::new();
+    walk_workspace_files(root, root, &mut files);
+    files.sort();
+    files
+}
+
+fn walk_workspace_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some(".git" | ".anvil" | "target")) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            walk_workspace_files(root, &path, out);
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(rel);
+        }
+    }
 }
 
 fn check_rotting_plans(root: &Path, warnings: &mut Vec<DoctorIssue>, checks_passed: &mut usize) {

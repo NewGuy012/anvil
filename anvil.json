@@ -78,5 +78,49 @@
       ],
       "remediation": "anvil-intent sits at the root of the workspace crate DAG and must not depend on higher-level anvil-* crates."
     }
-  ]
+  ],
+  "features": {
+    "intent-store": {
+      "description": "Local SQLite + JSONL task ledger, scale routing, declarative repo policy, and Feature Map resolution",
+      "paths": ["crates/anvil-intent/src/**"],
+      "entry_points": ["IntentStore::open", "route_task", "resolve_feature"],
+      "user_flows": ["Create task -> route scale tier -> claim lease -> close task"]
+    },
+    "git-worktree": {
+      "description": "Isolated Git worktree leases, path guard, diff hunk anchors, and non-destructive git guard hooks",
+      "paths": ["crates/anvil-git/src/**"],
+      "entry_points": ["worktree_open", "execute_git_guard", "hooks_install"],
+      "user_flows": ["Open leased worktree -> enforce owned_paths & markdown_guard -> commit safely"]
+    },
+    "ast-context": {
+      "description": "Tree-sitter Rust AST symbol packer, feature slicing, review context blast radius, and <quoted_data> fencing",
+      "paths": ["crates/anvil-ctx/src/**"],
+      "entry_points": ["ctx_pack", "ctx_fence", "build_review_context"],
+      "user_flows": ["Pack Tree-sitter AST signatures -> scope by feature -> fence untrusted data"]
+    },
+    "verify-gate": {
+      "description": "HEAD-stamped multi-language verification runner, AST anti-tautology checks, policy guards, and custom verify profiles",
+      "paths": ["crates/anvil-verify/src/**"],
+      "entry_points": ["verify_run", "verify_status", "lint_policy_in_diff"],
+      "user_flows": ["Run check/clippy/test/AST lint -> execute profile steps -> emit HEAD stamp"]
+    },
+    "review-doctor": {
+      "description": "AST-enriched AI review engine, finding compaction, PR distiller, and repository hygiene/garden doctor",
+      "paths": ["crates/anvil-review/src/**"],
+      "entry_points": ["build_review_packet", "ingest_review_output", "pr_bundle_with_walkthrough", "doctor_check_with_options"],
+      "user_flows": ["Pack review packet -> ingest findings -> compact stale findings -> distill PR"]
+    },
+    "mcp-server": {
+      "description": "Zero-tokio stdio JSON-RPC 2.0 MCP server exposing read-only, reviewer, and read-write anvil tools",
+      "paths": ["crates/anvil-mcp/src/**"],
+      "entry_points": ["AnvilMcpServer::serve_stdio"],
+      "user_flows": ["Negotiate MCP initialize/tools_list -> dispatch sandboxed workspace tools"]
+    },
+    "cli-tui": {
+      "description": "Anvil CLI binary, statusline HUD, and feature-gated ratatui supervision cockpit",
+      "paths": ["crates/anvil-cli/src/**"],
+      "entry_points": ["main", "render_statusline"],
+      "user_flows": ["Run CLI subcommands -> inspect TUI supervision tabs -> trigger review & verify"]
+    }
+  }
 }

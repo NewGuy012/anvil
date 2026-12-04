@@ -133,6 +133,7 @@ pub struct WorktreeOpenParams {
     pub branch: Option<String>,
     pub owned_paths: Option<Vec<String>>,
     pub base_ref: Option<String>,
+    pub feature: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +148,12 @@ pub struct CtxPackParams {
     pub target_files: Option<Vec<String>>,
     pub include_private: Option<bool>,
     pub max_bytes: Option<usize>,
+    pub feature: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DoctorCheckParams {
+    pub garden: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

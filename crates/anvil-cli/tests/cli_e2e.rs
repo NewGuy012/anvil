@@ -481,3 +481,139 @@ fn cli_git_guard_sanitizes_git_config_env_variables() {
         .unwrap();
     assert!(!probe.status.success());
 }
+
+#[test]
+fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
+    let dir = init_git_repo();
+    let root = dir.path();
+
+    Command::new(anvil_bin())
+        .args(["--workspace", root.to_str().unwrap(), "init", "--no-hooks"])
+        .status()
+        .unwrap();
+
+    fs::create_dir_all(root.join("src/auth")).unwrap();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::write(
+        root.join("src/auth/mod.rs"),
+        "pub fn login() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing/mod.rs"),
+        "pub fn bill() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("anvil.json"),
+        r#"{
+            "features": {
+                "auth": {
+                    "description": "Auth feature",
+                    "paths": ["src/auth/**"],
+                    "entry_points": ["login"],
+                    "user_flows": ["User logs in"]
+                },
+                "billing": {
+                    "description": "Billing feature",
+                    "paths": ["src/billing/**"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(root)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "fixture with features"])
+        .current_dir(root)
+        .status()
+        .unwrap();
+
+    // `anvil ctx pack --feature auth` emits XML containing only `login` + feature_map metadata.
+    let ctx_out = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "ctx",
+            "pack",
+            "--feature",
+            "auth",
+        ])
+        .output()
+        .unwrap();
+    assert!(ctx_out.status.success(), "{:?}", ctx_out);
+    let xml = String::from_utf8_lossy(&ctx_out.stdout);
+    assert!(xml.contains("login"));
+    assert!(!xml.contains("bill"));
+    assert!(xml.contains("<feature_map name=\"auth\""));
+
+    // `anvil worktree open <id> --feature auth` attaches feature paths as owned_paths lease.
+    let create_out = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "intent",
+            "create",
+            "--id",
+            "FEAT-1",
+            "--title",
+            "Feature task",
+        ])
+        .output()
+        .unwrap();
+    assert!(create_out.status.success(), "{:?}", create_out);
+
+    let wt_out = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "worktree",
+            "open",
+            "FEAT-1",
+            "--feature",
+            "auth",
+        ])
+        .output()
+        .unwrap();
+    assert!(wt_out.status.success(), "{:?}", wt_out);
+    let lease: Value = serde_json::from_slice(&wt_out.stdout).unwrap();
+    let owned: Vec<&str> = lease["owned_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(owned, vec!["src/auth/**"]);
+
+    // `anvil doctor --garden --json` passes on clean fixture and includes `garden` summary.
+    let doc_out = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "doctor",
+            "--garden",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        doc_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert!(report["garden"].is_object());
+    assert_eq!(
+        report["garden"]["uncovered_source_files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}

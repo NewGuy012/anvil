@@ -7,7 +7,7 @@ pub mod review_ctx;
 
 pub use error::{CtxError, Result};
 pub use fence::{FencedData, ctx_fence};
-pub use packer::{PackOptions, PackResult, ctx_pack};
+pub use packer::{FeatureContext, PackOptions, PackResult, ctx_pack};
 pub use review_ctx::{
     BlastRadiusFile, EnclosingItem, ReviewContext, ReviewContextOptions, build_review_context,
     new_rust_parser, visit_ast,

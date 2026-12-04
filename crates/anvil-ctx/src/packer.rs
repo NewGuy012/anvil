@@ -10,6 +10,18 @@ use tree_sitter::{Node, Parser};
 use crate::error::{CtxError, Result};
 use crate::fence::{xml_escape_attr, xml_escape_text};
 
+/// User-facing Feature Map slice attached when packing context with a feature selector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureContext {
+    pub name: String,
+    pub description: String,
+    pub paths: Vec<String>,
+    pub entry_points: Vec<String>,
+    pub user_flows: Vec<String>,
+    pub verify_steps: Vec<String>,
+    pub runtime_evidence: Vec<String>,
+}
+
 /// Options controlling AST context packing.
 #[derive(Debug, Clone, Default)]
 pub struct PackOptions {
@@ -21,6 +33,8 @@ pub struct PackOptions {
     pub include_private: bool,
     /// Optional byte budget cap on the packed XML output.
     pub max_bytes: Option<usize>,
+    /// Optional Feature Map key in `anvil.json` (`features.<name>`) to scope & enrich context.
+    pub feature: Option<String>,
 }
 
 /// Metrics comparing packed XML output against raw file concatenation.
@@ -32,6 +46,8 @@ pub struct PackResult {
     pub raw_bytes: usize,
     pub packed_bytes: usize,
     pub reduction_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_context: Option<FeatureContext>,
 }
 
 /// Walks scoped Rust files, extracts Tree-sitter AST symbol maps, and packs targeted files into XML.
@@ -44,9 +60,40 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
         )));
     }
 
+    let (feature_context, feature_matcher) = match opts.feature.as_deref() {
+        Some(name) => {
+            let spec = anvil_intent::resolve_feature(root, name)?;
+            let matcher = GlobMatcher::compile(&spec.paths)?;
+            (
+                Some(FeatureContext {
+                    name: name.to_string(),
+                    description: spec.description,
+                    paths: spec.paths,
+                    entry_points: spec.entry_points,
+                    user_flows: spec.user_flows,
+                    verify_steps: spec.verify_steps,
+                    runtime_evidence: spec.runtime_evidence,
+                }),
+                Some(matcher),
+            )
+        }
+        None => (None, None),
+    };
+
+    let effective_scopes = if opts.scope_paths.is_empty()
+        && let Some(ref fc) = feature_context
+    {
+        fc.paths.clone()
+    } else {
+        opts.scope_paths.clone()
+    };
+
     let target_globs = GlobMatcher::compile(&opts.target_files)?;
-    let scope_globs = GlobMatcher::compile(&opts.scope_paths)?;
-    let files = collect_rust_files(root, &scope_globs, &opts.scope_paths)?;
+    let scope_globs = GlobMatcher::compile(&effective_scopes)?;
+    let mut files = collect_rust_files(root, &scope_globs, &effective_scopes)?;
+    if let Some(ref fm) = feature_matcher {
+        files.retain(|(rel, _)| fm.is_match(rel));
+    }
 
     let mut parser = crate::review_ctx::new_rust_parser()?;
 
@@ -87,6 +134,49 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
         opts.max_bytes
             .is_none_or(|limit| current_len + addition_len + CLOSE_TAIL_RESERVE <= limit)
     };
+
+    if let Some(ref fc) = feature_context {
+        let mut feat_xml = format!(
+            "  <feature_map name=\"{}\" description=\"{}\">\n",
+            xml_escape_attr(&fc.name),
+            xml_escape_attr(&fc.description),
+        );
+        for p in &fc.paths {
+            let _ = writeln!(feat_xml, "    <path>{}</path>", xml_escape_text(p));
+        }
+        for ep in &fc.entry_points {
+            let _ = writeln!(
+                feat_xml,
+                "    <entry_point>{}</entry_point>",
+                xml_escape_text(ep)
+            );
+        }
+        for flow in &fc.user_flows {
+            let _ = writeln!(
+                feat_xml,
+                "    <user_flow>{}</user_flow>",
+                xml_escape_text(flow)
+            );
+        }
+        for step in &fc.verify_steps {
+            let _ = writeln!(
+                feat_xml,
+                "    <verify_step>{}</verify_step>",
+                xml_escape_text(step)
+            );
+        }
+        for ev in &fc.runtime_evidence {
+            let _ = writeln!(
+                feat_xml,
+                "    <runtime_evidence>{}</runtime_evidence>",
+                xml_escape_text(ev)
+            );
+        }
+        feat_xml.push_str("  </feature_map>\n");
+        if fits_budget(xml.len(), feat_xml.len()) {
+            xml.push_str(&feat_xml);
+        }
+    }
 
     xml.push_str("  <symbol_map>\n");
     for (rel_path, lines, symbols) in &symbol_entries {
@@ -178,6 +268,7 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
         raw_bytes,
         packed_bytes,
         reduction_percent,
+        feature_context,
     })
 }
 

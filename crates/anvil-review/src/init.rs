@@ -81,6 +81,75 @@ description: Run AST-aware code review with walkthroughs, Mermaid diagrams, and 
 3. Emit structured JSON with layer-ordered walkthrough, Mermaid diagram (when multi-module control flow changed), and line-anchored findings via `anvil.review_ingest` or `anvil.finding_open`.
 ";
 
+const STARTER_NO_COMMENTS_SKILL_MD: &str = "\
+---
+name: no-comments
+description: Encode recurring review constraints in types, APIs, and anvil.json rules instead of inline comment rationales.
+---
+# No-Comments Rule
+
+1. Do not add explanatory workaround comments or lint suppressions (`#[allow(...)]`, `eslint-disable`, `type: ignore`).
+2. When a reviewer catches a recurring pattern, add a `structural_rules` entry or tighten `comment_guard` in `anvil.json` so `anvil verify` enforces it deterministically.
+";
+
+const STARTER_VERIFY_SKILL_MD: &str = "\
+---
+name: create-verification-skill
+description: Add declarative runtime or benchmark verify_steps in anvil.json with local bindings in .anvil/worker.json.
+---
+# Create Verification Step
+
+1. Declare the step name, `kind` (`runtime`, `property`, or `benchmark`), `profiles`, `artifact_paths`, and `trigger_paths` in repo-tracked `anvil.json`.
+2. Bind executable commands only in untracked `.anvil/worker.json` under `verify_commands`, writing proof files to `$ANVIL_ARTIFACT_DIR`.
+3. Re-run `anvil verify --profile release` to capture stamped artifacts and benchmark baselines.
+";
+
+const STARTER_FORMAL_VERIFY_SKILL_MD: &str = "\
+---
+name: create-formal-verification-skill
+description: Model concurrent or algorithmic invariants in TLA+ or Lean and register release-tier formal verify_steps.
+---
+# Create Formal Verification Step
+
+1. Write TLA+ specs for distributed state transitions or Lean proofs for critical algorithms where single runs miss interleavings.
+2. Register `\"kind\": \"formal\"` and `\"profiles\": [\"release\"]` in `anvil.json` with `trigger_paths` scoping the modeled files.
+";
+
+const STARTER_STATECHART_SKILL_MD: &str = "\
+---
+name: statechart
+description: Produce user-POV Mermaid stateDiagram-v2 statecharts alongside review walkthroughs and runtime evidence.
+---
+# User-POV Statechart
+
+1. Map initial state, user actions, transitions, error/blocked states, and terminal states as seen by the user.
+2. Emit `statechart_mermaid` (`stateDiagram-v2`) in review output so `anvil pr-bundle --with-walkthrough` pairs state behavior with stamped verification artifacts.
+";
+
+const STARTER_SKILLS: &[(&str, &str)] = &[
+    (".agents/skills/verify-branch/SKILL.md", STARTER_SKILL_MD),
+    (
+        ".agents/skills/code-review/SKILL.md",
+        STARTER_REVIEW_SKILL_MD,
+    ),
+    (
+        ".agents/skills/no-comments/SKILL.md",
+        STARTER_NO_COMMENTS_SKILL_MD,
+    ),
+    (
+        ".agents/skills/create-verification-skill/SKILL.md",
+        STARTER_VERIFY_SKILL_MD,
+    ),
+    (
+        ".agents/skills/create-formal-verification-skill/SKILL.md",
+        STARTER_FORMAL_VERIFY_SKILL_MD,
+    ),
+    (
+        ".agents/skills/statechart/SKILL.md",
+        STARTER_STATECHART_SKILL_MD,
+    ),
+];
+
 const STARTER_MCP_JSON: &str = "\
 {
   \"mcpServers\": {
@@ -141,22 +210,9 @@ pub fn init_workspace_with_options(
         &mut created,
         &mut skipped,
     )?;
-    write_scaffold(
-        root,
-        ".agents/skills/verify-branch/SKILL.md",
-        STARTER_SKILL_MD,
-        force,
-        &mut created,
-        &mut skipped,
-    )?;
-    write_scaffold(
-        root,
-        ".agents/skills/code-review/SKILL.md",
-        STARTER_REVIEW_SKILL_MD,
-        force,
-        &mut created,
-        &mut skipped,
-    )?;
+    for (rel, body) in STARTER_SKILLS {
+        write_scaffold(root, rel, body, force, &mut created, &mut skipped)?;
+    }
     write_scaffold(
         root,
         ".agents/mcp_config.json",

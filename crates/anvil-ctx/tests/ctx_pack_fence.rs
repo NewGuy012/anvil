@@ -47,6 +47,7 @@ fn ctx_pack_extracts_symbol_map_and_achieves_over_60_percent_reduction() {
             target_files: vec!["src/target.rs".to_string()],
             include_private: false,
             max_bytes: None,
+            ..Default::default()
         },
     )
     .expect("ctx_pack succeeds");
@@ -180,4 +181,72 @@ fn review_context_extracts_enclosing_ast_blast_radius_and_neighbor_tests() {
         sym_changed.insert("src/symlinked.rs".to_string(), vec![(1, 1)]);
         assert!(build_review_context(root, &sym_changed, ReviewContextOptions::default()).is_err());
     }
+}
+
+#[test]
+fn ctx_pack_scopes_and_emits_feature_map_context() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("src/auth")).unwrap();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::write(
+        root.join("src/auth/mod.rs"),
+        "pub fn login_user(name: &str) -> bool { !name.is_empty() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing/mod.rs"),
+        "pub fn charge_card(cents: u64) -> bool { cents > 0 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("anvil.json"),
+        r#"{
+            "verify_steps": [
+                { "name": "auth-smoke", "kind": "runtime", "profiles": ["standard"] }
+            ],
+            "features": {
+                "auth": {
+                    "description": "Sign-in and credential verification",
+                    "paths": ["src/auth/**"],
+                    "entry_points": ["login_user"],
+                    "user_flows": ["Submit credentials -> session active"],
+                    "verify_steps": ["auth-smoke"],
+                    "runtime_evidence": ["login.png"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let packed = ctx_pack(
+        root,
+        PackOptions {
+            feature: Some("auth".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("feature-scoped ctx_pack succeeds");
+
+    assert_eq!(packed.files_scanned, 1);
+    assert!(packed.xml.contains("login_user"));
+    assert!(!packed.xml.contains("charge_card"));
+    assert!(packed.xml.contains("<feature_map name=\"auth\""));
+    assert!(packed.xml.contains("<entry_point>login_user</entry_point>"));
+    assert!(packed.xml.contains("<verify_step>auth-smoke</verify_step>"));
+    let fc = packed.feature_context.expect("feature_context attached");
+    assert_eq!(fc.name, "auth");
+    assert_eq!(fc.runtime_evidence, vec!["login.png"]);
+
+    assert!(
+        ctx_pack(
+            root,
+            PackOptions {
+                feature: Some("unknown".to_string()),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
 }

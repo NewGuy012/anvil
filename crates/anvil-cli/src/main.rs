@@ -12,15 +12,16 @@ use anvil_git::{
 use anvil_intent::{
     AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
     FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
-    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, VerifyProfile, route_task,
+    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, VerifyProfile,
+    resolve_feature, route_task,
 };
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
-    DoctorReport, IngestReviewInput, InitOptions, ReviewPackOptions, apply_finding_patch,
-    build_review_packet, compact_findings, doctor_check, enqueue_commit_review, finding_comment,
-    finding_comment_list, finding_list, finding_open, finding_resolve, generate_insights,
-    ingest_review_output, init_workspace_with_options, load_worker_config,
-    pr_bundle_with_walkthrough, refine_task, run_review_job, task_close,
+    DoctorOptions, DoctorReport, IngestReviewInput, InitOptions, ReviewPackOptions,
+    apply_finding_patch, build_review_packet, compact_findings, doctor_check_with_options,
+    enqueue_commit_review, finding_comment, finding_comment_list, finding_list, finding_open,
+    finding_resolve, generate_insights, ingest_review_output, init_workspace_with_options,
+    load_worker_config, pr_bundle_with_walkthrough, refine_task, run_review_job, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
 use anyhow::{Context, Result};
@@ -145,6 +146,9 @@ enum Commands {
     Doctor {
         #[arg(long)]
         json: bool,
+        /// Run deep gardening audit (policy scan, feature coverage, unwired verify_steps, stale worktrees).
+        #[arg(long)]
+        garden: bool,
     },
 
     /// Consume Antigravity session JSON on stdin and render the cockpit HUD line.
@@ -277,6 +281,9 @@ enum WorktreeCmd {
         owned_paths: Vec<String>,
         #[arg(long)]
         base_ref: Option<String>,
+        /// Derive owned_paths from a Feature Map entry in anvil.json (`features.<name>`).
+        #[arg(long)]
+        feature: Option<String>,
     },
     List,
     Close {
@@ -315,6 +322,9 @@ enum CtxCmd {
         include_private: bool,
         #[arg(long)]
         max_bytes: Option<usize>,
+        /// Scope context packing to a Feature Map entry in anvil.json (`features.<name>`).
+        #[arg(long)]
+        feature: Option<String>,
     },
     Fence {
         #[arg(long)]
@@ -636,9 +646,18 @@ fn run() -> Result<ExitCode> {
             WorktreeCmd::Open {
                 task_id,
                 branch,
-                owned_paths,
+                mut owned_paths,
                 base_ref,
+                feature,
             } => {
+                if let Some(ref feat_name) = feature {
+                    let feat = resolve_feature(ws, feat_name)?;
+                    for path in feat.paths {
+                        if !owned_paths.contains(&path) {
+                            owned_paths.push(path);
+                        }
+                    }
+                }
                 let lease = worktree_open(
                     ws,
                     &task_id,
@@ -722,6 +741,7 @@ fn run() -> Result<ExitCode> {
                 target_files,
                 include_private,
                 max_bytes,
+                feature,
             } => {
                 let packed = ctx_pack(
                     ws,
@@ -730,6 +750,7 @@ fn run() -> Result<ExitCode> {
                         target_files,
                         include_private,
                         max_bytes,
+                        feature,
                     },
                 )?;
                 print!("{}", packed.xml);
@@ -1033,8 +1054,8 @@ fn run() -> Result<ExitCode> {
                 print!("{}", bundle.markdown);
             }
         }
-        Commands::Doctor { json } => {
-            let report = doctor_check(ws)?;
+        Commands::Doctor { json, garden } => {
+            let report = doctor_check_with_options(ws, DoctorOptions { garden })?;
             if json {
                 print_json(&report)?;
             } else {
@@ -1155,6 +1176,15 @@ fn print_doctor_summary(report: &DoctorReport) {
     }
     for warn in &report.warnings {
         println!("  [WARN]  {} ({}): {}", warn.check, warn.path, warn.message);
+    }
+    if let Some(ref g) = report.garden {
+        println!(
+            "  garden: policy_violations={} uncovered_sources={} unwired_verify_steps={} stale_worktrees={}",
+            g.policy_violations.len(),
+            g.uncovered_source_files.len(),
+            g.unwired_verify_steps.len(),
+            g.stale_worktrees.len()
+        );
     }
 }
 

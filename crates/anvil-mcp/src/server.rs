@@ -6,12 +6,12 @@ use anvil_git::{worktree_close, worktree_open};
 use anvil_intent::{
     AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
     FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
-    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, route_task,
+    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, resolve_feature, route_task,
 };
 use anvil_review::{
-    IngestReviewInput, ReviewPackOptions, apply_finding_patch, build_review_packet,
-    compact_findings, doctor_check, finding_comment, finding_comment_list, finding_list,
-    finding_open, finding_resolve, generate_insights, ingest_review_output,
+    DoctorOptions, IngestReviewInput, ReviewPackOptions, apply_finding_patch, build_review_packet,
+    compact_findings, doctor_check_with_options, finding_comment, finding_comment_list,
+    finding_list, finding_open, finding_resolve, generate_insights, ingest_review_output,
     pr_bundle_with_walkthrough, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::error::Result;
 use crate::params::{
-    CtxFenceParams, CtxPackParams, FieldDef, FieldKind, FindingApplyParams,
+    CtxFenceParams, CtxPackParams, DoctorCheckParams, FieldDef, FieldKind, FindingApplyParams,
     FindingCommentListParams, FindingCommentParams, FindingCompactParams, FindingListParams,
     FindingOpenParams, FindingResolveParams, IntentClaimParams, IntentCloseParams,
     IntentCreateParams, IntentGetCardParams, IntentHandoffParams, IntentListParams,
@@ -121,6 +121,12 @@ const TOOLS: &[ToolDef] = &[
                 false,
                 "Optional byte budget cap on packed XML.",
             ),
+            field(
+                "feature",
+                FieldKind::Str,
+                false,
+                "Optional Feature Map key in anvil.json (`features.<name>`) to scope files and include FeatureContext metadata.",
+            ),
         ],
     },
     ToolDef {
@@ -176,8 +182,13 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "doctor_check",
         min_mode: McpAccessMode::ReadOnly,
-        description: "Audit repository hygiene: AGENTS.md limits, CLAUDE.md symlink, flat .agents/rules/*.md triggers, skills, mcp_config.json, and absence of deprecated workflows or rotting plans.",
-        fields: &[],
+        description: "Audit repository hygiene: AGENTS.md limits, CLAUDE.md symlink, flat .agents/rules/*.md triggers, skills, mcp_config.json, anvil.json policy/feature maps, and optional deep --garden audit.",
+        fields: &[field(
+            "garden",
+            FieldKind::Bool,
+            false,
+            "Run deep codebase gardening audit (full policy scan, feature coverage, unwired verify_steps, stale worktrees).",
+        )],
     },
     ToolDef {
         name: "review_pack",
@@ -512,6 +523,12 @@ const TOOLS: &[ToolDef] = &[
                 false,
                 "Optional base Git ref (defaults to HEAD).",
             ),
+            field(
+                "feature",
+                FieldKind::Str,
+                false,
+                "Optional Feature Map key in anvil.json (`features.<name>`) whose paths are merged into owned_paths.",
+            ),
         ],
     },
     ToolDef {
@@ -821,6 +838,7 @@ impl AnvilMcpServer {
                         target_files: p.target_files.unwrap_or_default(),
                         include_private: p.include_private.unwrap_or(false),
                         max_bytes: p.max_bytes,
+                        feature: p.feature,
                     },
                 )?
                 .xml)
@@ -846,7 +864,14 @@ impl AnvilMcpServer {
                     p.with_walkthrough.unwrap_or(false),
                 )?)
             }),
-            "doctor_check" => Ok(serde_json::to_string_pretty(&doctor_check(root)?)?),
+            "doctor_check" => run_json::<DoctorCheckParams, _, _>(args, |p| {
+                Ok(doctor_check_with_options(
+                    root,
+                    DoctorOptions {
+                        garden: p.garden.unwrap_or(false),
+                    },
+                )?)
+            }),
             "review_pack" => run_json::<ReviewPackParams, _, _>(args, |p| {
                 Ok(build_review_packet(
                     root,
@@ -1006,11 +1031,20 @@ impl AnvilMcpServer {
                 )?)
             }),
             "worktree_open" => run_json::<WorktreeOpenParams, _, _>(args, |p| {
+                let mut owned_paths = p.owned_paths.unwrap_or_default();
+                if let Some(ref feat_name) = p.feature {
+                    let feat = resolve_feature(root, feat_name)?;
+                    for path in feat.paths {
+                        if !owned_paths.contains(&path) {
+                            owned_paths.push(path);
+                        }
+                    }
+                }
                 Ok(worktree_open(
                     root,
                     &p.task_id,
                     p.branch.as_deref(),
-                    p.owned_paths.unwrap_or_default(),
+                    owned_paths,
                     p.base_ref.as_deref(),
                 )?)
             }),

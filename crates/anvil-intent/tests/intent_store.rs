@@ -672,3 +672,69 @@ fn verify_steps_worker_config_and_schema_v2_migration_behave_safely() {
         Some("stateDiagram-v2\n[*] --> Ready")
     );
 }
+
+#[test]
+fn feature_map_validates_schema_globs_verify_refs_and_resolves() {
+    use anvil_intent::{parse_repo_policy_str, resolve_feature};
+
+    let policy = parse_repo_policy_str(
+        r#"{
+            "verify_steps": [
+                { "name": "auth-e2e", "kind": "runtime", "profiles": ["standard", "release"] }
+            ],
+            "features": {
+                "auth": {
+                    "description": "User authentication and session lease checks",
+                    "paths": ["src/auth/**"],
+                    "entry_points": ["login()"],
+                    "user_flows": ["Enter credentials -> issue token"],
+                    "verify_steps": ["auth-e2e"],
+                    "runtime_evidence": ["auth-flow.png"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(policy.features["auth"].verify_steps, vec!["auth-e2e"]);
+
+    // Reject empty description, empty paths, invalid glob, and unknown verify_steps ref.
+    assert!(
+        parse_repo_policy_str(r#"{"features":{"a":{"description":"","paths":["src/**"]}}}"#)
+            .is_err()
+    );
+    assert!(
+        parse_repo_policy_str(r#"{"features":{"a":{"description":"ok","paths":[]}}}"#).is_err()
+    );
+    assert!(
+        parse_repo_policy_str(r#"{"features":{"a":{"description":"ok","paths":["src/[bad"]}}}"#)
+            .is_err()
+    );
+    assert!(
+        parse_repo_policy_str(
+            r#"{"features":{"a":{"description":"ok","paths":["src/**"],"verify_steps":["missing"]}}}"#
+        )
+        .is_err()
+    );
+
+    let ws = TempDir::new().unwrap();
+    assert!(resolve_feature(ws.path(), "auth").is_err());
+    std::fs::write(
+        ws.path().join("anvil.json"),
+        r#"{
+            "features": {
+                "auth": {
+                    "description": "Login flow",
+                    "paths": ["src/auth/**"],
+                    "entry_points": ["login"],
+                    "user_flows": ["sign in"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let feat = resolve_feature(ws.path(), "auth").unwrap();
+    assert_eq!(feat.description, "Login flow");
+    assert_eq!(feat.paths, vec!["src/auth/**"]);
+    let err = resolve_feature(ws.path(), "billing").unwrap_err();
+    assert!(err.to_string().contains("auth"));
+}

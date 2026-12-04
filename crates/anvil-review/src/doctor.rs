@@ -547,20 +547,10 @@ fn parse_frontmatter(
             }
             return Err("unexpected indented line in YAML frontmatter".to_string());
         }
-        let Some((raw_key, raw_val)) = line.split_once(':') else {
-            return Err(format!("expected `key: value`, got `{trimmed}`"));
-        };
-        let key = raw_key.trim();
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(format!("invalid frontmatter key `{key}`"));
-        }
+        let (key, raw_val) = crate::config::parse_yaml_kv_line(line)?;
         map.insert(
             key.to_string(),
-            crate::config::unquote_yaml_scalar(raw_val.trim())?,
+            crate::config::unquote_yaml_scalar(raw_val)?,
         );
         last_key = Some(key.to_string());
     }

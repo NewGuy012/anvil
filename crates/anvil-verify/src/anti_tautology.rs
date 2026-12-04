@@ -382,15 +382,13 @@ fn detect_mock_under_test(
     file_mocks: &HashSet<String>,
 ) -> Option<String> {
     let test_stem = normalize_subject(test_name);
-    let mut local_mocks = collect_file_mock_symbols(fn_node, bytes);
-    local_mocks.extend(file_mocks.iter().cloned());
 
     let mut used_mocks = Vec::new();
     visit_ast(fn_node, |node| {
         match node.kind() {
             "identifier" | "type_identifier" => {
                 let ident = txt(node, bytes);
-                if local_mocks.contains(ident) || is_mock_identifier(ident) {
+                if file_mocks.contains(ident) || is_mock_identifier(ident) {
                     used_mocks.push(ident.to_string());
                 }
             }

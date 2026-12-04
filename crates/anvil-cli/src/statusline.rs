@@ -29,7 +29,7 @@ pub fn render_statusline(cli_workspace: &Path, explicit_task: Option<&str>) -> R
 }
 
 /// Core statusline formatter separated for deterministic testing without stdin pipes.
-pub fn render_statusline_from_str(
+fn render_statusline_from_str(
     cli_workspace: &Path,
     explicit_task: Option<&str>,
     stdin_json: &str,

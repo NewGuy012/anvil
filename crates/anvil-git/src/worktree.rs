@@ -310,6 +310,38 @@ pub fn worktree_close(
     Ok(())
 }
 
+/// Precompiled path matcher for a `WorktreeLease`.
+pub struct LeaseMatcher<'a> {
+    lease: &'a WorktreeLease,
+    globs: Option<GlobSet>,
+}
+
+impl WorktreeLease {
+    /// Compiles this lease's `owned_paths` glob matcher once for repeated path checks.
+    pub fn compile_matcher(&self) -> Result<LeaseMatcher<'_>> {
+        let globs = (!self.owned_paths.is_empty())
+            .then(|| build_globset(&self.owned_paths))
+            .transpose()?;
+        Ok(LeaseMatcher { lease: self, globs })
+    }
+}
+
+impl LeaseMatcher<'_> {
+    /// Validates `candidate_path` against this worktree root and `owned_paths` allowlist.
+    pub fn check_path(&self, candidate_path: impl AsRef<Path>) -> Result<PathBuf> {
+        let rel = normalize_rel_path(&self.lease.worktree_path, candidate_path.as_ref())?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if self.globs.as_ref().is_some_and(|g| !g.is_match(&rel_str)) {
+            return Err(GitError::PathLeaseViolation {
+                task_id: self.lease.task_id.clone(),
+                path: rel_str,
+                owned_paths: self.lease.owned_paths.clone(),
+            });
+        }
+        Ok(self.lease.worktree_path.join(rel))
+    }
+}
+
 /// Checks whether a candidate path is allowed under the task's `owned_paths` lease, returning its safe absolute path.
 pub fn check_path_lease(
     workspace_root: impl AsRef<Path>,
@@ -317,36 +349,7 @@ pub fn check_path_lease(
     candidate_path: impl AsRef<Path>,
 ) -> Result<PathBuf> {
     let lease = get_lease(workspace_root.as_ref(), task_id)?;
-    let rel = normalize_rel_path(&lease.worktree_path, candidate_path.as_ref())?;
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-
-    if !lease.owned_paths.is_empty() {
-        let globset = build_globset(&lease.owned_paths)?;
-        if !globset.is_match(&rel_str) {
-            return Err(GitError::PathLeaseViolation {
-                task_id: task_id.to_string(),
-                path: rel_str,
-                owned_paths: lease.owned_paths,
-            });
-        }
-    }
-
-    Ok(lease.worktree_path.join(rel))
-}
-
-/// Writes `contents` to `candidate_path` inside the task's worktree ONLY if permitted by `owned_paths`.
-pub fn leased_write(
-    workspace_root: impl AsRef<Path>,
-    task_id: &str,
-    candidate_path: impl AsRef<Path>,
-    contents: &[u8],
-) -> Result<PathBuf> {
-    let target = check_path_lease(workspace_root, task_id, candidate_path)?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&target, contents)?;
-    Ok(target)
+    lease.compile_matcher()?.check_path(candidate_path)
 }
 
 /// Resolves the target execution root for `task_id` (open worktree if active, else `workspace_root`).

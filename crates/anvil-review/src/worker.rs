@@ -32,6 +32,25 @@ pub struct RefineReport {
     pub history: Vec<String>,
 }
 
+fn review_job_defaults(
+    panel_agents: &[AgentBackendSpec],
+    backend_override: Option<&str>,
+) -> (String, Vec<String>, Option<String>) {
+    let review_type = if panel_agents.len() > 1 {
+        "panel".to_string()
+    } else {
+        "standard".to_string()
+    };
+    let panel_models = panel_agents
+        .iter()
+        .map(|a| a.model.clone().unwrap_or_else(|| a.name.clone()))
+        .collect();
+    let backend = backend_override
+        .map(str::to_string)
+        .or_else(|| panel_agents.first().map(|a| a.name.clone()));
+    (review_type, panel_models, backend)
+}
+
 /// Records a commit event and enqueues a pending `ReviewJob` when enabled in `REVIEW.md`.
 pub fn enqueue_commit_review(
     workspace_root: impl AsRef<Path>,
@@ -55,16 +74,8 @@ pub fn enqueue_commit_review(
         .find(|t| branch.is_some_and(|b| t.branch.as_deref() == Some(b)));
 
     let task_id = active_task.as_ref().map(|t| t.id.clone());
-    let review_type = if worker_cfg.panel_agents.len() > 1 {
-        "panel".to_string()
-    } else {
-        "standard".to_string()
-    };
-    let panel_models: Vec<String> = worker_cfg
-        .panel_agents
-        .iter()
-        .map(|a| a.model.clone().unwrap_or_else(|| a.name.clone()))
-        .collect();
+    let (review_type, panel_models, agent_backend) =
+        review_job_defaults(&worker_cfg.panel_agents, None);
 
     let job = store.enqueue_review_job(EnqueueReviewJobInput {
         task_id: task_id.clone(),
@@ -72,7 +83,7 @@ pub fn enqueue_commit_review(
         base_ref: None,
         review_type,
         panel_models,
-        agent_backend: worker_cfg.panel_agents.first().map(|a| a.name.clone()),
+        agent_backend,
         prompt_hash: None,
     })?;
 
@@ -112,23 +123,15 @@ pub fn run_review_job(
                 } else {
                     try_head_sha(&target_root)?
                 };
+                let (review_type, panel_models, agent_backend) =
+                    review_job_defaults(&worker_cfg.panel_agents, backend_override);
                 store.enqueue_review_job(EnqueueReviewJobInput {
                     task_id: tid,
                     commit_sha: sha,
                     base_ref: None,
-                    review_type: if worker_cfg.panel_agents.len() > 1 {
-                        "panel".to_string()
-                    } else {
-                        "standard".to_string()
-                    },
-                    panel_models: worker_cfg
-                        .panel_agents
-                        .iter()
-                        .map(|a| a.model.clone().unwrap_or_else(|| a.name.clone()))
-                        .collect(),
-                    agent_backend: backend_override
-                        .map(str::to_string)
-                        .or_else(|| worker_cfg.panel_agents.first().map(|a| a.name.clone())),
+                    review_type,
+                    panel_models,
+                    agent_backend,
                     prompt_hash: None,
                 })?
             }

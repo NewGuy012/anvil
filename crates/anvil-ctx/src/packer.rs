@@ -48,11 +48,7 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
     let scope_globs = build_globset(&opts.scope_paths)?;
     let files = collect_rust_files(root, &scope_globs, &opts.scope_paths)?;
 
-    let mut parser = Parser::new();
-    let lang = tree_sitter_rust::LANGUAGE;
-    parser
-        .set_language(&lang.into())
-        .map_err(|e| CtxError::TreeSitter(e.to_string()))?;
+    let mut parser = crate::review_ctx::new_rust_parser()?;
 
     let mut raw_bytes = 0usize;
     let mut symbol_entries = Vec::new();
@@ -284,6 +280,16 @@ fn walk_rust_dir(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> R
     Ok(())
 }
 
+pub(crate) fn extract_tree_symbols(
+    root: Node<'_>,
+    source: &str,
+    include_private: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_module_items(root, source.as_bytes(), include_private, &mut out);
+    out
+}
+
 pub(crate) fn extract_file_symbols(
     parser: &mut Parser,
     source: &str,
@@ -292,11 +298,7 @@ pub(crate) fn extract_file_symbols(
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };
-    let root = tree.root_node();
-    let bytes = source.as_bytes();
-    let mut out = Vec::new();
-    collect_module_items(root, bytes, include_private, &mut out);
-    out
+    extract_tree_symbols(tree.root_node(), source, include_private)
 }
 
 fn collect_module_items(

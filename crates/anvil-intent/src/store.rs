@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -148,20 +148,11 @@ const TASK_COLS: &str = "id, title, description, tier, mode, status, \
     revision, claimed_by, claim_expires_at, attention, attention_msg, handoff_note, closed_sha, close_evidence, \
     created_at, updated_at";
 
-const LEGACY_TASK_COLS: &str = "id, title, description, tier, mode, status, \
-    acceptance_criteria_json, worktree_path, branch, owned_paths_json, \
-    last_verified_sha, last_verify_passed, verify_runs, \
-    findings_opened, findings_resolved, \
-    1, NULL, NULL, 'none', NULL, NULL, NULL, NULL, \
-    created_at, updated_at";
-
-const FINDING_COLS: &str = "id, task_id, severity, file, line, mechanism, repro_cmd, \
+pub(crate) const FINDING_COLS: &str = "id, task_id, severity, file, line, mechanism, repro_cmd, \
     reviewer_model, status, resolved_sha, resolution_note, created_at, resolved_at, \
     line_end, category, confidence, hunk_hash, suggested_patch, commit_sha, review_job_id";
 
-const LEGACY_FINDING_COLS: &str = "id, task_id, severity, file, line, mechanism, repro_cmd, \
-    reviewer_model, status, resolved_sha, resolution_note, created_at, resolved_at, \
-    NULL, 'bug', 'high', NULL, NULL, NULL, NULL";
+const SCHEMA_VERSION: i64 = 1;
 
 /// Local-first system of record backed by `.anvil/state.db` and `.anvil/events.jsonl`.
 #[derive(Debug, Clone)]
@@ -305,6 +296,26 @@ impl IntentStore {
         Ok(())
     }
 
+    pub(crate) fn run_tx_with_event<T: serde::Serialize>(
+        &self,
+        event_kind: &str,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(Option<String>, T)>,
+    ) -> Result<T> {
+        self.ensure_writable()?;
+        let mut conn = self.connect()?;
+        let tx = Self::begin_immediate(&mut conn)?;
+        let (task_id, item) = f(&tx)?;
+        let event = Self::prepare_event(
+            &tx,
+            event_kind,
+            task_id.as_deref(),
+            serde_json::to_value(&item)?,
+        )?;
+        tx.commit()?;
+        self.write_event(&event)?;
+        Ok(item)
+    }
+
     /// Appends a commit record event from Git post-commit hooks into `.anvil/events.jsonl`.
     pub fn record_commit_event(
         &self,
@@ -312,116 +323,110 @@ impl IntentStore {
         branch: Option<&str>,
         subject: &str,
     ) -> Result<()> {
-        self.ensure_writable()?;
-        let mut conn = self.connect()?;
-        let tx = Self::begin_immediate(&mut conn)?;
-        let active_id = list_tasks_with_conn(&tx, &ListTasksFilter::default())?
-            .into_iter()
-            .find(|t| t.status == TaskStatus::InProgress || t.branch.as_deref() == branch)
-            .map(|t| t.id);
-        let event = Self::prepare_event(
-            &tx,
-            "commit_recorded",
-            active_id.as_deref(),
-            serde_json::json!({ "sha": sha, "branch": branch, "subject": subject }),
-        )?;
-        tx.commit()?;
-        self.write_event(&event)
+        self.run_tx_with_event("commit_recorded", |tx| {
+            let active_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM tasks
+                     WHERE status = 'in_progress' OR (?1 IS NOT NULL AND branch = ?1)
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    params![branch],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok((
+                active_id,
+                serde_json::json!({ "sha": sha, "branch": branch, "subject": subject }),
+            ))
+        })?;
+        Ok(())
     }
 
     /// Creates a task, writes it to SQLite, and appends an event to `.anvil/events.jsonl`.
     pub fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
-        self.ensure_writable()?;
         if input.title.trim().is_empty() {
             return Err(IntentError::InvalidInput(
                 "task title cannot be empty".to_string(),
             ));
         }
 
-        let mut conn = self.connect()?;
-        let tx = Self::begin_immediate(&mut conn)?;
+        self.run_tx_with_event("task_created", |tx| {
+            let id = match input.id {
+                Some(custom) => {
+                    validate_task_id(&custom)?;
+                    custom
+                }
+                None => format!("ANV-{}", Self::next_counter(tx, "task_seq")?),
+            };
 
-        let id = match input.id {
-            Some(custom) => {
-                validate_task_id(&custom)?;
-                custom
+            let exists: Option<String> = tx
+                .query_row("SELECT id FROM tasks WHERE id = ?1", params![&id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_some() {
+                return Err(IntentError::InvalidInput(format!(
+                    "task already exists with id '{id}'"
+                )));
             }
-            None => format!("ANV-{}", Self::next_counter(&tx, "task_seq")?),
-        };
 
-        let exists: Option<String> = tx
-            .query_row("SELECT id FROM tasks WHERE id = ?1", params![&id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if exists.is_some() {
-            return Err(IntentError::InvalidInput(format!(
-                "task already exists with id '{id}'"
-            )));
-        }
+            let tier = input.tier.unwrap_or_else(|| {
+                suggest_tier(&input.title, &input.description, input.owned_paths.len())
+            });
+            let mode = input.mode.unwrap_or(TaskMode::Implement);
+            let status = TaskStatus::Open;
+            let now = Utc::now();
 
-        let tier = input.tier.unwrap_or_else(|| {
-            suggest_tier(&input.title, &input.description, input.owned_paths.len())
-        });
-        let mode = input.mode.unwrap_or(TaskMode::Implement);
-        let status = TaskStatus::Open;
-        let now = Utc::now();
+            tx.execute(
+                "INSERT INTO tasks (
+                    id, title, description, tier, mode, status,
+                    acceptance_criteria_json, worktree_path, branch, owned_paths_json,
+                    last_verified_sha, last_verify_passed, verify_runs,
+                    findings_opened, findings_resolved, revision, attention,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, NULL, NULL, 0, 0, 0, 1, 'none', ?9, ?10)",
+                params![
+                    &id,
+                    &input.title,
+                    &input.description,
+                    tier.as_str(),
+                    mode.as_str(),
+                    status.as_str(),
+                    serde_json::to_string(&input.acceptance_criteria)?,
+                    serde_json::to_string(&input.owned_paths)?,
+                    now.to_rfc3339(),
+                    now.to_rfc3339(),
+                ],
+            )?;
 
-        tx.execute(
-            "INSERT INTO tasks (
-                id, title, description, tier, mode, status,
-                acceptance_criteria_json, worktree_path, branch, owned_paths_json,
-                last_verified_sha, last_verify_passed, verify_runs,
-                findings_opened, findings_resolved, revision, attention,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, NULL, NULL, 0, 0, 0, 1, 'none', ?9, ?10)",
-            params![
-                &id,
-                &input.title,
-                &input.description,
-                tier.as_str(),
-                mode.as_str(),
-                status.as_str(),
-                serde_json::to_string(&input.acceptance_criteria)?,
-                serde_json::to_string(&input.owned_paths)?,
-                now.to_rfc3339(),
-                now.to_rfc3339(),
-            ],
-        )?;
-
-        let task = Task {
-            id: id.clone(),
-            title: input.title,
-            description: input.description,
-            tier,
-            mode,
-            status,
-            acceptance_criteria: input.acceptance_criteria,
-            worktree_path: None,
-            branch: None,
-            owned_paths: input.owned_paths,
-            last_verified_sha: None,
-            last_verify_passed: None,
-            verify_runs: 0,
-            findings_opened: 0,
-            findings_resolved: 0,
-            revision: 1,
-            claimed_by: None,
-            claim_expires_at: None,
-            attention: AttentionState::None,
-            attention_msg: None,
-            handoff_note: None,
-            closed_sha: None,
-            close_evidence: None,
-            created_at: now,
-            updated_at: now,
-        };
-
-        let event =
-            Self::prepare_event(&tx, "task_created", Some(&id), serde_json::to_value(&task)?)?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(task)
+            let task = Task {
+                id: id.clone(),
+                title: input.title,
+                description: input.description,
+                tier,
+                mode,
+                status,
+                acceptance_criteria: input.acceptance_criteria,
+                worktree_path: None,
+                branch: None,
+                owned_paths: input.owned_paths,
+                last_verified_sha: None,
+                last_verify_passed: None,
+                verify_runs: 0,
+                findings_opened: 0,
+                findings_resolved: 0,
+                revision: 1,
+                claimed_by: None,
+                claim_expires_at: None,
+                attention: AttentionState::None,
+                attention_msg: None,
+                handoff_note: None,
+                closed_sha: None,
+                close_evidence: None,
+                created_at: now,
+                updated_at: now,
+            };
+            Ok((Some(id), task))
+        })
     }
 
     /// Retrieves a single task by ID.
@@ -461,54 +466,44 @@ impl IntentStore {
         event_kind: &str,
         mutate: impl FnOnce(&rusqlite::Transaction<'_>, &mut Task) -> Result<()>,
     ) -> Result<Task> {
-        self.ensure_writable()?;
-        let mut conn = self.connect()?;
-        let tx = Self::begin_immediate(&mut conn)?;
-        let mut task = get_task_with_conn(&tx, id)?;
-        mutate(&tx, &mut task)?;
-        task.revision += 1;
-        task.updated_at = Utc::now();
+        self.run_tx_with_event(event_kind, |tx| {
+            let mut task = get_task_with_conn(tx, id)?;
+            mutate(tx, &mut task)?;
+            task.revision += 1;
+            task.updated_at = Utc::now();
 
-        tx.execute(
-            "UPDATE tasks SET
-                title = ?2, description = ?3, tier = ?4, mode = ?5, status = ?6,
-                acceptance_criteria_json = ?7, worktree_path = ?8, branch = ?9,
-                owned_paths_json = ?10, revision = ?11, claimed_by = ?12,
-                claim_expires_at = ?13, attention = ?14, attention_msg = ?15,
-                handoff_note = ?16, closed_sha = ?17, close_evidence = ?18, updated_at = ?19
-             WHERE id = ?1",
-            params![
-                &task.id,
-                &task.title,
-                &task.description,
-                task.tier.as_str(),
-                task.mode.as_str(),
-                task.status.as_str(),
-                serde_json::to_string(&task.acceptance_criteria)?,
-                &task.worktree_path,
-                &task.branch,
-                serde_json::to_string(&task.owned_paths)?,
-                task.revision,
-                &task.claimed_by,
-                task.claim_expires_at.map(|t| t.to_rfc3339()),
-                task.attention.as_str(),
-                &task.attention_msg,
-                &task.handoff_note,
-                &task.closed_sha,
-                &task.close_evidence,
-                task.updated_at.to_rfc3339(),
-            ],
-        )?;
-
-        let event = Self::prepare_event(
-            &tx,
-            event_kind,
-            Some(&task.id),
-            serde_json::to_value(&task)?,
-        )?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(task)
+            tx.execute(
+                "UPDATE tasks SET
+                    title = ?2, description = ?3, tier = ?4, mode = ?5, status = ?6,
+                    acceptance_criteria_json = ?7, worktree_path = ?8, branch = ?9,
+                    owned_paths_json = ?10, revision = ?11, claimed_by = ?12,
+                    claim_expires_at = ?13, attention = ?14, attention_msg = ?15,
+                    handoff_note = ?16, closed_sha = ?17, close_evidence = ?18, updated_at = ?19
+                 WHERE id = ?1",
+                params![
+                    &task.id,
+                    &task.title,
+                    &task.description,
+                    task.tier.as_str(),
+                    task.mode.as_str(),
+                    task.status.as_str(),
+                    serde_json::to_string(&task.acceptance_criteria)?,
+                    &task.worktree_path,
+                    &task.branch,
+                    serde_json::to_string(&task.owned_paths)?,
+                    task.revision,
+                    &task.claimed_by,
+                    task.claim_expires_at.map(|t| t.to_rfc3339()),
+                    task.attention.as_str(),
+                    &task.attention_msg,
+                    &task.handoff_note,
+                    &task.closed_sha,
+                    &task.close_evidence,
+                    task.updated_at.to_rfc3339(),
+                ],
+            )?;
+            Ok((Some(task.id.clone()), task))
+        })
     }
 
     /// Updates mutable task attributes (enforcing optional `expected_revision`).
@@ -768,83 +763,72 @@ impl IntentStore {
 
     /// Records a verification run in SQLite and `.anvil/events.jsonl`.
     pub fn record_verify_run(&self, input: RecordVerifyRunInput) -> Result<VerifyRunRecord> {
-        self.ensure_writable()?;
-        let mut conn = self.connect()?;
-        let tx = Self::begin_immediate(&mut conn)?;
+        self.run_tx_with_event("verify_recorded", |tx| {
+            if let Some(ref tid) = input.task_id {
+                Self::ensure_task_exists(tx, tid)?;
+            }
 
-        if let Some(ref tid) = input.task_id {
-            Self::ensure_task_exists(&tx, tid)?;
-        }
-
-        let now = Utc::now();
-        tx.execute(
-            "INSERT INTO verify_runs (
-                task_id, head_sha, tree_blake3, clean_stamp,
-                check_ok, clippy_ok, test_ok, anti_tautology_ok,
-                tests_passed, tests_failed, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                &input.task_id,
-                &input.head_sha,
-                &input.tree_blake3,
-                i64::from(input.clean_stamp),
-                i64::from(input.check_ok),
-                i64::from(input.clippy_ok),
-                i64::from(input.test_ok),
-                i64::from(input.anti_tautology_ok),
-                input.tests_passed,
-                input.tests_failed,
-                now.to_rfc3339(),
-            ],
-        )?;
-        let run_id = tx.last_insert_rowid();
-
-        if let Some(ref tid) = input.task_id {
+            let now = Utc::now();
             tx.execute(
-                "UPDATE tasks SET
-                    last_verified_sha = ?2,
-                    last_verify_passed = ?3,
-                    verify_runs = verify_runs + 1,
-                    updated_at = ?4
-                 WHERE id = ?1",
+                "INSERT INTO verify_runs (
+                    task_id, head_sha, tree_blake3, clean_stamp,
+                    check_ok, clippy_ok, test_ok, anti_tautology_ok,
+                    tests_passed, tests_failed, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
-                    tid,
+                    &input.task_id,
                     &input.head_sha,
+                    &input.tree_blake3,
                     i64::from(input.clean_stamp),
-                    now.to_rfc3339()
+                    i64::from(input.check_ok),
+                    i64::from(input.clippy_ok),
+                    i64::from(input.test_ok),
+                    i64::from(input.anti_tautology_ok),
+                    input.tests_passed,
+                    input.tests_failed,
+                    now.to_rfc3339(),
                 ],
             )?;
-        }
+            let run_id = tx.last_insert_rowid();
 
-        let record = VerifyRunRecord {
-            id: run_id,
-            task_id: input.task_id.clone(),
-            head_sha: input.head_sha,
-            tree_blake3: input.tree_blake3,
-            clean_stamp: input.clean_stamp,
-            check_ok: input.check_ok,
-            clippy_ok: input.clippy_ok,
-            test_ok: input.test_ok,
-            anti_tautology_ok: input.anti_tautology_ok,
-            tests_passed: input.tests_passed,
-            tests_failed: input.tests_failed,
-            created_at: now,
-        };
+            if let Some(ref tid) = input.task_id {
+                tx.execute(
+                    "UPDATE tasks SET
+                        last_verified_sha = ?2,
+                        last_verify_passed = ?3,
+                        verify_runs = verify_runs + 1,
+                        updated_at = ?4
+                     WHERE id = ?1",
+                    params![
+                        tid,
+                        &input.head_sha,
+                        i64::from(input.clean_stamp),
+                        now.to_rfc3339()
+                    ],
+                )?;
+            }
 
-        let event = Self::prepare_event(
-            &tx,
-            "verify_recorded",
-            input.task_id.as_deref(),
-            serde_json::to_value(&record)?,
-        )?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(record)
+            let task_id = input.task_id.clone();
+            let record = VerifyRunRecord {
+                id: run_id,
+                task_id: input.task_id,
+                head_sha: input.head_sha,
+                tree_blake3: input.tree_blake3,
+                clean_stamp: input.clean_stamp,
+                check_ok: input.check_ok,
+                clippy_ok: input.clippy_ok,
+                test_ok: input.test_ok,
+                anti_tautology_ok: input.anti_tautology_ok,
+                tests_passed: input.tests_passed,
+                tests_failed: input.tests_failed,
+                created_at: now,
+            };
+            Ok((task_id, record))
+        })
     }
 
     /// Opens an adversarial review finding in the SARIF-lite ledger.
     pub fn open_finding(&self, input: OpenFindingInput) -> Result<Finding> {
-        self.ensure_writable()?;
         if input.file.trim().is_empty() || input.mechanism.trim().is_empty() {
             return Err(IntentError::InvalidInput(
                 "finding file and mechanism cannot be empty".to_string(),
@@ -854,83 +838,74 @@ impl IntentStore {
             .to_string_lossy()
             .replace('\\', "/");
 
-        let mut conn = self.connect()?;
-        let tx = Self::begin_immediate(&mut conn)?;
+        self.run_tx_with_event("finding_opened", |tx| {
+            if let Some(ref tid) = input.task_id {
+                Self::ensure_task_exists(tx, tid)?;
+            }
 
-        if let Some(ref tid) = input.task_id {
-            Self::ensure_task_exists(&tx, tid)?;
-        }
+            let id = format!("F-{}", Self::next_counter(tx, "finding_seq")?);
+            let now = Utc::now();
+            let category = input.category.unwrap_or_default();
+            let confidence = input.confidence.unwrap_or_default();
 
-        let id = format!("F-{}", Self::next_counter(&tx, "finding_seq")?);
-        let now = Utc::now();
-        let category = input.category.unwrap_or_default();
-        let confidence = input.confidence.unwrap_or_default();
-
-        tx.execute(
-            "INSERT INTO findings (
-                id, task_id, severity, category, confidence, file, line, line_end, mechanism,
-                repro_cmd, reviewer_model, hunk_hash, suggested_patch, commit_sha, review_job_id,
-                status, resolved_sha, resolution_note, created_at, resolved_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'open', NULL, NULL, ?16, NULL)",
-            params![
-                &id,
-                &input.task_id,
-                input.severity.as_str(),
-                category.as_str(),
-                confidence.as_str(),
-                &clean_file,
-                input.line.map(i64::from),
-                input.line_end.map(i64::from),
-                &input.mechanism,
-                &input.repro_cmd,
-                &input.reviewer_model,
-                &input.hunk_hash,
-                &input.suggested_patch,
-                &input.commit_sha,
-                &input.review_job_id,
-                now.to_rfc3339(),
-            ],
-        )?;
-
-        if let Some(ref tid) = input.task_id {
             tx.execute(
-                "UPDATE tasks SET findings_opened = findings_opened + 1, updated_at = ?2 WHERE id = ?1",
-                params![tid, now.to_rfc3339()],
+                "INSERT INTO findings (
+                    id, task_id, severity, category, confidence, file, line, line_end, mechanism,
+                    repro_cmd, reviewer_model, hunk_hash, suggested_patch, commit_sha, review_job_id,
+                    status, resolved_sha, resolution_note, created_at, resolved_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'open', NULL, NULL, ?16, NULL)",
+                params![
+                    &id,
+                    &input.task_id,
+                    input.severity.as_str(),
+                    category.as_str(),
+                    confidence.as_str(),
+                    &clean_file,
+                    input.line.map(i64::from),
+                    input.line_end.map(i64::from),
+                    &input.mechanism,
+                    &input.repro_cmd,
+                    &input.reviewer_model,
+                    &input.hunk_hash,
+                    &input.suggested_patch,
+                    &input.commit_sha,
+                    &input.review_job_id,
+                    now.to_rfc3339(),
+                ],
             )?;
-        }
 
-        let finding = Finding {
-            id: id.clone(),
-            task_id: input.task_id.clone(),
-            severity: input.severity,
-            category,
-            confidence,
-            file: clean_file,
-            line: input.line,
-            line_end: input.line_end,
-            mechanism: input.mechanism,
-            repro_cmd: input.repro_cmd,
-            reviewer_model: input.reviewer_model,
-            hunk_hash: input.hunk_hash,
-            suggested_patch: input.suggested_patch,
-            commit_sha: input.commit_sha,
-            review_job_id: input.review_job_id,
-            status: FindingStatus::Open,
-            resolved_sha: None,
-            resolution_note: None,
-            created_at: now,
-            resolved_at: None,
-        };
+            if let Some(ref tid) = input.task_id {
+                tx.execute(
+                    "UPDATE tasks SET findings_opened = findings_opened + 1, updated_at = ?2 WHERE id = ?1",
+                    params![tid, now.to_rfc3339()],
+                )?;
+            }
 
-        let event = Self::prepare_event(
-            &tx,
-            "finding_opened",
-            input.task_id.as_deref(),
-            serde_json::to_value(&finding)?,
-        )?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(finding)
+            let task_id = input.task_id.clone();
+            let finding = Finding {
+                id,
+                task_id: input.task_id,
+                severity: input.severity,
+                category,
+                confidence,
+                file: clean_file,
+                line: input.line,
+                line_end: input.line_end,
+                mechanism: input.mechanism,
+                repro_cmd: input.repro_cmd,
+                reviewer_model: input.reviewer_model,
+                hunk_hash: input.hunk_hash,
+                suggested_patch: input.suggested_patch,
+                commit_sha: input.commit_sha,
+                review_job_id: input.review_job_id,
+                status: FindingStatus::Open,
+                resolved_sha: None,
+                resolution_note: None,
+                created_at: now,
+                resolved_at: None,
+            };
+            Ok((task_id, finding))
+        })
     }
 
     /// Retrieves a single adversarial finding by ID.
@@ -939,11 +914,7 @@ impl IntentStore {
             return Err(IntentError::FindingNotFound(id.to_string()));
         }
         let conn = self.connect()?;
-        let cols = finding_columns(&conn)?;
-        let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
-        conn.query_row(&sql, params![id], row_to_finding)
-            .optional()?
-            .ok_or_else(|| IntentError::FindingNotFound(id.to_string()))
+        get_finding_with_conn(&conn, id)
     }
 
     /// Lists findings optionally filtered by task ID and open-only status.
@@ -952,22 +923,16 @@ impl IntentStore {
             return Ok(Vec::new());
         }
         let conn = self.connect()?;
-        let cols = finding_columns(&conn)?;
-        let sql = format!("SELECT {cols} FROM findings ORDER BY created_at ASC, id ASC");
+        let sql = format!(
+            "SELECT {FINDING_COLS} FROM findings
+             WHERE (?1 IS NULL OR task_id = ?1)
+               AND (?2 = 0 OR status = 'open')
+             ORDER BY created_at ASC, id ASC"
+        );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], row_to_finding)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let f = row?;
-            if task_id.is_some_and(|tid| f.task_id.as_deref() != Some(tid)) {
-                continue;
-            }
-            if open_only && f.status != FindingStatus::Open {
-                continue;
-            }
-            out.push(f);
-        }
-        Ok(out)
+        let rows = stmt.query_map(params![task_id, i64::from(open_only)], row_to_finding)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     /// Updates a finding's line anchor and hunk digest after branch movement or compaction.
@@ -978,37 +943,22 @@ impl IntentStore {
         line_end: Option<u32>,
         hunk_hash: Option<String>,
     ) -> Result<Finding> {
-        self.ensure_writable()?;
-        let mut conn = self.connect()?;
-        let tx = Self::begin_immediate(&mut conn)?;
-        let cols = finding_columns(&tx)?;
-        let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
-        let mut finding = tx
-            .query_row(&sql, params![id], row_to_finding)
-            .optional()?
-            .ok_or_else(|| IntentError::FindingNotFound(id.to_string()))?;
-
-        finding.line = line;
-        finding.line_end = line_end;
-        finding.hunk_hash = hunk_hash;
-        tx.execute(
-            "UPDATE findings SET line = ?2, line_end = ?3, hunk_hash = ?4 WHERE id = ?1",
-            params![
-                &finding.id,
-                finding.line.map(i64::from),
-                finding.line_end.map(i64::from),
-                &finding.hunk_hash,
-            ],
-        )?;
-        let event = Self::prepare_event(
-            &tx,
-            "finding_reanchored",
-            finding.task_id.as_deref(),
-            serde_json::to_value(&finding)?,
-        )?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(finding)
+        self.run_tx_with_event("finding_reanchored", |tx| {
+            let mut finding = get_finding_with_conn(tx, id)?;
+            finding.line = line;
+            finding.line_end = line_end;
+            finding.hunk_hash = hunk_hash;
+            tx.execute(
+                "UPDATE findings SET line = ?2, line_end = ?3, hunk_hash = ?4 WHERE id = ?1",
+                params![
+                    &finding.id,
+                    finding.line.map(i64::from),
+                    finding.line_end.map(i64::from),
+                    &finding.hunk_hash,
+                ],
+            )?;
+            Ok((finding.task_id.clone(), finding))
+        })
     }
 
     /// Resolves (or marks `wont_fix`) an adversarial finding with a resolved commit SHA.
@@ -1019,59 +969,42 @@ impl IntentStore {
         resolved_sha: Option<String>,
         resolution_note: Option<String>,
     ) -> Result<Finding> {
-        self.ensure_writable()?;
         if status == FindingStatus::Open {
             return Err(IntentError::InvalidInput(
                 "resolve_finding requires status 'resolved' or 'wont_fix'".to_string(),
             ));
         }
 
-        let mut conn = self.connect()?;
-        let tx = Self::begin_immediate(&mut conn)?;
+        self.run_tx_with_event("finding_resolved", |tx| {
+            let mut finding = get_finding_with_conn(tx, id)?;
+            let was_open = finding.status == FindingStatus::Open;
+            let now = Utc::now();
+            finding.status = status;
+            finding.resolved_sha = resolved_sha;
+            finding.resolution_note = resolution_note;
+            finding.resolved_at = Some(now);
 
-        let cols = finding_columns(&tx)?;
-        let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
-        let mut finding = tx
-            .query_row(&sql, params![id], row_to_finding)
-            .optional()?
-            .ok_or_else(|| IntentError::FindingNotFound(id.to_string()))?;
-
-        let was_open = finding.status == FindingStatus::Open;
-        let now = Utc::now();
-        finding.status = status;
-        finding.resolved_sha = resolved_sha;
-        finding.resolution_note = resolution_note;
-        finding.resolved_at = Some(now);
-
-        tx.execute(
-            "UPDATE findings SET
-                status = ?2, resolved_sha = ?3, resolution_note = ?4, resolved_at = ?5
-             WHERE id = ?1",
-            params![
-                &finding.id,
-                finding.status.as_str(),
-                &finding.resolved_sha,
-                &finding.resolution_note,
-                now.to_rfc3339(),
-            ],
-        )?;
-
-        if was_open && let Some(ref tid) = finding.task_id {
             tx.execute(
-                "UPDATE tasks SET findings_resolved = findings_resolved + 1, updated_at = ?2 WHERE id = ?1",
-                params![tid, now.to_rfc3339()],
+                "UPDATE findings SET
+                    status = ?2, resolved_sha = ?3, resolution_note = ?4, resolved_at = ?5
+                 WHERE id = ?1",
+                params![
+                    &finding.id,
+                    finding.status.as_str(),
+                    &finding.resolved_sha,
+                    &finding.resolution_note,
+                    now.to_rfc3339(),
+                ],
             )?;
-        }
 
-        let event = Self::prepare_event(
-            &tx,
-            "finding_resolved",
-            finding.task_id.as_deref(),
-            serde_json::to_value(&finding)?,
-        )?;
-        tx.commit()?;
-        self.write_event(&event)?;
-        Ok(finding)
+            if was_open && let Some(ref tid) = finding.task_id {
+                tx.execute(
+                    "UPDATE tasks SET findings_resolved = findings_resolved + 1, updated_at = ?2 WHERE id = ?1",
+                    params![tid, now.to_rfc3339()],
+                )?;
+            }
+            Ok((finding.task_id.clone(), finding))
+        })
     }
 
     /// Computes aggregate and per-task quality metrics for `anvil stats`.
@@ -1140,27 +1073,19 @@ impl IntentStore {
             })
             .collect();
 
-        let (pending_reviews, completed_reviews): (i64, i64) =
-            if table_exists(&conn, "review_jobs")? {
-                conn.query_row(
-                    "SELECT
-                    COALESCE(SUM(CASE WHEN status IN ('pending', 'running') THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
-                 FROM review_jobs",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?
-            } else {
-                (0, 0)
-            };
+        let (pending_reviews, completed_reviews): (i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status IN ('pending', 'running') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
+             FROM review_jobs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
 
-        let active_learnings: i64 = if table_exists(&conn, "learnings")? {
+        let active_learnings: i64 =
             conn.query_row("SELECT COUNT(*) FROM learnings WHERE active = 1", [], |r| {
                 r.get(0)
-            })?
-        } else {
-            0
-        };
+            })?;
 
         Ok(AnvilStats {
             total_tasks,
@@ -1194,151 +1119,80 @@ impl IntentStore {
         }
         Ok(events)
     }
-}
 
-fn task_columns(conn: &Connection) -> Result<&'static str> {
-    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
-    let cols: HashSet<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(if cols.contains("revision") {
-        TASK_COLS
-    } else {
-        LEGACY_TASK_COLS
-    })
-}
-
-fn finding_columns(conn: &Connection) -> Result<&'static str> {
-    let mut stmt = conn.prepare("PRAGMA table_info(findings)")?;
-    let cols: HashSet<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(if cols.contains("line_end") {
-        FINDING_COLS
-    } else {
-        LEGACY_FINDING_COLS
-    })
-}
-
-pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
-    let found: Option<String> = conn
-        .query_row(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            params![table],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(found.is_some())
+    /// Reads up to `limit` most recent events (newest-first) by tailing `.anvil/events.jsonl`.
+    pub fn read_recent_events(&self, limit: usize) -> Result<Vec<IntentEvent>> {
+        if limit == 0 || !self.events_path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut file = File::open(&self.events_path)?;
+        let len = file.metadata()?.len();
+        const TAIL_WINDOW: u64 = 65_536;
+        let offset = len.saturating_sub(TAIL_WINDOW);
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        let mut reader = BufReader::new(file);
+        if offset > 0 {
+            let mut partial = Vec::new();
+            let _ = reader.read_until(b'\n', &mut partial)?;
+        }
+        let mut events = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            if !line.trim().is_empty() {
+                events.push(serde_json::from_str::<IntentEvent>(&line)?);
+            }
+        }
+        if events.len() > limit {
+            events = events.split_off(events.len() - limit);
+        }
+        events.reverse();
+        Ok(events)
+    }
 }
 
 fn migrate_schema(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
-    let existing: HashSet<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<std::result::Result<_, _>>()?;
-    drop(stmt);
-
-    for (col, ddl) in [
-        (
-            "revision",
-            "ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
-        ),
-        ("claimed_by", "ALTER TABLE tasks ADD COLUMN claimed_by TEXT"),
-        (
-            "claim_expires_at",
-            "ALTER TABLE tasks ADD COLUMN claim_expires_at TEXT",
-        ),
-        (
-            "attention",
-            "ALTER TABLE tasks ADD COLUMN attention TEXT NOT NULL DEFAULT 'none'",
-        ),
-        (
-            "attention_msg",
-            "ALTER TABLE tasks ADD COLUMN attention_msg TEXT",
-        ),
-        (
-            "handoff_note",
-            "ALTER TABLE tasks ADD COLUMN handoff_note TEXT",
-        ),
-        ("closed_sha", "ALTER TABLE tasks ADD COLUMN closed_sha TEXT"),
-        (
-            "close_evidence",
-            "ALTER TABLE tasks ADD COLUMN close_evidence TEXT",
-        ),
-    ] {
-        if !existing.contains(col) {
-            conn.execute(ddl, [])?;
-        }
-    }
-
-    let mut fstmt = conn.prepare("PRAGMA table_info(findings)")?;
-    let fcols: HashSet<String> = fstmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<std::result::Result<_, _>>()?;
-    drop(fstmt);
-
-    for (col, ddl) in [
-        (
-            "line_end",
-            "ALTER TABLE findings ADD COLUMN line_end INTEGER",
-        ),
-        (
-            "category",
-            "ALTER TABLE findings ADD COLUMN category TEXT NOT NULL DEFAULT 'bug'",
-        ),
-        (
-            "confidence",
-            "ALTER TABLE findings ADD COLUMN confidence TEXT NOT NULL DEFAULT 'high'",
-        ),
-        (
-            "hunk_hash",
-            "ALTER TABLE findings ADD COLUMN hunk_hash TEXT",
-        ),
-        (
-            "suggested_patch",
-            "ALTER TABLE findings ADD COLUMN suggested_patch TEXT",
-        ),
-        (
-            "commit_sha",
-            "ALTER TABLE findings ADD COLUMN commit_sha TEXT",
-        ),
-        (
-            "review_job_id",
-            "ALTER TABLE findings ADD COLUMN review_job_id TEXT",
-        ),
-    ] {
-        if !fcols.contains(col) {
-            conn.execute(ddl, [])?;
-        }
+    let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver < SCHEMA_VERSION {
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())
 }
 
 fn get_task_with_conn(conn: &Connection, id: &str) -> Result<Task> {
-    let cols = task_columns(conn)?;
-    let sql = format!("SELECT {cols} FROM tasks WHERE id = ?1");
+    let sql = format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_task)
         .optional()?
         .ok_or_else(|| IntentError::TaskNotFound(id.to_string()))
 }
 
+fn get_finding_with_conn(conn: &Connection, id: &str) -> Result<Finding> {
+    let sql = format!("SELECT {FINDING_COLS} FROM findings WHERE id = ?1");
+    conn.query_row(&sql, params![id], row_to_finding)
+        .optional()?
+        .ok_or_else(|| IntentError::FindingNotFound(id.to_string()))
+}
+
 fn list_tasks_with_conn(conn: &Connection, filter: &ListTasksFilter) -> Result<Vec<Task>> {
-    let cols = task_columns(conn)?;
-    let sql = format!("SELECT {cols} FROM tasks ORDER BY created_at DESC, id DESC");
+    let sql = format!(
+        "SELECT {TASK_COLS} FROM tasks
+         WHERE (?1 IS NULL OR status = ?1)
+           AND (?2 IS NULL OR tier = ?2)
+           AND (?3 IS NULL OR mode = ?3)
+         ORDER BY created_at DESC, id DESC"
+    );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], row_to_task)?;
-    let mut tasks = Vec::new();
-    for row in rows {
-        let task = row?;
-        if filter.status.is_some_and(|s| task.status != s)
-            || filter.tier.is_some_and(|t| task.tier != t)
-            || filter.mode.is_some_and(|m| task.mode != m)
-        {
-            continue;
-        }
-        tasks.push(task);
-    }
-    Ok(tasks)
+    let rows = stmt.query_map(
+        params![
+            filter.status.map(|s| s.as_str()),
+            filter.tier.map(|t| t.as_str()),
+            filter.mode.map(|m| m.as_str()),
+        ],
+        row_to_task,
+    )?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
 }
 
 /// Validates that a task ID is a safe single path/slug component.
@@ -1480,21 +1334,31 @@ pub fn write_atomic(target: &Path, contents: &[u8], restricted: bool) -> std::io
     Ok(())
 }
 
+fn from_sql_err<E: std::error::Error + Send + Sync + 'static>(
+    col: usize,
+    err: E,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(err))
+}
+
 pub(crate) fn parse_rfc3339(s: &str) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-        })
+        .map_err(|e| from_sql_err(0, e))
 }
 
 pub(crate) fn parse_enum<T: FromStr>(s: &str) -> rusqlite::Result<T>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
 {
-    s.parse::<T>().map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })
+    s.parse::<T>().map_err(|e| from_sql_err(0, e))
+}
+
+pub(crate) fn parse_json_col<T: serde::de::DeserializeOwned>(
+    col: usize,
+    raw: &str,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(raw).map_err(|e| from_sql_err(col, e))
 }
 
 fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
@@ -1509,12 +1373,8 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let created_str: String = row.get(23)?;
     let updated_str: String = row.get(24)?;
 
-    let acceptance_criteria: Vec<String> = serde_json::from_str(&criteria_json).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
-    })?;
-    let owned_paths: Vec<String> = serde_json::from_str(&owned_json).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
-    })?;
+    let acceptance_criteria: Vec<String> = parse_json_col(6, &criteria_json)?;
+    let owned_paths: Vec<String> = parse_json_col(9, &owned_json)?;
 
     Ok(Task {
         id: row.get(0)?,

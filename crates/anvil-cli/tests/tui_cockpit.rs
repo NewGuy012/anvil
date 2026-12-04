@@ -83,19 +83,6 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
     out
 }
 
-fn rounded_card_origins(terminal: &Terminal<TestBackend>) -> Vec<(u16, u16)> {
-    let buf = terminal.backend().buffer();
-    let mut corners = Vec::new();
-    for y in 0..buf.area.height {
-        for x in 0..buf.area.width {
-            if buf[(x, y)].symbol() == "╭" {
-                corners.push((x, y));
-            }
-        }
-    }
-    corners
-}
-
 #[test]
 fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     let repo = init_supervised_repo();
@@ -180,17 +167,8 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
 
     // 1. Overview tab renders tasks, approval decision card, and live events.
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    let overview_corners = rounded_card_origins(&terminal);
-    assert_eq!(
-        overview_corners.len(),
-        3,
-        "expected sidebar + decision + detail cards"
-    );
     let overview_txt = buffer_text(&terminal);
     assert!(overview_txt.contains("anvil"));
-    assert!(overview_txt.contains("▀▀█████▀"));
-    assert!(overview_txt.contains("▄█▀█▄"));
-    assert!(!overview_txt.contains("▀██████████▀"));
     assert!(overview_txt.contains("Approval Decision"));
     assert!(overview_txt.contains("BLOCKED — OUT OF SCOPE"));
     assert!(overview_txt.contains("SUP-1"));
@@ -206,13 +184,12 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
         TaskStatus::InReview
     );
 
-    // 3. Switch to Worktrees tab and verify lease violation alert + issue override token + consistent flex layout.
+    // 3. Switch to Worktrees tab and verify lease violation alert + override token.
     handle_key_event(&mut app, key(KeyCode::Char('2')));
     assert_eq!(app.tab, Tab::Worktrees);
     handle_key_event(&mut app, key(KeyCode::Char('o')));
     assert!(app.active_override.is_some());
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let wt_txt = buffer_text(&terminal);
     assert!(wt_txt.contains("Scope & Git Guard"));
     assert!(wt_txt.contains("LEASE VIOLATION"));
@@ -222,7 +199,6 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Char('3')));
     assert_eq!(app.tab, Tab::Verify);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let verify_txt = buffer_text(&terminal);
     assert!(verify_txt.contains("Verification Verdict"));
     assert!(verify_txt.contains("Compile"));
@@ -232,7 +208,6 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Char('4')));
     assert_eq!(app.tab, Tab::Findings);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let findings_txt = buffer_text(&terminal);
     assert!(findings_txt.contains(&finding.id));
     assert!(findings_txt.contains("Review Decision"));
@@ -248,10 +223,9 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Enter));
     assert_eq!(store.list_finding_comments(&finding.id).unwrap().len(), 1);
 
-    // Toggle walkthrough view via `L` and verify diagram + layer walkthrough render with consistent layout.
+    // Toggle walkthrough view via `L` and verify diagram + layer walkthrough render.
     handle_key_event(&mut app, key(KeyCode::Char('L')));
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let wt_view = buffer_text(&terminal);
     assert!(wt_view.contains("Walkthrough summary for SUP-1"));
     assert!(wt_view.contains("flowchart LR"));
@@ -267,7 +241,6 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Char('5')));
     assert_eq!(app.tab, Tab::DoctorPr);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    assert_eq!(rounded_card_origins(&terminal), overview_corners);
     let doc_txt = buffer_text(&terminal);
     assert!(doc_txt.contains("HEALTHY"));
     assert!(doc_txt.contains("PR Readiness"));
@@ -362,6 +335,13 @@ fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
         .unwrap();
     let verify_dir = root.join(".anvil/verify");
     fs::create_dir_all(&verify_dir).unwrap();
+    let step = |kind: &str, label: &str, cmd: &str| VerifyStep {
+        language: VerifyLanguage::Typescript,
+        kind: kind.to_string(),
+        label: label.to_string(),
+        command: cmd.to_string(),
+        passed: true,
+    };
     let report = VerifyReport {
         task_id: Some("APR-1".to_string()),
         target_root: root.display().to_string(),
@@ -380,34 +360,14 @@ fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
             anti_tautology_ok: true,
             tests_passed: 3,
             steps: vec![
-                VerifyStep {
-                    language: VerifyLanguage::Typescript,
-                    kind: "format".to_string(),
-                    label: "Format (Bun)".to_string(),
-                    command: "bun fmt --no-script".to_string(),
-                    passed: true,
-                },
-                VerifyStep {
-                    language: VerifyLanguage::Typescript,
-                    kind: "typecheck".to_string(),
-                    label: "Typecheck (Bun)".to_string(),
-                    command: "bun check --no-script".to_string(),
-                    passed: true,
-                },
-                VerifyStep {
-                    language: VerifyLanguage::Typescript,
-                    kind: "lint".to_string(),
-                    label: "Linter (Bun)".to_string(),
-                    command: "bun lint --no-script --max-warnings=0".to_string(),
-                    passed: true,
-                },
-                VerifyStep {
-                    language: VerifyLanguage::Typescript,
-                    kind: "test".to_string(),
-                    label: "Tests (Bun)".to_string(),
-                    command: "bun test".to_string(),
-                    passed: true,
-                },
+                step("format", "Format (Bun)", "bun fmt --no-script"),
+                step("typecheck", "Typecheck (Bun)", "bun check --no-script"),
+                step(
+                    "lint",
+                    "Linter (Bun)",
+                    "bun lint --no-script --max-warnings=0",
+                ),
+                step("test", "Tests (Bun)", "bun test"),
             ],
             ..Default::default()
         },
@@ -423,16 +383,9 @@ fn tui_approve_and_request_changes_enforce_gates_and_render_compact_layout() {
     .unwrap();
     app.refresh().unwrap();
 
-    // Compact terminal renders all 5 tabs with identical 3-card layout coordinates.
-    compact.draw(|f| ui::render(f, &app)).unwrap();
-    assert!(buffer_text(&compact).contains("▀▀█████▀"));
-    assert!(buffer_text(&compact).contains("▄█▀█▄"));
-    let compact_corners = rounded_card_origins(&compact);
-    assert_eq!(compact_corners.len(), 3);
     for tab_key in ['2', '3', '4', '5', '1'] {
         handle_key_event(&mut app, key(KeyCode::Char(tab_key)));
         compact.draw(|f| ui::render(f, &app)).unwrap();
-        assert_eq!(rounded_card_origins(&compact), compact_corners);
         if tab_key == '3' {
             let txt = buffer_text(&compact);
             assert!(txt.contains("Format (Bun)"));

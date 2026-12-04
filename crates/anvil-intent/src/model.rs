@@ -372,15 +372,15 @@ pub struct ListTasksFilter {
 }
 
 define_str_enum! {
-    /// Severity levels for SARIF-lite adversarial review findings.
-    #[derive(Default)]
+    /// Severity levels for SARIF-lite adversarial review findings (ordered Info -> Critical).
+    #[derive(Default, PartialOrd, Ord)]
     pub enum FindingSeverity {
-        Critical => ("critical"),
-        High => ("high"),
+        Info => ("info", "note"),
+        Low => ("low"),
         #[default]
         Medium => ("medium", "med"),
-        Low => ("low"),
-        Info => ("info", "note"),
+        High => ("high"),
+        Critical => ("critical"),
     }
     err: "finding severity"
 }
@@ -403,13 +403,13 @@ define_str_enum! {
 }
 
 define_str_enum! {
-    /// Reviewer confidence score for noise filtering.
-    #[derive(Default)]
+    /// Reviewer confidence score for noise filtering (ordered Low -> High).
+    #[derive(Default, PartialOrd, Ord)]
     pub enum FindingConfidence {
+        Low => ("low"),
+        Medium => ("medium", "med"),
         #[default]
         High => ("high"),
-        Medium => ("medium", "med"),
-        Low => ("low"),
     }
     err: "finding confidence"
 }
@@ -501,7 +501,8 @@ define_str_enum! {
 }
 
 define_str_enum! {
-    /// Overall change risk rating for walkthroughs.
+    /// Overall change risk rating for walkthroughs (ordered Minimal -> Critical).
+    #[derive(PartialOrd, Ord)]
     pub enum RiskLevel {
         Minimal => ("minimal"),
         Low => ("low"),

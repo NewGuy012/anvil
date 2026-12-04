@@ -23,7 +23,7 @@ pub use guard::{
 };
 pub use hooks::{hooks_install, hooks_uninstall};
 pub use worktree::{
-    WorktreeLease, audit_snapshot_against_lease, audit_worktree_leases, check_path_lease,
-    get_lease, leased_write, resolve_task_root, worktree_close, worktree_exec, worktree_list,
+    LeaseMatcher, WorktreeLease, audit_snapshot_against_lease, audit_worktree_leases,
+    check_path_lease, get_lease, resolve_task_root, worktree_close, worktree_exec, worktree_list,
     worktree_open, worktree_prune,
 };

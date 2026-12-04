@@ -127,38 +127,6 @@ fn walkthrough_from_job(job: ReviewJob) -> ReviewWalkthroughSummary {
     }
 }
 
-fn strip_robospeak(text: &str) -> String {
-    const PHRASES: &[&str] = &[
-        "delighted to",
-        "comprehensive solution",
-        "seamlessly",
-        "robustly",
-        "leveraging",
-        "cutting-edge",
-    ];
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut cleaned = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        let matched = PHRASES.iter().find(|p| {
-            lower[i..].starts_with(**p)
-                && (i == 0 || !is_word(bytes[i - 1]))
-                && (i + p.len() == bytes.len() || !is_word(bytes[i + p.len()]))
-        });
-        if let Some(p) = matched {
-            i += p.len();
-        } else if let Some(ch) = text[i..].chars().next() {
-            cleaned.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn build_outcome(
     task: Option<&Task>,
     changed_files: &[String],
@@ -168,13 +136,12 @@ fn build_outcome(
 ) -> String {
     let mut lines = Vec::new();
     if let Some(t) = task {
-        let title = strip_robospeak(&t.title);
         lines.push(format!(
             "- Task `{}` ({}, {}): {}",
-            t.id, t.tier, t.status, title
+            t.id, t.tier, t.status, t.title
         ));
         if !t.description.trim().is_empty() {
-            lines.push(format!("- Scope: {}", strip_robospeak(&t.description)));
+            lines.push(format!("- Scope: {}", t.description));
         }
     } else {
         lines.push("- Branch changes extracted without an explicit task card.".to_string());
@@ -202,15 +169,10 @@ fn build_outcome(
             wt.risk_level.as_deref().unwrap_or("-")
         ));
         if let Some(ref sum) = wt.summary_md {
-            lines.push(format!("- Walkthrough: {}", strip_robospeak(sum)));
+            lines.push(format!("- Walkthrough: {sum}"));
         }
         for wf in &wt.walkthrough_layers {
-            lines.push(format!(
-                "  - [{}] `{}`: {}",
-                wf.layer,
-                wf.path,
-                strip_robospeak(&wf.summary)
-            ));
+            lines.push(format!("  - [{}] `{}`: {}", wf.layer, wf.path, wf.summary));
         }
         if let Some(ref diag) = wt.mermaid_diagram {
             lines.push(format!("\n```mermaid\n{diag}\n```"));
@@ -218,6 +180,25 @@ fn build_outcome(
     }
 
     lines.join("\n")
+}
+
+pub(crate) fn format_verify_steps(verify: &anvil_verify::VerifyReport, backtick: bool) -> String {
+    if verify.checks.steps.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = verify
+        .checks
+        .steps
+        .iter()
+        .map(|s| {
+            if backtick {
+                format!("`{}`={}", s.command, s.passed)
+            } else {
+                format!("{}={}", s.command, s.passed)
+            }
+        })
+        .collect();
+    list.join(", ")
 }
 
 fn build_verification(
@@ -237,16 +218,11 @@ fn build_verification(
         "- HEAD `{}` stamp: `{}` (`clean_stamp={}`)",
         verify.head_sha, stamp_label, verify.clean_stamp
     ));
-    let step_details = if verify.checks.steps.is_empty() {
+    let formatted_steps = format_verify_steps(verify, true);
+    let step_details = if formatted_steps.is_empty() {
         String::new()
     } else {
-        let list: Vec<String> = verify
-            .checks
-            .steps
-            .iter()
-            .map(|s| format!("`{}`={}", s.command, s.passed))
-            .collect();
-        format!(" [{}]", list.join(", "))
+        format!(" [{formatted_steps}]")
     };
     lines.push(format!(
         "- Checks (`{}`): check={}, lint={}, test={} ({} passed, {} failed), anti-tautology={}{step_details}",

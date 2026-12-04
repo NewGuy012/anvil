@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anvil_git::{compute_lines_blake3, resolve_task_root, try_head_sha};
+use anvil_git::{resolve_task_root, try_head_sha};
 use anvil_intent::{
     CompleteReviewJobInput, EnqueueReviewJobInput, Finding, FindingCategory, FindingConfidence,
     FindingSeverity, IntentStore, LearningRule, OpenFindingInput, ReviewJob, ReviewVerdict,
@@ -10,8 +10,9 @@ use anvil_intent::{
 use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{confidence_rank, load_review_config, severity_rank};
+use crate::config::load_review_config;
 use crate::error::{Result, ReviewError};
+use crate::findings::open_finding_in_store;
 
 /// Single finding object emitted by an AI code reviewer.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -39,8 +40,6 @@ pub struct RawFindingOutput {
 /// Structured CodeRabbit-style JSON payload expected from reviewers.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RawReviewOutput {
-    #[serde(default)]
-    pub verdict: Option<String>,
     #[serde(default)]
     pub effort_score: Option<u8>,
     #[serde(default)]
@@ -209,7 +208,7 @@ pub fn ingest_review_output(
         if let Some(ref r_str) = panel.risk_level
             && let Ok(r) = r_str.parse::<RiskLevel>()
         {
-            risk_level = Some(max_risk(risk_level, r));
+            risk_level = Some(risk_level.map_or(r, |prev| prev.max(r)));
         }
         if let Some(sum) = panel.summary_md
             && !sum.trim().is_empty()
@@ -314,8 +313,8 @@ pub fn ingest_review_output(
             continue;
         }
 
-        let below_sev = severity_rank(cand.severity) < severity_rank(config.min_severity);
-        let below_conf = confidence_rank(cand.confidence) < confidence_rank(config.min_confidence);
+        let below_sev = cand.severity < config.min_severity;
+        let below_conf = cand.confidence < config.min_confidence;
         if !exhaustive && (below_sev || below_conf || cand.category == FindingCategory::Nitpick) {
             filtered_to_nitpicks += 1;
             nitpicks.push(format!(
@@ -362,33 +361,31 @@ pub fn ingest_review_output(
 
     let mut opened_findings = Vec::with_capacity(accepted.len());
     for cand in accepted {
-        let hunk_hash = match cand.line {
-            Some(l) if l > 0 => compute_lines_blake3(&target_root, &cand.file, l, cand.line_end)
-                .ok()
-                .flatten(),
-            _ => None,
-        };
         let model_label = if cand.models.is_empty() {
             None
         } else {
             Some(cand.models.into_iter().collect::<Vec<_>>().join("+"))
         };
-        let f = store.open_finding(OpenFindingInput {
-            task_id: task_id.clone(),
-            severity: cand.severity,
-            file: cand.file,
-            line: cand.line,
-            line_end: cand.line_end,
-            category: Some(cand.category),
-            confidence: Some(cand.confidence),
-            mechanism: cand.mechanism,
-            repro_cmd: cand.repro_cmd,
-            reviewer_model: model_label,
-            hunk_hash,
-            suggested_patch: cand.suggested_patch,
-            commit_sha: commit_sha.clone(),
-            review_job_id: Some(job_id.clone()),
-        })?;
+        let f = open_finding_in_store(
+            &store,
+            root,
+            OpenFindingInput {
+                task_id: task_id.clone(),
+                severity: cand.severity,
+                file: cand.file,
+                line: cand.line,
+                line_end: cand.line_end,
+                category: Some(cand.category),
+                confidence: Some(cand.confidence),
+                mechanism: cand.mechanism,
+                repro_cmd: cand.repro_cmd,
+                reviewer_model: model_label,
+                hunk_hash: None,
+                suggested_patch: cand.suggested_patch,
+                commit_sha: commit_sha.clone(),
+                review_job_id: Some(job_id.clone()),
+            },
+        )?;
         opened_findings.push(f);
     }
 
@@ -445,7 +442,7 @@ fn cluster_panel_findings(candidates: Vec<NormalizedCandidate>) -> Vec<Normalize
                 && (ex.category == cand.category
                     || token_jaccard(&ex.mechanism, &cand.mechanism) >= 0.35)
         }) {
-            if severity_rank(cand.severity) > severity_rank(existing.severity) {
+            if cand.severity > existing.severity {
                 existing.severity = cand.severity;
             }
             // Consensus across multiple distinct models promotes confidence to High.
@@ -454,7 +451,7 @@ fn cluster_panel_findings(candidates: Vec<NormalizedCandidate>) -> Vec<Normalize
             }
             if existing.models.len() > 1 {
                 existing.confidence = FindingConfidence::High;
-            } else if confidence_rank(cand.confidence) > confidence_rank(existing.confidence) {
+            } else if cand.confidence > existing.confidence {
                 existing.confidence = cand.confidence;
             }
             if existing.suggested_patch.is_none() {
@@ -529,18 +526,4 @@ fn matching_learning<'a>(
         }
     }
     None
-}
-
-fn max_risk(prev: Option<RiskLevel>, next: RiskLevel) -> RiskLevel {
-    let rank = |r: RiskLevel| match r {
-        RiskLevel::Minimal => 0,
-        RiskLevel::Low => 1,
-        RiskLevel::Medium => 2,
-        RiskLevel::High => 3,
-        RiskLevel::Critical => 4,
-    };
-    match prev {
-        Some(p) if rank(p) >= rank(next) => p,
-        _ => next,
-    }
 }

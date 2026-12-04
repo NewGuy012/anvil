@@ -213,6 +213,21 @@ pub(crate) fn unquote_yaml_scalar(raw: &str) -> std::result::Result<String, Stri
     Ok(raw.split(" #").next().unwrap_or(raw).trim().to_string())
 }
 
+pub(crate) fn parse_yaml_kv_line(raw_line: &str) -> std::result::Result<(&str, &str), String> {
+    let Some((raw_key, raw_val)) = raw_line.split_once(':') else {
+        return Err(format!("expected `key: value`, got `{}`", raw_line.trim()));
+    };
+    let key = raw_key.trim();
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("invalid frontmatter key `{key}`"));
+    }
+    Ok((key, raw_val.trim()))
+}
+
 fn parse_frontmatter_config(fm: &str) -> Result<ReviewConfig> {
     let trimmed = fm.trim();
     if trimmed.is_empty() {
@@ -254,23 +269,8 @@ fn parse_frontmatter_config(fm: &str) -> Result<ReviewConfig> {
             continue;
         }
 
-        let Some((raw_key, raw_val)) = line.split_once(':') else {
-            return Err(ReviewError::InvalidInput(format!(
-                "expected `key: value` in REVIEW.md frontmatter, got `{t}`"
-            )));
-        };
-        let key = raw_key.trim();
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(ReviewError::InvalidInput(format!(
-                "invalid frontmatter key `{key}` in REVIEW.md"
-            )));
-        }
-
-        let val_str = raw_val.trim();
+        let (key, val_str) = parse_yaml_kv_line(line)
+            .map_err(|e| ReviewError::InvalidInput(format!("{e} in REVIEW.md")))?;
         if val_str.is_empty() || val_str.starts_with('#') {
             active_list_key = Some(key.to_string());
             map.insert(key.to_string(), Value::Array(Vec::new()));
@@ -427,23 +427,5 @@ pub fn lens_instructions(lens: &str) -> &'static str {
             "Audit every changed hunk thoroughly and report all supportable non-trivial defects scaled to diff size."
         }
         _ => "Check code quality, invariants, and regressions.",
-    }
-}
-
-pub fn severity_rank(sev: FindingSeverity) -> u8 {
-    match sev {
-        FindingSeverity::Info => 0,
-        FindingSeverity::Low => 1,
-        FindingSeverity::Medium => 2,
-        FindingSeverity::High => 3,
-        FindingSeverity::Critical => 4,
-    }
-}
-
-pub fn confidence_rank(conf: FindingConfidence) -> u8 {
-    match conf {
-        FindingConfidence::Low => 0,
-        FindingConfidence::Medium => 1,
-        FindingConfidence::High => 2,
     }
 }

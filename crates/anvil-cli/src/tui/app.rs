@@ -7,9 +7,8 @@ use anvil_git::{
     resolve_task_root, worktree_close, worktree_list, worktree_open,
 };
 use anvil_intent::{
-    AnvilStats, AttentionState, CreateTaskInput, Finding, FindingComment, FindingStatus,
-    IntentEvent, IntentStore, LearningRule, ListTasksFilter, ReviewJob, Task, TaskMode, TaskStatus,
-    TaskTier, UpdateTaskInput,
+    AttentionState, CreateTaskInput, Finding, FindingComment, FindingStatus, IntentEvent,
+    IntentStore, ListTasksFilter, ReviewJob, Task, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
 };
 use anvil_review::{
     DoctorReport, InitOptions, PrBundle, apply_finding_patch, compact_findings, doctor_check,
@@ -146,14 +145,13 @@ pub struct App {
     pub selected_finding_comments: Vec<FindingComment>,
     pub selected_finding_snippet: Option<LineSnippet>,
     pub review_jobs: Vec<ReviewJob>,
-    pub learnings: Vec<LearningRule>,
 
+    pub needs_init: bool,
     pub repo_git: Option<GitStatusSnapshot>,
     pub active_override: Option<OverrideToken>,
     pub verify_report: Option<VerifyReport>,
     pub doctor_report: Option<DoctorReport>,
     pub pr_preview: Option<PrBundle>,
-    pub stats: Option<AnvilStats>,
     pub recent_events: Vec<IntentEvent>,
 
     // Scrolling & UI feedback
@@ -187,13 +185,12 @@ impl App {
             selected_finding_comments: Vec::new(),
             selected_finding_snippet: None,
             review_jobs: Vec::new(),
-            learnings: Vec::new(),
+            needs_init: false,
             repo_git: None,
             active_override: None,
             verify_report: None,
             doctor_report: None,
             pr_preview: None,
-            stats: None,
             recent_events: Vec::new(),
             detail_scroll: 0,
             banner_message: "Ready · 1-5 switch views · A approve · R request changes · ? help"
@@ -245,19 +242,14 @@ impl App {
     }
 
     fn refresh_inner(&mut self, include_heavy: bool) -> Result<()> {
+        self.needs_init = self.compute_needs_workspace_init();
         let store = IntentStore::open_readonly(&self.workspace_root)?;
         self.tasks = store.list_tasks(ListTasksFilter::default())?;
         if self.selected_task >= self.tasks.len() {
             self.selected_task = self.tasks.len().saturating_sub(1);
         }
 
-        self.stats = store.stats().ok();
-        let mut events = store.read_events().unwrap_or_default();
-        if events.len() > 25 {
-            events = events.split_off(events.len() - 25);
-        }
-        events.reverse();
-        self.recent_events = events;
+        self.recent_events = store.read_recent_events(25).unwrap_or_default();
 
         let leases = worktree_list(&self.workspace_root).unwrap_or_default();
         let mut rows = Vec::with_capacity(leases.len());
@@ -289,7 +281,6 @@ impl App {
             self.selected_finding = self.findings.len().saturating_sub(1);
         }
         self.review_jobs = store.list_review_jobs(None, None).unwrap_or_default();
-        self.learnings = store.list_learnings(true).unwrap_or_default();
         self.refresh_selected_finding_context(&store);
 
         self.repo_git = git_status_snapshot(&self.workspace_root).ok();
@@ -336,24 +327,30 @@ impl App {
         }
     }
 
-    pub fn move_selection_down(&mut self) {
+    pub fn move_selection(&mut self, delta: isize) {
+        let step_index = |idx: &mut usize, len: usize| -> bool {
+            let next = idx.saturating_add_signed(delta);
+            if delta < 0 && *idx > 0 || delta > 0 && next < len {
+                *idx = next;
+                true
+            } else {
+                false
+            }
+        };
         match self.tab {
             Tab::Overview => {
-                if !self.tasks.is_empty() && self.selected_task + 1 < self.tasks.len() {
-                    self.selected_task += 1;
+                if step_index(&mut self.selected_task, self.tasks.len()) {
                     self.detail_scroll = 0;
                     self.refresh_selected_task_context();
                 }
             }
             Tab::Worktrees => {
-                if !self.worktrees.is_empty() && self.selected_worktree + 1 < self.worktrees.len() {
-                    self.selected_worktree += 1;
+                if step_index(&mut self.selected_worktree, self.worktrees.len()) {
                     self.detail_scroll = 0;
                 }
             }
             Tab::Findings => {
-                if !self.findings.is_empty() && self.selected_finding + 1 < self.findings.len() {
-                    self.selected_finding += 1;
+                if step_index(&mut self.selected_finding, self.findings.len()) {
                     self.detail_scroll = 0;
                     if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
                         self.refresh_selected_finding_context(&store);
@@ -361,37 +358,11 @@ impl App {
                 }
             }
             Tab::Verify | Tab::DoctorPr => {
-                self.detail_scroll = self.detail_scroll.saturating_add(2);
-            }
-        }
-    }
-
-    pub fn move_selection_up(&mut self) {
-        match self.tab {
-            Tab::Overview => {
-                if self.selected_task > 0 {
-                    self.selected_task -= 1;
-                    self.detail_scroll = 0;
-                    self.refresh_selected_task_context();
+                if delta >= 0 {
+                    self.detail_scroll = self.detail_scroll.saturating_add(2);
+                } else {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(2);
                 }
-            }
-            Tab::Worktrees => {
-                if self.selected_worktree > 0 {
-                    self.selected_worktree -= 1;
-                    self.detail_scroll = 0;
-                }
-            }
-            Tab::Findings => {
-                if self.selected_finding > 0 {
-                    self.selected_finding -= 1;
-                    self.detail_scroll = 0;
-                    if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
-                        self.refresh_selected_finding_context(&store);
-                    }
-                }
-            }
-            Tab::Verify | Tab::DoctorPr => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(2);
             }
         }
     }
@@ -399,7 +370,28 @@ impl App {
     fn refresh_selected_task_context(&mut self) {
         let tid = self.selected_task_ref().map(|t| t.id.clone());
         self.verify_report = verify_status(&self.workspace_root, tid.as_deref()).ok();
-        self.pr_preview = pr_bundle(&self.workspace_root, tid.as_deref(), None).ok();
+        if self.tab == Tab::DoctorPr {
+            self.pr_preview = pr_bundle(&self.workspace_root, tid.as_deref(), None).ok();
+        }
+    }
+
+    fn run_action<T, E: std::fmt::Display>(
+        &mut self,
+        res: std::result::Result<T, E>,
+        err_prefix: &str,
+        on_ok: impl FnOnce(T) -> String,
+    ) -> bool {
+        match res {
+            Ok(val) => {
+                self.set_info(on_ok(val));
+                let _ = self.refresh();
+                true
+            }
+            Err(e) => {
+                self.set_error(format!("{err_prefix}: {e}"));
+                false
+            }
+        }
     }
 
     pub fn trigger_verify_async(&mut self) {
@@ -443,19 +435,16 @@ impl App {
             TaskStatus::InReview | TaskStatus::Done => TaskStatus::Blocked,
             TaskStatus::Blocked | TaskStatus::Cancelled => TaskStatus::Open,
         };
-        match IntentStore::open(&self.workspace_root).and_then(|s| {
+        let res = IntentStore::open(&self.workspace_root).and_then(|s| {
             s.update_task(UpdateTaskInput {
                 id: task.id.clone(),
                 status: Some(next),
                 ..Default::default()
             })
-        }) {
-            Ok(_) => {
-                self.set_info(format!("Task `{}` status -> {next}", task.id));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Failed updating task status: {e}")),
-        }
+        });
+        self.run_action(res, "Failed updating task status", |_| {
+            format!("Task `{}` status -> {next}", task.id)
+        });
     }
 
     pub fn toggle_selected_task_mode(&mut self) {
@@ -467,19 +456,16 @@ impl App {
             TaskMode::Implement => TaskMode::ReadOnly,
             TaskMode::ReadOnly => TaskMode::Implement,
         };
-        match IntentStore::open(&self.workspace_root).and_then(|s| {
+        let res = IntentStore::open(&self.workspace_root).and_then(|s| {
             s.update_task(UpdateTaskInput {
                 id: task.id.clone(),
                 mode: Some(next),
                 ..Default::default()
             })
-        }) {
-            Ok(_) => {
-                self.set_info(format!("Task `{}` mode -> {next}", task.id));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Failed toggling task mode: {e}")),
-        }
+        });
+        self.run_action(res, "Failed toggling task mode", |_| {
+            format!("Task `{}` mode -> {next}", task.id)
+        });
     }
 
     pub fn open_worktree_for_selected_task(&mut self) {
@@ -487,23 +473,20 @@ impl App {
             self.set_error("Select a task in Overview first.");
             return;
         };
-        match worktree_open(
+        let res = worktree_open(
             &self.workspace_root,
             &task.id,
             None,
             task.owned_paths.clone(),
             None,
-        ) {
-            Ok(lease) => {
-                self.set_info(format!(
-                    "Opened worktree `{}` on branch `{}`",
-                    lease.worktree_path.display(),
-                    lease.branch
-                ));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Cannot open worktree: {e}")),
-        }
+        );
+        self.run_action(res, "Cannot open worktree", |lease| {
+            format!(
+                "Opened worktree `{}` on branch `{}`",
+                lease.worktree_path.display(),
+                lease.branch
+            )
+        });
     }
 
     pub fn prompt_close_selected_worktree(&mut self) {
@@ -524,17 +507,11 @@ impl App {
     }
 
     pub fn confirm_close_worktree(&mut self, task_id: &str) {
-        match worktree_close(&self.workspace_root, task_id, false) {
-            Ok(()) => {
-                self.set_info(format!("Closed worktree for `{task_id}`"));
-                self.modal = ModalState::None;
-                let _ = self.refresh();
-            }
-            Err(e) => {
-                self.modal = ModalState::None;
-                self.set_error(format!("Failed closing worktree `{task_id}`: {e}"));
-            }
-        }
+        let res = worktree_close(&self.workspace_root, task_id, false);
+        self.modal = ModalState::None;
+        self.run_action(res, &format!("Failed closing worktree `{task_id}`"), |()| {
+            format!("Closed worktree for `{task_id}`")
+        });
     }
 
     pub fn resolve_selected_finding(&mut self, status: FindingStatus) {
@@ -542,27 +519,24 @@ impl App {
             self.set_error("No finding selected.");
             return;
         };
-        match finding_resolve(
+        let res = finding_resolve(
             &self.workspace_root,
             &finding.id,
             status,
             None,
             Some("Resolved via anvil ui command center".to_string()),
-        ) {
-            Ok(updated) => {
-                let sha = updated
-                    .resolved_sha
-                    .as_deref()
-                    .map(|s| s.chars().take(7).collect::<String>())
-                    .unwrap_or_else(|| "none".to_string());
-                self.set_info(format!(
-                    "Finding `{}` marked {} (sha: {sha})",
-                    updated.id, updated.status
-                ));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Failed resolving finding: {e}")),
-        }
+        );
+        self.run_action(res, "Failed resolving finding", |updated| {
+            let sha = updated
+                .resolved_sha
+                .as_deref()
+                .map(|s| s.chars().take(7).collect::<String>())
+                .unwrap_or_else(|| "none".to_string());
+            format!(
+                "Finding `{}` marked {} (sha: {sha})",
+                updated.id, updated.status
+            )
+        });
     }
 
     fn refresh_selected_finding_context(&mut self, store: &IntentStore) {
@@ -604,16 +578,13 @@ impl App {
             self.set_error("No finding selected.");
             return;
         };
-        match apply_finding_patch(&self.workspace_root, &finding.id, true) {
-            Ok(updated) => {
-                self.set_info(format!(
-                    "Applied suggested_patch & resolved `{}` at `{}`",
-                    updated.id, updated.file
-                ));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Failed applying patch: {e}")),
-        }
+        let res = apply_finding_patch(&self.workspace_root, &finding.id, true);
+        self.run_action(res, "Failed applying patch", |updated| {
+            format!(
+                "Applied suggested_patch & resolved `{}` at `{}`",
+                updated.id, updated.file
+            )
+        });
     }
 
     pub fn open_comment_modal(&mut self) {
@@ -637,13 +608,11 @@ impl App {
             self.set_error("Comment body cannot be empty.");
             return;
         }
-        match finding_comment(&self.workspace_root, &fid, "operator", &text) {
-            Ok(_) => {
-                self.modal = ModalState::None;
-                self.set_info(format!("Added comment to `{fid}`"));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Failed adding comment: {e}")),
+        let res = finding_comment(&self.workspace_root, &fid, "operator", &text);
+        if self.run_action(res, "Failed adding comment", |_| {
+            format!("Added comment to `{fid}`")
+        }) {
+            self.modal = ModalState::None;
         }
     }
 
@@ -652,43 +621,34 @@ impl App {
             self.set_error("No finding selected.");
             return;
         };
-        match promote_wontfix_to_learning(&self.workspace_root, &finding.id, None, None) {
-            Ok(rule) => {
-                self.set_info(format!(
-                    "Marked `{}` wont_fix & saved learning `{}`",
-                    finding.id, rule.id
-                ));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Failed promoting learning: {e}")),
-        }
+        let res = promote_wontfix_to_learning(&self.workspace_root, &finding.id, None, None);
+        self.run_action(res, "Failed promoting learning", |rule| {
+            format!(
+                "Marked `{}` wont_fix & saved learning `{}`",
+                finding.id, rule.id
+            )
+        });
     }
 
     pub fn compact_open_findings(&mut self) {
         let tid = self.selected_task_ref().map(|t| t.id.clone());
-        match compact_findings(&self.workspace_root, tid.as_deref(), false) {
-            Ok(rep) => {
-                self.set_info(format!(
-                    "Compact: checked={}, resolved={}, reanchored={}, stale={}",
-                    rep.checked, rep.resolved, rep.reanchored, rep.stale_flagged
-                ));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Compact failed: {e}")),
-        }
+        let res = compact_findings(&self.workspace_root, tid.as_deref(), false);
+        self.run_action(res, "Compact failed", |rep| {
+            format!(
+                "Compact: checked={}, resolved={}, reanchored={}, stale={}",
+                rep.checked, rep.resolved, rep.reanchored, rep.stale_flagged
+            )
+        });
     }
 
     pub fn issue_git_override(&mut self) {
-        match issue_override_token(&self.workspace_root, 120) {
-            Ok(tok) => {
-                self.set_info(format!(
-                    "120s override token issued: export ANVIL_GIT_OVERRIDE_TOKEN={}",
-                    tok.token
-                ));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Failed issuing override token: {e}")),
-        }
+        let res = issue_override_token(&self.workspace_root, 120);
+        self.run_action(res, "Failed issuing override token", |tok| {
+            format!(
+                "120s override token issued: export ANVIL_GIT_OVERRIDE_TOKEN={}",
+                tok.token
+            )
+        });
     }
 
     pub fn submit_new_task_form(&mut self) {
@@ -719,7 +679,7 @@ impl App {
             .map(str::to_string)
             .collect();
 
-        match IntentStore::open(&self.workspace_root).and_then(|s| {
+        let res = IntentStore::open(&self.workspace_root).and_then(|s| {
             s.create_task(CreateTaskInput {
                 id: None,
                 title,
@@ -729,19 +689,15 @@ impl App {
                 acceptance_criteria: Vec::new(),
                 owned_paths,
             })
+        });
+        if self.run_action(res, "Failed creating task", |created| {
+            format!(
+                "Created task `{}` ({}, {})",
+                created.id, created.tier, created.mode
+            )
         }) {
-            Ok(created) => {
-                self.modal = ModalState::None;
-                self.selected_task = 0;
-                self.set_info(format!(
-                    "Created task `{}` ({}, {})",
-                    created.id, created.tier, created.mode
-                ));
-                let _ = self.refresh();
-            }
-            Err(e) => {
-                self.set_error(format!("Failed creating task: {e}"));
-            }
+            self.modal = ModalState::None;
+            self.selected_task = 0;
         }
     }
 
@@ -755,18 +711,15 @@ impl App {
             self.set_info(format!("Task `{}` is already approved.", task.id));
             return;
         }
-        match task_close(
+        let res = task_close(
             &self.workspace_root,
             &task.id,
             "Approved via anvil ui",
             false,
-        ) {
-            Ok(updated) => {
-                self.set_info(format!("Approved and closed `{}`.", updated.id));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Cannot approve `{}`: {e}", task.id)),
-        }
+        );
+        self.run_action(res, &format!("Cannot approve `{}`", task.id), |updated| {
+            format!("Approved and closed `{}`.", updated.id)
+        });
     }
 
     /// Opens the request-changes modal for the selected task.
@@ -803,23 +756,22 @@ impl App {
             }
             store.handoff_task(&tid, &text, AttentionState::NeedsAgent, Some(text.clone()))
         });
-        match res {
-            Ok(_) => {
-                self.modal = ModalState::None;
-                self.set_info(format!(
-                    "Requested changes on `{tid}` (handed back to agent)."
-                ));
-                let _ = self.refresh();
-            }
-            Err(e) => self.set_error(format!("Failed requesting changes: {e}")),
+        if self.run_action(res, "Failed requesting changes", |_| {
+            format!("Requested changes on `{tid}` (handed back to agent).")
+        }) {
+            self.modal = ModalState::None;
         }
     }
 
-    /// Returns true when the workspace is missing Anvil onboarding files.
-    pub fn needs_workspace_init(&self) -> bool {
+    fn compute_needs_workspace_init(&self) -> bool {
         !self.workspace_root.join("AGENTS.md").exists()
             || !self.workspace_root.join(".agents/mcp_config.json").exists()
             || !self.workspace_root.join(".agents/rules").is_dir()
+    }
+
+    /// Returns cached status of whether the workspace is missing Anvil onboarding files.
+    pub fn needs_workspace_init(&self) -> bool {
+        self.needs_init
     }
 
     /// Scaffolds `.agents/`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`, installs Git hooks, and refreshes.

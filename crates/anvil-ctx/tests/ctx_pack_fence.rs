@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use anvil_ctx::{
-    PackOptions, ReviewContextOptions, SourceLanguage, build_review_context, ctx_fence, ctx_pack,
-};
+use anvil_ctx::{PackOptions, ReviewContextOptions, build_review_context, ctx_fence, ctx_pack};
 use tempfile::TempDir;
 
 #[test]
@@ -132,11 +130,6 @@ fn review_context_extracts_enclosing_ast_blast_radius_and_neighbor_tests() {
     let ctx = build_review_context(root, &changed, ReviewContextOptions::default())
         .expect("build review context");
 
-    assert_eq!(
-        SourceLanguage::from_path("src/engine.rs"),
-        Some(SourceLanguage::Rust)
-    );
-    assert_eq!(SourceLanguage::from_path("src/app.py"), None);
     assert_eq!(ctx.enclosing_items.len(), 1);
     assert_eq!(ctx.enclosing_items[0].name, "compute_score");
     assert_eq!(ctx.enclosing_items[0].start_line, 1);

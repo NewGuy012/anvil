@@ -210,65 +210,26 @@ fn stats_aggregates_verify_runs_and_findings_per_task() {
 }
 
 #[test]
-fn review_jobs_comments_learnings_and_legacy_migration_work_end_to_end() {
+fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
     use anvil_intent::{
         CompleteReviewJobInput, CreateLearningInput, EnqueueReviewJobInput, FindingCategory,
         FindingConfidence, ReviewJobStatus, ReviewVerdict, RiskLevel, WalkthroughFile,
     };
 
-    // 1. Seed a legacy SQLite DB without the new findings columns or review tables.
-    let legacy_dir = TempDir::new().expect("legacy tempdir");
-    let anvil_dir = legacy_dir.path().join(".anvil");
-    std::fs::create_dir_all(&anvil_dir).unwrap();
-    {
-        let conn = rusqlite::Connection::open(anvil_dir.join("state.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-             CREATE TABLE tasks (
-                id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
-                tier TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
-                acceptance_criteria_json TEXT NOT NULL, worktree_path TEXT, branch TEXT,
-                owned_paths_json TEXT NOT NULL, last_verified_sha TEXT, last_verify_passed INTEGER,
-                verify_runs INTEGER NOT NULL DEFAULT 0, findings_opened INTEGER NOT NULL DEFAULT 0,
-                findings_resolved INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-             );
-             CREATE TABLE verify_runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, head_sha TEXT NOT NULL,
-                tree_blake3 TEXT NOT NULL, clean_stamp INTEGER NOT NULL, check_ok INTEGER NOT NULL,
-                clippy_ok INTEGER NOT NULL, test_ok INTEGER NOT NULL, anti_tautology_ok INTEGER NOT NULL,
-                tests_passed INTEGER NOT NULL, tests_failed INTEGER NOT NULL, created_at TEXT NOT NULL
-             );
-             CREATE TABLE findings (
-                id TEXT PRIMARY KEY, task_id TEXT, severity TEXT NOT NULL, file TEXT NOT NULL,
-                line INTEGER, mechanism TEXT NOT NULL, repro_cmd TEXT, reviewer_model TEXT,
-                status TEXT NOT NULL, resolved_sha TEXT, resolution_note TEXT,
-                created_at TEXT NOT NULL, resolved_at TEXT
-             );
-             INSERT INTO findings VALUES (
-                'F-1', NULL, 'high', 'src/lib.rs', 10, 'Legacy bug', NULL, 'claude',
-                'open', NULL, NULL, '2026-01-01T00:00:00Z', NULL
-             );",
-        )
-        .unwrap();
-    }
-
-    // Read-only store reads legacy DB without failing or creating tables.
-    let ro = IntentStore::open_readonly(legacy_dir.path()).expect("open readonly legacy");
-    let legacy_findings = ro.list_findings(None, true).expect("read legacy findings");
-    assert_eq!(legacy_findings.len(), 1);
-    assert_eq!(legacy_findings[0].category, FindingCategory::Bug);
-    assert_eq!(legacy_findings[0].confidence, FindingConfidence::High);
-    assert!(ro.list_review_jobs(None, None).unwrap().is_empty());
-    assert_eq!(ro.stats().unwrap().pending_reviews, 0);
-
-    // Writable open migrates schema seamlessly.
-    let migrated = IntentStore::open(legacy_dir.path()).expect("migrate legacy store");
-    let after_mig = migrated.get_finding("F-1").expect("get migrated finding");
-    assert_eq!(after_mig.mechanism, "Legacy bug");
-
-    // 2. Full review_jobs, extended findings, comments, and learnings roundtrip.
+    // 1. Fresh DB initializes WAL mode and stamps PRAGMA user_version = 1.
     let dir = TempDir::new().expect("tempdir");
     let store = IntentStore::open(dir.path()).expect("open store");
+    store.quick_check().expect("quick_check clean");
+    {
+        let conn = rusqlite::Connection::open(dir.path().join(".anvil/state.db")).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+    }
+
+    // 2. Full review_jobs, extended findings, comments, and learnings roundtrip.
+    let _ = (FindingCategory::Bug, FindingConfidence::High);
     let task = store
         .create_task(CreateTaskInput {
             id: Some("REV-X".to_string()),

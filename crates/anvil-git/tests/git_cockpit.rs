@@ -4,9 +4,9 @@ use std::process::Command;
 
 use anvil_git::{
     DiffHunk, GitError, GuardDecision, GuardExecOutcome, apply_line_patch, audit_worktree_leases,
-    check_git_command, compute_commit_diff, compute_lines_blake3, compute_merge_base_diff,
-    diff_changed_line_ranges, execute_git_guard, hooks_install, hooks_uninstall,
-    issue_override_token, leased_write, read_lines_slice, worktree_close, worktree_exec,
+    check_git_command, check_path_lease, compute_commit_diff, compute_lines_blake3,
+    compute_merge_base_diff, diff_changed_line_ranges, execute_git_guard, hooks_install,
+    hooks_uninstall, issue_override_token, read_lines_slice, worktree_close, worktree_exec,
     worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{CreateTaskInput, IntentStore, TaskMode, TaskTier};
@@ -83,29 +83,20 @@ fn worktree_enforces_owned_paths_lease_and_audits_unleased_edits() {
     assert_eq!(worktree_list(root).unwrap().len(), 1);
 
     // Allowed write inside lease succeeds.
-    let written = leased_write(
-        root,
-        &task.id,
-        "crates/alpha/src/lib.rs",
-        b"pub fn alpha() -> i32 { 42 }\n",
-    )
-    .expect("leased write inside owned_paths succeeds");
+    let written = check_path_lease(root, &task.id, "crates/alpha/src/lib.rs")
+        .expect("lease check inside owned_paths succeeds");
+    fs::write(&written, b"pub fn alpha() -> i32 { 42 }\n").unwrap();
     assert!(written.exists());
     let audited = audit_worktree_leases(root, &task.id).expect("audit passes for owned path");
     assert_eq!(audited, vec!["crates/alpha/src/lib.rs".to_string()]);
 
     // Writing outside owned_paths fails immediately.
-    let err = leased_write(
-        root,
-        &task.id,
-        "crates/beta/src/lib.rs",
-        b"pub fn beta() -> i32 { 99 }\n",
-    )
-    .expect_err("write outside owned_paths must fail");
+    let err = check_path_lease(root, &task.id, "crates/beta/src/lib.rs")
+        .expect_err("path outside owned_paths must fail");
     assert!(matches!(err, GitError::PathLeaseViolation { .. }));
 
     // Path traversal outside worktree fails immediately.
-    let traversal_err = leased_write(root, &task.id, "../../escape.txt", b"nope")
+    let traversal_err = check_path_lease(root, &task.id, "../../escape.txt")
         .expect_err("traversal outside worktree must fail");
     assert!(matches!(traversal_err, GitError::InvalidPath(_, _)));
 
@@ -118,8 +109,8 @@ fn worktree_enforces_owned_paths_lease_and_audits_unleased_edits() {
             lease.worktree_path.join("crates/alpha/src/link.rs"),
         )
         .unwrap();
-        let sym_err = leased_write(root, &task.id, "crates/alpha/src/link.rs", b"pwned")
-            .expect_err("dangling symlink write must fail");
+        let sym_err = check_path_lease(root, &task.id, "crates/alpha/src/link.rs")
+            .expect_err("dangling symlink path check must fail");
         assert!(matches!(sym_err, GitError::InvalidPath(_, _)));
         assert!(!outside.exists());
     }

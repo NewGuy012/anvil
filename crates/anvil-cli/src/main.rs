@@ -5,9 +5,9 @@ use std::process::ExitCode;
 use anvil_cli::{statusline::render_statusline, tui::run_tui};
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
-    GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease,
-    compute_lines_blake3, execute_git_guard, hooks_install, hooks_uninstall, issue_override_token,
-    resolve_task_root, worktree_close, worktree_exec, worktree_list, worktree_open, worktree_prune,
+    GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease, execute_git_guard,
+    hooks_install, hooks_uninstall, issue_override_token, worktree_close, worktree_exec,
+    worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{
     AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
@@ -256,15 +256,6 @@ enum IntentCmd {
         evidence: String,
         #[arg(long)]
         force: bool,
-    },
-    #[command(hide = true)]
-    RecordCommit {
-        #[arg(long)]
-        sha: String,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long, default_value = "")]
-        subject: String,
     },
 }
 
@@ -622,13 +613,6 @@ fn run() -> Result<ExitCode> {
                 let task = task_close(ws, &id, &evidence, force)?;
                 print_json(&task)?;
             }
-            IntentCmd::RecordCommit {
-                sha,
-                branch,
-                subject,
-            } => {
-                IntentStore::open(ws)?.record_commit_event(&sha, branch.as_deref(), &subject)?;
-            }
         },
         Commands::Worktree { action } => match action {
             WorktreeCmd::Open {
@@ -791,13 +775,6 @@ fn run() -> Result<ExitCode> {
                 patch,
                 model,
             } => {
-                let target_root = resolve_task_root(ws, task.as_deref());
-                let hunk_hash = match line {
-                    Some(l) if l > 0 => compute_lines_blake3(&target_root, &file, l, line_end)
-                        .ok()
-                        .flatten(),
-                    _ => None,
-                };
                 let finding = finding_open(
                     ws,
                     OpenFindingInput {
@@ -811,7 +788,6 @@ fn run() -> Result<ExitCode> {
                         mechanism,
                         repro_cmd: repro,
                         reviewer_model: model,
-                        hunk_hash,
                         suggested_patch: patch,
                         ..Default::default()
                     },

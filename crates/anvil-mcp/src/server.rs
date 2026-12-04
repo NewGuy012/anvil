@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
-use anvil_git::{compute_lines_blake3, resolve_task_root, worktree_close, worktree_open};
+use anvil_git::{worktree_close, worktree_open};
 use anvil_intent::{
     AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
     FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
@@ -377,15 +377,6 @@ impl AnvilMcpServer {
                 .as_deref()
                 .map(str::parse::<FindingConfidence>)
                 .transpose()?;
-            let target_root = resolve_task_root(&root, params.task_id.as_deref());
-            let hunk_hash = match params.line {
-                Some(l) if l > 0 => {
-                    compute_lines_blake3(&target_root, &params.file, l, params.line_end)
-                        .ok()
-                        .flatten()
-                }
-                _ => None,
-            };
             Ok(finding_open(
                 root,
                 OpenFindingInput {
@@ -399,7 +390,7 @@ impl AnvilMcpServer {
                     mechanism: params.mechanism,
                     repro_cmd: params.repro_cmd,
                     reviewer_model: params.reviewer_model,
-                    hunk_hash,
+                    hunk_hash: None,
                     suggested_patch: params.suggested_patch,
                     commit_sha: params.commit_sha,
                     review_job_id: params.review_job_id,

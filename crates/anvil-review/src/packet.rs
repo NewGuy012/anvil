@@ -122,16 +122,11 @@ pub fn build_review_packet(
     }
     let diff_bytes = raw_diff_text.len();
 
-    let steps_note = if verify.checks.steps.is_empty() {
+    let formatted_steps = crate::pr::format_verify_steps(&verify, false);
+    let steps_note = if formatted_steps.is_empty() {
         String::new()
     } else {
-        let parts: Vec<String> = verify
-            .checks
-            .steps
-            .iter()
-            .map(|s| format!("{}={}", s.command, s.passed))
-            .collect();
-        format!(", steps=[{}]", parts.join(", "))
+        format!(", steps=[{formatted_steps}]")
     };
 
     let prompt = assemble_prompt(PromptSections {

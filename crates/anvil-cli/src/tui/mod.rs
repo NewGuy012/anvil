@@ -119,26 +119,31 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
             }
             return;
         }
-        ModalState::FindingComment { body, .. } => {
+        ModalState::FindingComment { .. } | ModalState::RequestChanges { .. } => {
+            let is_comment = matches!(app.modal, ModalState::FindingComment { .. });
             match key.code {
                 KeyCode::Esc => app.modal = ModalState::None,
-                KeyCode::Enter => app.submit_finding_comment(),
-                KeyCode::Backspace => {
-                    body.pop();
+                KeyCode::Enter => {
+                    if is_comment {
+                        app.submit_finding_comment();
+                    } else {
+                        app.submit_request_changes();
+                    }
                 }
-                KeyCode::Char(c) => body.push(c),
-                _ => {}
-            }
-            return;
-        }
-        ModalState::RequestChanges { note, .. } => {
-            match key.code {
-                KeyCode::Esc => app.modal = ModalState::None,
-                KeyCode::Enter => app.submit_request_changes(),
                 KeyCode::Backspace => {
-                    note.pop();
+                    if let ModalState::FindingComment { body: buf, .. }
+                    | ModalState::RequestChanges { note: buf, .. } = &mut app.modal
+                    {
+                        buf.pop();
+                    }
                 }
-                KeyCode::Char(c) => note.push(c),
+                KeyCode::Char(c) => {
+                    if let ModalState::FindingComment { body: buf, .. }
+                    | ModalState::RequestChanges { note: buf, .. } = &mut app.modal
+                    {
+                        buf.push(c);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -156,8 +161,8 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
         KeyCode::Char('5') => switch_tab(app, Tab::DoctorPr),
         KeyCode::Tab => switch_tab(app, app.tab.next()),
         KeyCode::BackTab => switch_tab(app, app.tab.prev()),
-        KeyCode::Char('j') | KeyCode::Down => app.move_selection_down(),
-        KeyCode::Char('k') | KeyCode::Up => app.move_selection_up(),
+        KeyCode::Char('j') | KeyCode::Down => app.move_selection(1),
+        KeyCode::Char('k') | KeyCode::Up => app.move_selection(-1),
         KeyCode::PageDown | KeyCode::Char('J') => {
             app.detail_scroll = app.detail_scroll.saturating_add(5);
         }

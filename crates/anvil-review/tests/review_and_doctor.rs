@@ -318,14 +318,10 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     assert!(bounded_pkt.prompt.contains("\"findings\""));
 
     // extract_json_payload handles preceding mermaid fences and ingest rejects path traversal.
-    let mixed_fence = "```mermaid\nflowchart LR\nA-->B\n```\n```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```";
-    assert_eq!(
-        anvil_review::extract_json_payload(mixed_fence)
-            .unwrap()
-            .verdict
-            .as_deref(),
-        Some("pass")
-    );
+    let mixed_fence = "```mermaid\nflowchart LR\nA-->B\n```\n```json\n{\"risk_level\":\"low\",\"findings\":[]}\n```";
+    let parsed_fence = anvil_review::extract_json_payload(mixed_fence).unwrap();
+    assert_eq!(parsed_fence.risk_level.as_deref(), Some("low"));
+    assert!(parsed_fence.findings.is_empty());
     let traversal_ingest = ingest_review_output(
         root,
         IngestReviewInput {

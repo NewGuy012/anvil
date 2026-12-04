@@ -188,6 +188,58 @@ fn render_decision_card(frame: &mut Frame<'_>, area: Rect, card: DecisionCard) {
     frame.render_widget(Paragraph::new(action_hints_line(&card.actions)), chunks[1]);
 }
 
+fn render_sidebar_list(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: impl Into<String>,
+    items: Vec<ListItem<'_>>,
+    selected: Option<usize>,
+) {
+    let block = card_block(title, BORDER_MUTED);
+    match selected {
+        Some(idx) => {
+            let mut state = ListState::default();
+            state.select(Some(idx));
+            let list = List::new(items)
+                .block(block)
+                .highlight_symbol("▸ ")
+                .highlight_style(Style::default().bg(SURFACE).add_modifier(Modifier::BOLD));
+            frame.render_stateful_widget(list, area, &mut state);
+        }
+        None => frame.render_widget(List::new(items).block(block), area),
+    }
+}
+
+fn render_detail_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: impl Into<String>,
+    lines: Vec<Line<'static>>,
+    scroll: u16,
+) {
+    let detail = Paragraph::new(lines)
+        .block(card_block(title, BORDER_MUTED))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    frame.render_widget(detail, area);
+}
+
+fn render_modal_box(
+    frame: &mut Frame<'_>,
+    pct_x: u16,
+    pct_y: u16,
+    title: &str,
+    border_fg: Color,
+    lines: Vec<Line<'static>>,
+) {
+    let area = centered_rect(pct_x, pct_y, frame.area());
+    frame.render_widget(Clear, area);
+    let modal = Paragraph::new(lines)
+        .block(card_block(title, border_fg))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, area);
+}
+
 fn action_hints_line(hints: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::with_capacity(hints.len() * 3);
     for (idx, (key, label)) in hints.iter().enumerate() {
@@ -286,11 +338,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled(format!("  {branch}@{head}"), Style::default().fg(TEXT_SOFT)),
     ]);
 
-    let dirty_count = app
-        .repo_git
-        .as_ref()
-        .map(|g| g.dirty_paths().len())
-        .unwrap_or(0);
+    let dirty_count = app.repo_git.as_ref().map(|g| g.dirty_count()).unwrap_or(0);
     let git_pill = if dirty_count == 0 {
         Span::styled("clean", Style::default().fg(OK_FG))
     } else {
@@ -547,7 +595,6 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
 fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let layout = split_tab_layout(area);
 
-    // Sidebar: Task Queue
     let items: Vec<ListItem<'_>> = if app.tasks.is_empty() {
         vec![ListItem::new(vec![
             Line::from(Span::styled(
@@ -603,20 +650,17 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .collect()
     };
 
-    let mut state = ListState::default();
-    if !app.tasks.is_empty() {
-        state.select(Some(app.selected_task));
-    }
-    let list = List::new(items)
-        .block(card_block("Tasks", BORDER_MUTED))
-        .highlight_symbol("▸ ")
-        .highlight_style(Style::default().bg(SURFACE).add_modifier(Modifier::BOLD));
-    frame.render_stateful_widget(list, layout.sidebar, &mut state);
+    render_sidebar_list(
+        frame,
+        layout.sidebar,
+        "Tasks",
+        items,
+        (!app.tasks.is_empty()).then_some(app.selected_task),
+    );
 
-    // Top-right: Decision Card
     let card = match app.selected_task_ref() {
         Some(t) => evaluate_task_readiness(app, t),
-        None if app.needs_workspace_init() => DecisionCard {
+        None if app.needs_init => DecisionCard {
             title: "Workspace Onboarding",
             verdict: "REPO NOT INITIALIZED".to_string(),
             tone: VerdictTone::Warn,
@@ -634,19 +678,18 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         },
     };
     render_decision_card(frame, layout.decision, card);
-
-    // Bottom-right: Task Summary & Activity
-    let detail_lines = build_overview_detail_lines(app);
-    let detail = Paragraph::new(detail_lines)
-        .block(card_block("Task Summary & Activity", BORDER_MUTED))
-        .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll, 0));
-    frame.render_widget(detail, layout.detail);
+    render_detail_pane(
+        frame,
+        layout.detail,
+        "Task Summary & Activity",
+        build_overview_detail_lines(app),
+        app.detail_scroll,
+    );
 }
 
 fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     let Some(t) = app.selected_task_ref() else {
-        if app.needs_workspace_init() {
+        if app.needs_init {
             return vec![
                 Line::from(Span::styled(
                     "Workspace is not initialized for Anvil yet.",
@@ -771,7 +814,6 @@ fn human_task_status(status: TaskStatus) -> &'static str {
 fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let layout = split_tab_layout(area);
 
-    // Sidebar: Worktrees list
     let items: Vec<ListItem<'_>> = if app.worktrees.is_empty() {
         vec![ListItem::new(vec![
             Line::from(Span::styled(
@@ -787,11 +829,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
         app.worktrees
             .iter()
             .map(|row| {
-                let dirty_count = row
-                    .status
-                    .as_ref()
-                    .map(|s| s.dirty_paths().len())
-                    .unwrap_or(0);
+                let dirty_count = row.status.as_ref().map(|s| s.dirty_count()).unwrap_or(0);
                 let (dot, dot_fg, status_badge) = if row.lease_violation.is_some() {
                     (
                         "✕",
@@ -832,17 +870,14 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .collect()
     };
 
-    let mut state = ListState::default();
-    if !app.worktrees.is_empty() {
-        state.select(Some(app.selected_worktree));
-    }
-    let list = List::new(items)
-        .block(card_block("Worktrees", BORDER_MUTED))
-        .highlight_symbol("▸ ")
-        .highlight_style(Style::default().bg(SURFACE).add_modifier(Modifier::BOLD));
-    frame.render_stateful_widget(list, layout.sidebar, &mut state);
+    render_sidebar_list(
+        frame,
+        layout.sidebar,
+        "Worktrees",
+        items,
+        (!app.worktrees.is_empty()).then_some(app.selected_worktree),
+    );
 
-    // Top-right: Scope & Git Guard Decision Card
     let card = if let Some(row) = app.selected_worktree_ref() {
         if let Some(ref viol) = row.lease_violation {
             DecisionCard {
@@ -854,11 +889,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 actions: vec![("X", "Close worktree"), ("o", "120s override")],
             }
         } else {
-            let dirty = row
-                .status
-                .as_ref()
-                .map(|s| s.dirty_paths().len())
-                .unwrap_or(0);
+            let dirty = row.status.as_ref().map(|s| s.dirty_count()).unwrap_or(0);
             DecisionCard {
                 title: "Scope & Git Guard",
                 verdict: "SCOPE CLEAN".to_string(),
@@ -882,7 +913,6 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     };
     render_decision_card(frame, layout.decision, card);
 
-    // Bottom-right: Worktree files + Git guard status
     let mut lines = Vec::new();
     if let Some(row) = app.selected_worktree_ref() {
         lines.push(section_heading("Selected Worktree"));
@@ -972,17 +1002,17 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )),
     }
 
-    let detail = Paragraph::new(lines)
-        .block(card_block("Files & Repository Guard", BORDER_MUTED))
-        .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll, 0));
-    frame.render_widget(detail, layout.detail);
+    render_detail_pane(
+        frame,
+        layout.detail,
+        "Files & Repository Guard",
+        lines,
+        app.detail_scroll,
+    );
 }
 
 fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let layout = split_tab_layout(area);
-
-    // Sidebar: Structured Check Suite
     let mut check_items = Vec::new();
     if let Some(ref v) = app.verify_report {
         let state_for = |ok: bool| match v.stamp_status {
@@ -1078,14 +1108,9 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ]));
     }
 
-    let checks_list = List::new(check_items).block(card_block("Checks", BORDER_MUTED));
-    frame.render_widget(checks_list, layout.sidebar);
+    render_sidebar_list(frame, layout.sidebar, "Checks", check_items, None);
+    render_decision_card(frame, layout.decision, build_verify_decision_card(app));
 
-    // Top-right: Verification Verdict
-    let card = build_verify_decision_card(app);
-    render_decision_card(frame, layout.decision, card);
-
-    // Bottom-right: Problems first, then Verified Facts
     let mut right_lines = Vec::new();
     if let Some(ref v) = app.verify_report {
         if !v.checks.lint_violations.is_empty() {
@@ -1143,11 +1168,13 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )));
     }
 
-    let detail = Paragraph::new(right_lines)
-        .block(card_block("Results & Diagnostics", BORDER_MUTED))
-        .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll, 0));
-    frame.render_widget(detail, layout.detail);
+    render_detail_pane(
+        frame,
+        layout.detail,
+        "Results & Diagnostics",
+        right_lines,
+        app.detail_scroll,
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1276,7 +1303,6 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
         return;
     }
 
-    // Sidebar: Review Findings Queue
     let filter_label = if app.findings_open_only {
         "open"
     } else {
@@ -1330,20 +1356,14 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .collect()
     };
 
-    let mut state = ListState::default();
-    if !app.findings.is_empty() {
-        state.select(Some(app.selected_finding));
-    }
-    let list = List::new(items)
-        .block(card_block(
-            format!("Findings ({filter_label})"),
-            BORDER_MUTED,
-        ))
-        .highlight_symbol("▸ ")
-        .highlight_style(Style::default().bg(SURFACE).add_modifier(Modifier::BOLD));
-    frame.render_stateful_widget(list, layout.sidebar, &mut state);
+    render_sidebar_list(
+        frame,
+        layout.sidebar,
+        format!("Findings ({filter_label})"),
+        items,
+        (!app.findings.is_empty()).then_some(app.selected_finding),
+    );
 
-    // Top-right: Finding Decision Card
     let card = if let Some(f) = app.selected_finding_ref() {
         let tone = match f.status {
             FindingStatus::Resolved | FindingStatus::WontFix => VerdictTone::Ready,
@@ -1383,14 +1403,13 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
     };
     render_decision_card(frame, layout.decision, card);
-
-    // Bottom-right: Patch Preview, Source Context, & Discussion
-    let detail_lines = build_finding_detail_lines(app);
-    let detail = Paragraph::new(detail_lines)
-        .block(card_block("Code Context & Discussion", BORDER_MUTED))
-        .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll, 0));
-    frame.render_widget(detail, layout.detail);
+    render_detail_pane(
+        frame,
+        layout.detail,
+        "Code Context & Discussion",
+        build_finding_detail_lines(app),
+        app.detail_scroll,
+    );
 }
 
 fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
@@ -1424,11 +1443,13 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             Style::default().fg(TEXT_MUTED),
         ))));
     }
-    let list = List::new(layer_items).block(card_block(
+    render_sidebar_list(
+        frame,
+        layout.sidebar,
         format!("Walkthrough ({} jobs)", app.review_jobs.len()),
-        BORDER_MUTED,
-    ));
-    frame.render_widget(list, layout.sidebar);
+        layer_items,
+        None,
+    );
 
     let card = if let Some(job) = app.review_jobs.first() {
         let tone = match job.verdict {
@@ -1497,11 +1518,13 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             Style::default().fg(TEXT_MUTED),
         )));
     }
-    let detail = Paragraph::new(lines)
-        .block(card_block("Diagram & Notes", BORDER_MUTED))
-        .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll, 0));
-    frame.render_widget(detail, layout.detail);
+    render_detail_pane(
+        frame,
+        layout.detail,
+        "Diagram & Notes",
+        lines,
+        app.detail_scroll,
+    );
 }
 
 fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
@@ -1618,7 +1641,6 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let open_findings = app.open_findings_count();
     let any_violation = app.worktrees.iter().any(|w| w.lease_violation.is_some());
 
-    // Sidebar: Release Readiness Checklist + Hygiene details
     let hygiene_detail = match &app.doctor_report {
         Some(d) if d.ok => format!("HEALTHY ({} checks passed)", d.checks_passed),
         Some(d) => format!(
@@ -1691,10 +1713,14 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
         health_items.push(ListItem::new(issue_lines));
     }
 
-    let list = List::new(health_items).block(card_block("Readiness & Hygiene", BORDER_MUTED));
-    frame.render_widget(list, layout.sidebar);
+    render_sidebar_list(
+        frame,
+        layout.sidebar,
+        "Readiness & Hygiene",
+        health_items,
+        None,
+    );
 
-    // Top-right: PR Readiness Decision Card
     let mut blockers = Vec::new();
     if !doctor_ok {
         blockers.push("fix repo hygiene errors");
@@ -1739,14 +1765,13 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
     };
     render_decision_card(frame, layout.decision, card);
-
-    // Bottom-right: Styled PR Summary Preview
-    let pr_lines = build_pr_preview_lines(app);
-    let pr_pane = Paragraph::new(pr_lines)
-        .block(card_block("PR Summary Preview", BORDER_MUTED))
-        .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll, 0));
-    frame.render_widget(pr_pane, layout.detail);
+    render_detail_pane(
+        frame,
+        layout.detail,
+        "PR Summary Preview",
+        build_pr_preview_lines(app),
+        app.detail_scroll,
+    );
 }
 
 fn build_pr_preview_lines(app: &App) -> Vec<Line<'static>> {
@@ -1804,7 +1829,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 
     let tab_hints: &[(&str, &str)] = match app.tab {
-        Tab::Overview if app.needs_workspace_init() => &[
+        Tab::Overview if app.needs_init => &[
             ("I", "Init repo"),
             ("n", "New"),
             ("v", "Verify"),
@@ -1853,8 +1878,6 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_help_modal(frame: &mut Frame<'_>) {
-    let area = centered_rect(66, 68, frame.area());
-    frame.render_widget(Clear, area);
     let lines = vec![
         Line::from(Span::styled(
             "Navigation & Decisions",
@@ -1884,29 +1907,26 @@ fn render_help_modal(frame: &mut Frame<'_>) {
         Line::from(""),
         Line::from("  Esc / ? / q      Close modal / Quit"),
     ];
-    let modal = Paragraph::new(lines)
-        .block(card_block("Keyboard Shortcuts (`Esc` to close)", INFO_FG))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(modal, area);
+    render_modal_box(
+        frame,
+        66,
+        68,
+        "Keyboard Shortcuts (`Esc` to close)",
+        INFO_FG,
+        lines,
+    );
 }
 
 fn render_confirm_close_modal(frame: &mut Frame<'_>, task_id: &str) {
-    let area = centered_rect(54, 24, frame.area());
-    frame.render_widget(Clear, area);
     let lines = vec![
         Line::from(format!("Close and prune worktree for `{task_id}`?")),
         Line::from(""),
         action_hints_line(&[("y", "Confirm"), ("n / Esc", "Cancel")]),
     ];
-    let modal = Paragraph::new(lines)
-        .block(card_block("Confirm Close Worktree", WARN_FG))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(modal, area);
+    render_modal_box(frame, 54, 24, "Confirm Close Worktree", WARN_FG, lines);
 }
 
 fn render_new_task_modal(frame: &mut Frame<'_>, form: &super::app::NewTaskForm) {
-    let area = centered_rect(64, 42, frame.area());
-    frame.render_widget(Clear, area);
     let marker = |target: FormField| if form.field == target { "▸ " } else { "  " };
     let lines = vec![
         Line::from(Span::styled(
@@ -1931,15 +1951,10 @@ fn render_new_task_modal(frame: &mut Frame<'_>, form: &super::app::NewTaskForm) 
             form.owned_paths
         )),
     ];
-    let modal = Paragraph::new(lines)
-        .block(card_block("Create New Task", INFO_FG))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(modal, area);
+    render_modal_box(frame, 64, 42, "Create New Task", INFO_FG, lines);
 }
 
 fn render_text_input_modal(frame: &mut Frame<'_>, title: &str, prompt: &str, value: &str) {
-    let area = centered_rect(64, 28, frame.area());
-    frame.render_widget(Clear, area);
     let lines = vec![
         Line::from(Span::styled(
             prompt.to_string(),
@@ -1951,10 +1966,7 @@ fn render_text_input_modal(frame: &mut Frame<'_>, title: &str, prompt: &str, val
             Span::styled(value.to_string(), Style::default().fg(Color::White)),
         ]),
     ];
-    let modal = Paragraph::new(lines)
-        .block(card_block(title.trim(), INFO_FG))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(modal, area);
+    render_modal_box(frame, 64, 28, title.trim(), INFO_FG, lines);
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {

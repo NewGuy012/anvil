@@ -24,16 +24,24 @@ impl GitStatusSnapshot {
     /// Returns the deduplicated list of all non-clean file paths in the working tree/index.
     pub fn dirty_paths(&self) -> Vec<String> {
         let mut set = BTreeSet::new();
-        for p in self
-            .staged
+        for p in self.all_dirty_iter() {
+            set.insert(p.to_string());
+        }
+        set.into_iter().collect()
+    }
+
+    /// Returns the count of unique dirty file paths without allocating String clones.
+    pub fn dirty_count(&self) -> usize {
+        self.all_dirty_iter().collect::<BTreeSet<&str>>().len()
+    }
+
+    fn all_dirty_iter(&self) -> impl Iterator<Item = &str> {
+        self.staged
             .iter()
             .chain(self.modified.iter())
             .chain(self.untracked.iter())
             .chain(self.conflicted.iter())
-        {
-            set.insert(p.clone());
-        }
-        set.into_iter().collect()
+            .map(String::as_str)
     }
 }
 
@@ -312,14 +320,7 @@ pub fn compute_diff(
     }
 
     if include_workdir {
-        let untracked = run_git_raw(repo, &["ls-files", "-z", "--others", "--exclude-standard"])?;
-        if untracked.status.success() {
-            for raw in untracked.stdout.split(|b| *b == 0) {
-                if !raw.is_empty() {
-                    changed.insert(String::from_utf8_lossy(raw).into_owned());
-                }
-            }
-        }
+        changed.extend(git_ls_files(repo, true)?);
     }
 
     let patch_out = run_git_raw(repo, &patch_args)?;

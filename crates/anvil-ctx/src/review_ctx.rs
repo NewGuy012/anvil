@@ -9,25 +9,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::error::{CtxError, Result};
 use crate::fence::{xml_escape_attr, xml_escape_text};
-use crate::packer::{collect_rust_files, extract_file_symbols, safe_rel_path};
-
-/// Supported AST languages for CodeRabbit-style enclosing context extraction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceLanguage {
-    Rust,
-}
-
-impl SourceLanguage {
-    /// Detects a supported AST language from a relative file path.
-    pub fn from_path(rel_path: &str) -> Option<Self> {
-        if rel_path.ends_with(".rs") {
-            Some(Self::Rust)
-        } else {
-            None
-        }
-    }
-}
+use crate::packer::{collect_rust_files, extract_tree_symbols, safe_rel_path};
 
 /// Options controlling AST enclosing & blast-radius extraction for code reviews.
 #[derive(Debug, Clone)]
@@ -51,7 +33,6 @@ impl Default for ReviewContextOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnclosingItem {
     pub file: String,
-    pub language: SourceLanguage,
     pub kind: String,
     pub name: String,
     pub start_line: usize,
@@ -77,98 +58,53 @@ pub struct ReviewContext {
     pub xml: String,
 }
 
-/// Extensible language adapter boundary (Rust now; Python/TypeScript adapters drop in here later).
-trait LanguageAdapter {
-    fn extract_enclosing(
-        &self,
-        rel_path: &str,
-        source: &str,
-        ranges: &[(usize, usize)],
-    ) -> Result<(Vec<EnclosingItem>, Vec<String>, Vec<String>)>;
-    fn extract_symbols(&self, source: &str, include_private: bool) -> Result<Vec<String>>;
-    fn find_callers(&self, source: &str, target_names: &BTreeSet<String>) -> Result<Vec<String>>;
+/// Initializes a configured Rust `tree_sitter::Parser`.
+pub fn new_rust_parser() -> Result<Parser> {
+    let mut parser = Parser::new();
+    let lang = tree_sitter_rust::LANGUAGE;
+    parser
+        .set_language(&lang.into())
+        .map_err(|e| CtxError::TreeSitter(e.to_string()))?;
+    Ok(parser)
 }
 
-struct RustAdapter;
-
-impl RustAdapter {
-    fn new_parser() -> Result<Parser> {
-        let mut parser = Parser::new();
-        let lang = tree_sitter_rust::LANGUAGE;
-        parser
-            .set_language(&lang.into())
-            .map_err(|e| CtxError::TreeSitter(e.to_string()))?;
-        Ok(parser)
-    }
-}
-
-impl LanguageAdapter for RustAdapter {
-    fn extract_enclosing(
-        &self,
-        rel_path: &str,
-        source: &str,
-        ranges: &[(usize, usize)],
-    ) -> Result<(Vec<EnclosingItem>, Vec<String>, Vec<String>)> {
-        let mut parser = Self::new_parser()?;
-        let Some(tree) = parser.parse(source, None) else {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
-        };
-        let bytes = source.as_bytes();
-        let root = tree.root_node();
-
-        let mut items = Vec::new();
-        let mut seen_spans: BTreeSet<(usize, usize)> = BTreeSet::new();
-        let mut modified_names: Vec<String> = Vec::new();
-        let mut referenced: BTreeSet<String> = BTreeSet::new();
-
-        collect_rust_enclosing(
-            root,
-            bytes,
-            rel_path,
-            ranges,
-            &mut seen_spans,
-            &mut items,
-            &mut modified_names,
-            &mut referenced,
-        );
-
-        Ok((items, modified_names, referenced.into_iter().collect()))
-    }
-
-    fn extract_symbols(&self, source: &str, include_private: bool) -> Result<Vec<String>> {
-        let mut parser = Self::new_parser()?;
-        Ok(extract_file_symbols(&mut parser, source, include_private))
-    }
-
-    fn find_callers(&self, source: &str, target_names: &BTreeSet<String>) -> Result<Vec<String>> {
-        if target_names.is_empty() {
-            return Ok(Vec::new());
+/// Depth-first AST traversal helper usable across crates (`anvil-ctx`, `anvil-verify`).
+pub fn visit_ast<'a, R>(
+    root: Node<'a>,
+    mut f: impl FnMut(Node<'a>) -> ControlFlow<R>,
+) -> Option<R> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let ControlFlow::Break(res) = f(node) {
+            return Some(res);
         }
-        let mut parser = Self::new_parser()?;
-        let Some(tree) = parser.parse(source, None) else {
-            return Ok(Vec::new());
-        };
-        let bytes = source.as_bytes();
-        let mut matched = BTreeSet::new();
-
-        visit_ast(tree.root_node(), |node| {
-            if matches!(node.kind(), "identifier" | "type_identifier") {
-                let ident = node.utf8_text(bytes).unwrap_or("");
-                if target_names.contains(ident) {
-                    matched.insert(ident.to_string());
-                }
-            }
-            ControlFlow::<()>::Continue(())
-        });
-
-        Ok(matched.into_iter().collect())
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
     }
+    None
 }
 
-fn adapter_for(lang: SourceLanguage) -> Box<dyn LanguageAdapter> {
-    match lang {
-        SourceLanguage::Rust => Box::new(RustAdapter),
+fn find_callers_in_tree(
+    root: Node<'_>,
+    bytes: &[u8],
+    target_names: &BTreeSet<String>,
+) -> Vec<String> {
+    if target_names.is_empty() {
+        return Vec::new();
     }
+    let mut matched = BTreeSet::new();
+    visit_ast(root, |node| {
+        if matches!(node.kind(), "identifier" | "type_identifier") {
+            let ident = node.utf8_text(bytes).unwrap_or("");
+            if target_names.contains(ident) {
+                matched.insert(ident.to_string());
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    matched.into_iter().collect()
 }
 
 /// Extracts enclosing AST items, cross-file blast radius (callers & callees), and neighbor test paths.
@@ -185,25 +121,37 @@ pub fn build_review_context(
         )));
     }
 
+    let mut parser = new_rust_parser()?;
     let mut enclosing_items = Vec::new();
     let mut modified_names_set: BTreeSet<String> = BTreeSet::new();
     let mut referenced_set: BTreeSet<String> = BTreeSet::new();
 
     for (rel_path, ranges) in changed_ranges {
         let safe_rel = safe_rel_path(root, Path::new(rel_path))?;
-        let Some(lang) = SourceLanguage::from_path(rel_path) else {
+        if !rel_path.ends_with(".rs") {
             continue;
-        };
+        }
         let abs = root.join(&safe_rel);
         if !abs.is_file() {
             continue;
         }
         let source = fs::read_to_string(&abs)?;
-        let adapter = adapter_for(lang);
-        let (items, mod_names, refs) = adapter.extract_enclosing(rel_path, &source, ranges)?;
-        enclosing_items.extend(items);
-        modified_names_set.extend(mod_names);
-        referenced_set.extend(refs);
+        let Some(tree) = parser.parse(&source, None) else {
+            continue;
+        };
+        let mut collector = EnclosingCollector {
+            bytes: source.as_bytes(),
+            rel_path,
+            ranges,
+            seen_spans: BTreeSet::new(),
+            items: Vec::new(),
+            modified_names: Vec::new(),
+            referenced: BTreeSet::new(),
+        };
+        collector.visit_dir_children(tree.root_node());
+        enclosing_items.extend(collector.items);
+        modified_names_set.extend(collector.modified_names);
+        referenced_set.extend(collector.referenced);
     }
 
     let referenced_symbols: Vec<String> = referenced_set.iter().cloned().collect();
@@ -235,10 +183,16 @@ pub fn build_review_context(
                 || rel_path.starts_with("tests/")
                 || rel_path.ends_with("_test.rs");
 
-            let adapter = adapter_for(SourceLanguage::Rust);
+            if is_test_file && !opts.include_neighbor_tests {
+                continue;
+            }
+            let Some(tree) = parser.parse(&source, None) else {
+                continue;
+            };
+            let root_node = tree.root_node();
             let callers =
                 if opts.include_blast_radius || (opts.include_neighbor_tests && is_test_file) {
-                    adapter.find_callers(&source, &modified_names_set)?
+                    find_callers_in_tree(root_node, source.as_bytes(), &modified_names_set)
                 } else {
                     Vec::new()
                 };
@@ -255,7 +209,7 @@ pub fn build_review_context(
                 continue;
             }
 
-            let symbols = adapter.extract_symbols(&source, false)?;
+            let symbols = extract_tree_symbols(root_node, &source, false);
             let callee_hit = !symbols.is_empty()
                 && referenced_set
                     .iter()
@@ -360,94 +314,77 @@ fn render_review_xml(
     xml
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_rust_enclosing(
-    parent: Node<'_>,
-    bytes: &[u8],
-    rel_path: &str,
-    ranges: &[(usize, usize)],
-    seen_spans: &mut BTreeSet<(usize, usize)>,
-    out: &mut Vec<EnclosingItem>,
-    modified_names: &mut Vec<String>,
-    referenced: &mut BTreeSet<String>,
-) {
-    let mut cursor = parent.walk();
-    for node in parent.children(&mut cursor) {
-        let kind = node.kind();
-        let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + 1;
-        let overlaps = ranges.is_empty()
-            || ranges
-                .iter()
-                .any(|(s, e)| start_line <= *e && end_line >= *s);
-        if !overlaps {
-            continue;
-        }
+struct EnclosingCollector<'a> {
+    bytes: &'a [u8],
+    rel_path: &'a str,
+    ranges: &'a [(usize, usize)],
+    seen_spans: BTreeSet<(usize, usize)>,
+    items: Vec<EnclosingItem>,
+    modified_names: Vec<String>,
+    referenced: BTreeSet<String>,
+}
 
-        match kind {
-            "function_item" | "struct_item" | "enum_item" | "union_item" | "trait_item"
-            | "type_item" => {
-                if seen_spans.insert((start_line, end_line)) {
-                    let name = item_name(node, bytes);
-                    if !name.is_empty() && name != "<anonymous>" {
-                        modified_names.push(name.clone());
+impl EnclosingCollector<'_> {
+    fn visit_dir_children(&mut self, parent: Node<'_>) {
+        let mut cursor = parent.walk();
+        for node in parent.children(&mut cursor) {
+            let kind = node.kind();
+            let start_line = node.start_position().row + 1;
+            let end_line = node.end_position().row + 1;
+            let overlaps = self.ranges.is_empty()
+                || self
+                    .ranges
+                    .iter()
+                    .any(|(s, e)| start_line <= *e && end_line >= *s);
+            if !overlaps {
+                continue;
+            }
+
+            match kind {
+                "function_item" | "struct_item" | "enum_item" | "union_item" | "trait_item"
+                | "type_item" => {
+                    if self.seen_spans.insert((start_line, end_line)) {
+                        let name = item_name(node, self.bytes);
+                        if !name.is_empty() && name != "<anonymous>" {
+                            self.modified_names.push(name.clone());
+                        }
+                        collect_identifiers(node, self.bytes, &mut self.referenced);
+                        self.items.push(EnclosingItem {
+                            file: self.rel_path.to_string(),
+                            kind: kind.to_string(),
+                            name,
+                            start_line,
+                            end_line,
+                            source: node.utf8_text(self.bytes).unwrap_or("").to_string(),
+                        });
                     }
-                    collect_identifiers(node, bytes, referenced);
-                    out.push(EnclosingItem {
-                        file: rel_path.to_string(),
-                        language: SourceLanguage::Rust,
-                        kind: kind.to_string(),
-                        name,
-                        start_line,
-                        end_line,
-                        source: node.utf8_text(bytes).unwrap_or("").to_string(),
-                    });
                 }
+                "impl_item" => {
+                    let before = self.items.len();
+                    if let Some(body) = node.child_by_field_name("body") {
+                        self.visit_dir_children(body);
+                    }
+                    if self.items.len() == before && self.seen_spans.insert((start_line, end_line))
+                    {
+                        let name = item_name(node, self.bytes);
+                        collect_identifiers(node, self.bytes, &mut self.referenced);
+                        self.items.push(EnclosingItem {
+                            file: self.rel_path.to_string(),
+                            kind: "impl_item".to_string(),
+                            name,
+                            start_line,
+                            end_line,
+                            source: node.utf8_text(self.bytes).unwrap_or("").to_string(),
+                        });
+                    }
+                }
+                "mod_item" => {
+                    if let Some(body) = node.child_by_field_name("body") {
+                        self.visit_dir_children(body);
+                    }
+                }
+                _ => {}
             }
-            "impl_item" => {
-                // Prefer extracting matching inner methods; fall back to whole impl header/block if non-method lines changed.
-                let before = out.len();
-                if let Some(body) = node.child_by_field_name("body") {
-                    collect_rust_enclosing(
-                        body,
-                        bytes,
-                        rel_path,
-                        ranges,
-                        seen_spans,
-                        out,
-                        modified_names,
-                        referenced,
-                    );
-                }
-                if out.len() == before && seen_spans.insert((start_line, end_line)) {
-                    let name = item_name(node, bytes);
-                    collect_identifiers(node, bytes, referenced);
-                    out.push(EnclosingItem {
-                        file: rel_path.to_string(),
-                        language: SourceLanguage::Rust,
-                        kind: "impl_item".to_string(),
-                        name,
-                        start_line,
-                        end_line,
-                        source: node.utf8_text(bytes).unwrap_or("").to_string(),
-                    });
-                }
-            }
-            "mod_item" => {
-                if let Some(body) = node.child_by_field_name("body") {
-                    collect_rust_enclosing(
-                        body,
-                        bytes,
-                        rel_path,
-                        ranges,
-                        seen_spans,
-                        out,
-                        modified_names,
-                        referenced,
-                    );
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -534,18 +471,4 @@ fn contains_ident_token(haystack: &str, ident: &str) -> bool {
         start = right;
     }
     false
-}
-
-fn visit_ast<'a, R>(root: Node<'a>, mut f: impl FnMut(Node<'a>) -> ControlFlow<R>) -> Option<R> {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if let ControlFlow::Break(res) = f(node) {
-            return Some(res);
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    None
 }

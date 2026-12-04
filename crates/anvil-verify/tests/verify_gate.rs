@@ -39,10 +39,20 @@ fn init_cargo_git_project() -> TempDir {
         "[package]\nname = \"dummy_crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
-    // Deliberately compact formatting so `cargo fmt` proves automatic formatting runs before hashing.
+    // Deliberately compact formatting so `cargo fmt` / `rustfmt` proves automatic formatting runs before hashing.
     fs::write(
         root.join("src/lib.rs"),
-        "pub fn calculate_sum(a:i32,b:i32)->i32{a+b}\n",
+        "pub mod owned;\npub mod unowned;\npub fn calculate_sum(a:i32,b:i32)->i32{a+b}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/owned.rs"),
+        "pub fn owned_fn(x:i32)->i32{x+1}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/unowned.rs"),
+        "pub fn unowned_fn(y:i32)->i32{y+2}\n",
     )
     .unwrap();
     fs::write(
@@ -60,6 +70,37 @@ fn init_cargo_git_project() -> TempDir {
 fn verify_emits_head_stamp_and_invalidates_on_subsequent_edit() {
     let dir = init_cargo_git_project();
     let root = dir.path();
+
+    // Scoped worktree verify only formats owned_paths (`src/owned.rs`) while leaving `src/unowned.rs` untouched.
+    let store = IntentStore::open(root).expect("open store");
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("RS-1".to_string()),
+            title: "Rust lease fmt".to_string(),
+            owned_paths: vec!["src/owned.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    let lease = worktree_open(root, &task.id, None, task.owned_paths.clone(), None).unwrap();
+    let wt_report = verify_run(
+        root,
+        VerifyOptions {
+            task_id: Some("RS-1".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("verify leased rust worktree");
+    assert!(wt_report.clean_stamp, "blocker={:?}", wt_report.blocker);
+    assert!(
+        fs::read_to_string(lease.worktree_path.join("src/owned.rs"))
+            .unwrap()
+            .contains("x: i32")
+    );
+    assert!(
+        fs::read_to_string(lease.worktree_path.join("src/unowned.rs"))
+            .unwrap()
+            .contains("y:i32")
+    );
 
     let report = verify_run(root, VerifyOptions::default()).expect("verify clean crate");
     assert!(
@@ -526,93 +567,5 @@ sys.exit(0)
             .any(|d| d.contains("invalid-return-type")),
         "expected ty diagnostic, got {:?}",
         ty_fail.checks.diagnostics
-    );
-}
-
-#[test]
-fn verify_rust_respects_lease_formatting_for_unowned_files() {
-    let dir = TempDir::new().expect("create tempdir");
-    let root = dir.path();
-
-    run_git(root, &["init", "-b", "main"]);
-    run_git(root, &["config", "user.name", "Anvil Verifier"]);
-    run_git(root, &["config", "user.email", "verify@example.com"]);
-
-    fs::create_dir_all(root.join("crates/owned")).unwrap();
-    fs::write(root.join(".gitignore"), "/target/\n.anvil/\n").unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"lease_fmt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("crates/owned/lib_a.rs"),
-        "pub fn a(x:i32)->i32{x+1}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("crates/owned/lib_b.rs"),
-        "pub fn b(y:i32)->i32{y+2}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("crates/owned/mod.rs"),
-        "pub mod lib_a;\npub mod lib_b;\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("crates/lib.rs"),
-        "#[path = \"owned/mod.rs\"]\npub mod owned;\n",
-    )
-    .unwrap();
-    // Point Cargo [lib] path at crates/lib.rs so neither file is named `src/`.
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"lease_fmt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"crates/lib.rs\"\n",
-    )
-    .unwrap();
-
-    run_git(root, &["add", "."]);
-    run_git(root, &["commit", "-m", "initial lease fmt crate"]);
-
-    let store = IntentStore::open(root).expect("open store");
-    let task = store
-        .create_task(CreateTaskInput {
-            id: Some("RS-1".to_string()),
-            title: "Rust lease fmt".to_string(),
-            description: "Format only leased Rust paths".to_string(),
-            tier: None,
-            mode: None,
-            acceptance_criteria: vec![],
-            owned_paths: vec!["crates/owned/lib_a.rs".to_string()],
-        })
-        .expect("create task");
-    let lease = worktree_open(root, &task.id, None, task.owned_paths.clone(), None)
-        .expect("open rust worktree");
-    let wt = &lease.worktree_path;
-
-    let report = verify_run(
-        root,
-        VerifyOptions {
-            task_id: Some("RS-1".to_string()),
-            ..Default::default()
-        },
-    )
-    .expect("verify leased rust worktree");
-    assert!(
-        report.clean_stamp,
-        "expected clean stamp, blocker={:?}",
-        report.blocker
-    );
-
-    assert!(
-        fs::read_to_string(wt.join("crates/owned/lib_a.rs"))
-            .unwrap()
-            .contains("x: i32")
-    );
-    assert!(
-        fs::read_to_string(wt.join("crates/owned/lib_b.rs"))
-            .unwrap()
-            .contains("y:i32")
     );
 }

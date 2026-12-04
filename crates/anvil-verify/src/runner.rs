@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 
-use anvil_git::{check_path_lease, current_head_sha, get_lease, git_ls_files, resolve_task_root};
+use anvil_git::{current_head_sha, get_lease, git_ls_files, resolve_task_root};
 use anvil_intent::{IntentStore, RecordVerifyRunInput, validate_task_id, write_atomic};
 use chrono::Utc;
 
@@ -78,47 +78,58 @@ fn is_lockfile(rel: &str) -> bool {
 
 /// Computes a deterministic `blake3` digest over `HEAD` and all non-ignored source files in `target_root`.
 pub fn compute_tree_blake3(target_root: &Path, head_sha: &str) -> Result<String> {
-    compute_filtered_blake3(target_root, head_sha, false)
+    let (_, tree) = compute_repo_blake3s(target_root, head_sha, true)?;
+    Ok(tree.unwrap_or_default())
 }
 
-fn compute_filtered_blake3(
+fn hash_entry(hasher: &mut blake3::Hasher, rel: &str, payload: &[u8]) {
+    hasher.update(rel.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(payload);
+    hasher.update(b"\0");
+}
+
+fn compute_repo_blake3s(
     target_root: &Path,
     head_sha: &str,
-    ignore_lockfiles: bool,
-) -> Result<String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(head_sha.as_bytes());
-    hasher.update(b"\0");
+    include_tree: bool,
+) -> Result<(String, Option<String>)> {
+    let mut source_hasher = blake3::Hasher::new();
+    source_hasher.update(head_sha.as_bytes());
+    source_hasher.update(b"\0");
+    let mut tree_hasher = include_tree.then(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(head_sha.as_bytes());
+        h.update(b"\0");
+        h
+    });
 
     for rel in git_ls_files(target_root, false)? {
         if has_ignored_dir(&rel) {
             continue;
         }
-        if ignore_lockfiles && is_lockfile(&rel) {
-            continue;
-        }
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
         let full = target_root.join(&rel);
-        match fs::symlink_metadata(&full) {
+        let payload = match fs::symlink_metadata(&full) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                hasher.update(b"<symlink>");
-                hasher.update(fs::read_link(&full)?.to_string_lossy().as_bytes());
+                let mut buf = b"<symlink>".to_vec();
+                buf.extend_from_slice(fs::read_link(&full)?.to_string_lossy().as_bytes());
+                buf
             }
-            Ok(meta) if meta.is_file() => {
-                hasher.update(&fs::read(&full)?);
-            }
-            Ok(_) => {
-                hasher.update(b"<nonfile>");
-            }
-            Err(_) => {
-                hasher.update(b"<deleted>");
-            }
+            Ok(meta) if meta.is_file() => fs::read(&full)?,
+            Ok(_) => b"<nonfile>".to_vec(),
+            Err(_) => b"<deleted>".to_vec(),
+        };
+        if !is_lockfile(&rel) {
+            hash_entry(&mut source_hasher, &rel, &payload);
         }
-        hasher.update(b"\0");
+        if let Some(ref mut th) = tree_hasher {
+            hash_entry(th, &rel, &payload);
+        }
     }
 
-    Ok(hasher.finalize().to_hex().to_string())
+    let source = source_hasher.finalize().to_hex().to_string();
+    let tree = tree_hasher.map(|h| h.finalize().to_hex().to_string());
+    Ok((source, tree))
 }
 
 /// Detects active verification languages in `target_root`, or parses an explicit `--lang` selector.
@@ -226,7 +237,7 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         &mut state,
     )?;
 
-    let source_before = compute_filtered_blake3(&target_root, &head_sha, true)?;
+    let (source_before, _) = compute_repo_blake3s(&target_root, &head_sha, false)?;
 
     let scope_label = if let Some(pkg) = opts.package.as_deref() {
         format!("package:{pkg}")
@@ -261,9 +272,9 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
     let test_ok = step_group_ok(&state.steps, "test");
     let anti_tautology_ok = state.lint_violations.is_empty();
 
-    // Re-check source digest after run to guarantee no mid-run source mutation invalidates the stamp.
-    let source_after = compute_filtered_blake3(&target_root, &head_sha, true)?;
-    let tree_after = compute_tree_blake3(&target_root, &head_sha)?;
+    // Single post-run walk feeds both lockfile-free source digest and full workspace tree digest.
+    let (source_after, tree_after_opt) = compute_repo_blake3s(&target_root, &head_sha, true)?;
+    let tree_after = tree_after_opt.unwrap_or_default();
     let mid_run_mutated = source_before != source_after;
 
     let checks_passed = format_ok && check_ok && clippy_ok && test_ok && anti_tautology_ok;
@@ -431,6 +442,42 @@ fn run_chunked_tool(
     Ok((all_ok, all_diags))
 }
 
+struct FmtSpec<'a> {
+    language: VerifyLanguage,
+    label: &'a str,
+    program: &'a str,
+    prefix_args: &'a [&'a str],
+    base_cmd: &'a str,
+    empty_cmd: &'a str,
+}
+
+fn record_chunked_fmt_step(
+    target_root: &Path,
+    state: &mut RunState,
+    spec: &FmtSpec<'_>,
+    files: &[String],
+) -> Result<()> {
+    let (passed, diags, command) = if files.is_empty() {
+        (true, Vec::new(), spec.empty_cmd.to_string())
+    } else {
+        let (ok, d) = run_chunked_tool(target_root, spec.program, spec.prefix_args, files)?;
+        (ok, d, spec.base_cmd.to_string())
+    };
+    let fact = format!("{command} passed: {passed}");
+    state.record_step(
+        VerifyStep {
+            language: spec.language,
+            kind: "format".to_string(),
+            label: spec.label.to_string(),
+            command,
+            passed,
+        },
+        diags,
+        fact,
+    );
+    Ok(())
+}
+
 fn run_auto_format(
     workspace_root: &Path,
     target_root: &Path,
@@ -446,11 +493,13 @@ fn run_auto_format(
         return Ok(());
     }
 
-    let leased_tid = task_id.filter(|tid| {
-        get_lease(workspace_root, tid)
-            .map(|l| !l.owned_paths.is_empty())
-            .unwrap_or(false)
-    });
+    let lease = task_id
+        .and_then(|tid| get_lease(workspace_root, tid).ok())
+        .filter(|l| !l.owned_paths.is_empty());
+    let lease_matcher = lease
+        .as_ref()
+        .map(anvil_git::WorktreeLease::compile_matcher)
+        .transpose()?;
 
     let mut rs_files = Vec::new();
     let mut py_files = Vec::new();
@@ -459,8 +508,8 @@ fn run_auto_format(
         if has_ignored_dir(&rel) {
             continue;
         }
-        if let Some(tid) = leased_tid
-            && check_path_lease(workspace_root, tid, &rel).is_err()
+        if let Some(ref matcher) = lease_matcher
+            && matcher.check_path(&rel).is_err()
         {
             continue;
         }
@@ -474,19 +523,22 @@ fn run_auto_format(
     }
 
     if needs_rs {
-        let (fmt_ok, fmt_diags, cmd_label) = if leased_tid.is_some() {
-            if rs_files.is_empty() {
-                (
-                    true,
-                    Vec::new(),
-                    "rustfmt (no leased Rust files)".to_string(),
-                )
-            } else {
-                let edition = detect_rust_edition(target_root);
-                let (ok, diags) =
-                    run_chunked_tool(target_root, "rustfmt", &["--edition", edition], &rs_files)?;
-                (ok, diags, format!("rustfmt --edition {edition}"))
-            }
+        if lease_matcher.is_some() {
+            let edition = detect_rust_edition(target_root);
+            let base_cmd = format!("rustfmt --edition {edition}");
+            record_chunked_fmt_step(
+                target_root,
+                state,
+                &FmtSpec {
+                    language: VerifyLanguage::Rust,
+                    label: "Format (Rust)",
+                    program: "rustfmt",
+                    prefix_args: &["--edition", edition],
+                    base_cmd: &base_cmd,
+                    empty_cmd: "rustfmt (no leased Rust files)",
+                },
+                &rs_files,
+            )?;
         } else {
             let mut fmt_args = vec!["fmt".to_string()];
             if let Some(pkg) = package {
@@ -494,73 +546,52 @@ fn run_auto_format(
             } else {
                 fmt_args.push("--all".to_string());
             }
-            let (ok, _, diags) = run_tool_capture(target_root, "cargo", &fmt_args, true)?;
-            (ok, diags, format!("cargo {}", fmt_args.join(" ")))
-        };
-        let fact = format!("{cmd_label} passed: {fmt_ok}");
-        state.record_step(
-            VerifyStep {
-                language: VerifyLanguage::Rust,
-                kind: "format".to_string(),
-                label: "Format (Rust)".to_string(),
-                command: cmd_label,
-                passed: fmt_ok,
-            },
-            fmt_diags,
-            fact,
-        );
+            let (fmt_ok, _, fmt_diags) = run_tool_capture(target_root, "cargo", &fmt_args, true)?;
+            let cmd_label = format!("cargo {}", fmt_args.join(" "));
+            state.record_step(
+                VerifyStep {
+                    language: VerifyLanguage::Rust,
+                    kind: "format".to_string(),
+                    label: "Format (Rust)".to_string(),
+                    command: cmd_label.clone(),
+                    passed: fmt_ok,
+                },
+                fmt_diags,
+                format!("{cmd_label} passed: {fmt_ok}"),
+            );
+        }
     }
 
     if needs_py {
-        let (fmt_ok, fmt_diags, cmd_label) = if py_files.is_empty() {
-            (
-                true,
-                Vec::new(),
-                "uv run ruff format (no Python files)".to_string(),
-            )
-        } else {
-            let (ok, diags) =
-                run_chunked_tool(target_root, "uv", &["run", "ruff", "format"], &py_files)?;
-            (ok, diags, "uv run ruff format".to_string())
-        };
-        let fact = format!("{cmd_label} passed: {fmt_ok}");
-        state.record_step(
-            VerifyStep {
+        record_chunked_fmt_step(
+            target_root,
+            state,
+            &FmtSpec {
                 language: VerifyLanguage::Python,
-                kind: "format".to_string(),
-                label: "Format (Ruff)".to_string(),
-                command: cmd_label,
-                passed: fmt_ok,
+                label: "Format (Ruff)",
+                program: "uv",
+                prefix_args: &["run", "ruff", "format"],
+                base_cmd: "uv run ruff format",
+                empty_cmd: "uv run ruff format (no Python files)",
             },
-            fmt_diags,
-            fact,
-        );
+            &py_files,
+        )?;
     }
 
     if needs_ts {
-        let (fmt_ok, fmt_diags, cmd_label) = if ts_files.is_empty() {
-            (
-                true,
-                Vec::new(),
-                "bun fmt --no-script (no JS/TS files)".to_string(),
-            )
-        } else {
-            let (ok, diags) =
-                run_chunked_tool(target_root, "bun", &["fmt", "--no-script"], &ts_files)?;
-            (ok, diags, "bun fmt --no-script".to_string())
-        };
-        let fact = format!("{cmd_label} passed: {fmt_ok}");
-        state.record_step(
-            VerifyStep {
+        record_chunked_fmt_step(
+            target_root,
+            state,
+            &FmtSpec {
                 language: VerifyLanguage::Typescript,
-                kind: "format".to_string(),
-                label: "Format (Bun)".to_string(),
-                command: cmd_label,
-                passed: fmt_ok,
+                label: "Format (Bun)",
+                program: "bun",
+                prefix_args: &["fmt", "--no-script"],
+                base_cmd: "bun fmt --no-script",
+                empty_cmd: "bun fmt --no-script (no JS/TS files)",
             },
-            fmt_diags,
-            fact,
-        );
+            &ts_files,
+        )?;
     }
 
     Ok(())
@@ -663,11 +694,12 @@ fn run_rust_checks(
 }
 
 fn run_python_checks(target_root: &Path, state: &mut RunState) -> Result<()> {
-    let ty_args: Vec<String> = ["run", "ty", "check", "--output-format", "concise"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let (ty_ok, _, ty_diag) = run_tool_capture(target_root, "uv", &ty_args, true)?;
+    let (ty_ok, _, ty_diag) = run_tool_capture(
+        target_root,
+        "uv",
+        &["run", "ty", "check", "--output-format", "concise"],
+        true,
+    )?;
     state.record_step(
         VerifyStep {
             language: VerifyLanguage::Python,
@@ -680,11 +712,12 @@ fn run_python_checks(target_root: &Path, state: &mut RunState) -> Result<()> {
         format!("uv run ty check passed: {ty_ok}"),
     );
 
-    let ruff_args: Vec<String> = ["run", "ruff", "check", "--output-format", "concise"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let (ruff_ok, _, ruff_diag) = run_tool_capture(target_root, "uv", &ruff_args, true)?;
+    let (ruff_ok, _, ruff_diag) = run_tool_capture(
+        target_root,
+        "uv",
+        &["run", "ruff", "check", "--output-format", "concise"],
+        true,
+    )?;
     state.record_step(
         VerifyStep {
             language: VerifyLanguage::Python,
@@ -697,17 +730,17 @@ fn run_python_checks(target_root: &Path, state: &mut RunState) -> Result<()> {
         format!("uv run ruff check passed: {ruff_ok}"),
     );
 
-    let pytest_args: Vec<String> = ["run", "pytest"].into_iter().map(str::to_string).collect();
     let (mut test_ok, mut test_output, mut test_diag) =
-        run_tool_capture(target_root, "uv", &pytest_args, true)?;
+        run_tool_capture(target_root, "uv", &["run", "pytest"], true)?;
     let mut test_cmd = "uv run pytest";
 
     if !test_ok && is_missing_pytest(&test_output) && !pyproject_declares_pytest(target_root) {
-        let unittest_args: Vec<String> = ["run", "python", "-m", "unittest", "discover", "-v"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let res = run_tool_capture(target_root, "uv", &unittest_args, true)?;
+        let res = run_tool_capture(
+            target_root,
+            "uv",
+            &["run", "python", "-m", "unittest", "discover", "-v"],
+            true,
+        )?;
         test_ok = res.0;
         test_output = res.1;
         test_diag = res.2;
@@ -735,11 +768,12 @@ fn run_python_checks(target_root: &Path, state: &mut RunState) -> Result<()> {
 }
 
 fn run_typescript_checks(target_root: &Path, state: &mut RunState) -> Result<()> {
-    let check_args: Vec<String> = ["check", "--no-script", "--no-pretty"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let (check_ok, _, check_diag) = run_tool_capture(target_root, "bun", &check_args, true)?;
+    let (check_ok, _, check_diag) = run_tool_capture(
+        target_root,
+        "bun",
+        &["check", "--no-script", "--no-pretty"],
+        true,
+    )?;
     state.record_step(
         VerifyStep {
             language: VerifyLanguage::Typescript,
@@ -752,11 +786,12 @@ fn run_typescript_checks(target_root: &Path, state: &mut RunState) -> Result<()>
         format!("bun check passed: {check_ok}"),
     );
 
-    let lint_args: Vec<String> = ["lint", "--no-script", "--max-warnings=0"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let (lint_ok, _, lint_diag) = run_tool_capture(target_root, "bun", &lint_args, true)?;
+    let (lint_ok, _, lint_diag) = run_tool_capture(
+        target_root,
+        "bun",
+        &["lint", "--no-script", "--max-warnings=0"],
+        true,
+    )?;
     state.record_step(
         VerifyStep {
             language: VerifyLanguage::Typescript,
@@ -769,8 +804,7 @@ fn run_typescript_checks(target_root: &Path, state: &mut RunState) -> Result<()>
         format!("bun lint --max-warnings=0 passed: {lint_ok}"),
     );
 
-    let test_args: Vec<String> = vec!["test".to_string()];
-    let (test_ok, test_output, test_diag) = run_tool_capture(target_root, "bun", &test_args, true)?;
+    let (test_ok, test_output, test_diag) = run_tool_capture(target_root, "bun", &["test"], true)?;
     let parsed = parse_bun_test_output(&test_output);
     let (passed, failed, ignored) = (parsed.0, parsed.1, parsed.2);
     state.record_tests(parsed);
@@ -950,12 +984,12 @@ fn is_executable_file(path: &Path) -> bool {
 fn run_tool_capture(
     cwd: &Path,
     program: &str,
-    args: &[String],
+    args: &[impl AsRef<str>],
     diags_from_combined: bool,
 ) -> Result<(bool, String, Vec<String>)> {
     let (bin, augmented_path) = resolve_program_and_path(program);
     let mut cmd = Command::new(&bin);
-    cmd.args(args)
+    cmd.args(args.iter().map(AsRef::as_ref))
         .env("CARGO_TERM_COLOR", "never")
         .env("NO_COLOR", "1")
         .current_dir(cwd);
@@ -1310,98 +1344,80 @@ fn first_failed_step<'a>(checks: &'a CheckSummary, kind: &str) -> Option<&'a Ver
     checks.steps.iter().find(|s| s.kind == kind && !s.passed)
 }
 
+fn step_blocker_meta(
+    kind: &str,
+    lang: VerifyLanguage,
+) -> (&'static str, &'static str, &'static str) {
+    match (kind, lang) {
+        ("format", VerifyLanguage::Python) => (
+            "python_format_failed",
+            "uv run ruff format exited non-zero",
+            "Fix Python syntax/formatting errors and re-run `anvil verify`.",
+        ),
+        ("format", VerifyLanguage::Typescript) => (
+            "typescript_format_failed",
+            "bun fmt exited non-zero",
+            "Fix TypeScript/JavaScript syntax/formatting errors and re-run `anvil verify`.",
+        ),
+        ("format", VerifyLanguage::Rust) => (
+            "rust_format_failed",
+            "cargo fmt exited non-zero",
+            "Fix Rust formatting errors and re-run `anvil verify`.",
+        ),
+        ("typecheck", VerifyLanguage::Python) => (
+            "python_typecheck_failed",
+            "uv run ty check exited non-zero",
+            "Fix Python type errors reported by `ty` and re-run `anvil verify`.",
+        ),
+        ("typecheck", VerifyLanguage::Typescript) => (
+            "typescript_typecheck_failed",
+            "bun check exited non-zero",
+            "Fix TypeScript type errors reported by `bun check` and re-run `anvil verify`.",
+        ),
+        ("typecheck", VerifyLanguage::Rust) => (
+            "cargo_check_failed",
+            "cargo check exited non-zero",
+            "Fix compilation errors and re-run `anvil verify`.",
+        ),
+        ("lint", VerifyLanguage::Python) => (
+            "python_lint_failed",
+            "uv run ruff check exited non-zero",
+            "Fix Ruff lint errors and re-run `anvil verify`.",
+        ),
+        ("lint", VerifyLanguage::Typescript) => (
+            "typescript_lint_failed",
+            "bun lint exited non-zero",
+            "Fix `bun lint` errors/warnings and re-run `anvil verify`.",
+        ),
+        ("lint", VerifyLanguage::Rust) => (
+            "cargo_clippy_failed",
+            "cargo clippy -- -D warnings exited non-zero",
+            "Resolve all clippy warnings and re-run `anvil verify`.",
+        ),
+        ("test", VerifyLanguage::Python) => (
+            "python_test_failed",
+            "Python tests exited non-zero",
+            "Fix failing implementation or test assertions and re-run `anvil verify`.",
+        ),
+        ("test", VerifyLanguage::Typescript) => (
+            "typescript_test_failed",
+            "bun test exited non-zero",
+            "Fix failing implementation or test assertions and re-run `anvil verify`.",
+        ),
+        _ => (
+            "cargo_test_failed",
+            "cargo test exited non-zero",
+            "Fix failing implementation or test assertions and re-run `anvil verify`.",
+        ),
+    }
+}
+
 fn build_blocker(checks: &CheckSummary, mid_run_mutated: bool) -> Blocker {
     if mid_run_mutated {
         return Blocker {
             condition: "workspace_mutated_during_verification".to_string(),
             evidence: "File digest changed while verification commands were running.".to_string(),
             action_needed: "Wait for edits to stop and re-run `anvil verify`.".to_string(),
-        };
-    }
-    if let Some(failed_fmt) = first_failed_step(checks, "format") {
-        let (condition, fallback_ev, action) = match failed_fmt.language {
-            VerifyLanguage::Python => (
-                "python_format_failed",
-                "uv run ruff format exited non-zero",
-                "Fix Python syntax/formatting errors and re-run `anvil verify`.",
-            ),
-            VerifyLanguage::Typescript => (
-                "typescript_format_failed",
-                "bun fmt exited non-zero",
-                "Fix TypeScript/JavaScript syntax/formatting errors and re-run `anvil verify`.",
-            ),
-            VerifyLanguage::Rust => (
-                "rust_format_failed",
-                "cargo fmt exited non-zero",
-                "Fix Rust formatting errors and re-run `anvil verify`.",
-            ),
-        };
-        return Blocker {
-            condition: condition.to_string(),
-            evidence: checks
-                .diagnostics
-                .first()
-                .cloned()
-                .unwrap_or_else(|| fallback_ev.to_string()),
-            action_needed: action.to_string(),
-        };
-    }
-    if !checks.check_ok {
-        let failed = first_failed_step(checks, "typecheck");
-        let (condition, fallback_ev, action) = match failed.map(|s| s.language) {
-            Some(VerifyLanguage::Python) => (
-                "python_typecheck_failed",
-                "uv run ty check exited non-zero",
-                "Fix Python type errors reported by `ty` and re-run `anvil verify`.",
-            ),
-            Some(VerifyLanguage::Typescript) => (
-                "typescript_typecheck_failed",
-                "bun check exited non-zero",
-                "Fix TypeScript type errors reported by `bun check` and re-run `anvil verify`.",
-            ),
-            _ => (
-                "cargo_check_failed",
-                "cargo check exited non-zero",
-                "Fix compilation errors and re-run `anvil verify`.",
-            ),
-        };
-        return Blocker {
-            condition: condition.to_string(),
-            evidence: checks
-                .diagnostics
-                .first()
-                .cloned()
-                .unwrap_or_else(|| fallback_ev.to_string()),
-            action_needed: action.to_string(),
-        };
-    }
-    if !checks.clippy_ok {
-        let failed = first_failed_step(checks, "lint");
-        let (condition, fallback_ev, action) = match failed.map(|s| s.language) {
-            Some(VerifyLanguage::Python) => (
-                "python_lint_failed",
-                "uv run ruff check exited non-zero",
-                "Fix Ruff lint errors and re-run `anvil verify`.",
-            ),
-            Some(VerifyLanguage::Typescript) => (
-                "typescript_lint_failed",
-                "bun lint exited non-zero",
-                "Fix `bun lint` errors/warnings and re-run `anvil verify`.",
-            ),
-            _ => (
-                "cargo_clippy_failed",
-                "cargo clippy -- -D warnings exited non-zero",
-                "Resolve all clippy warnings and re-run `anvil verify`.",
-            ),
-        };
-        return Blocker {
-            condition: condition.to_string(),
-            evidence: checks
-                .diagnostics
-                .first()
-                .cloned()
-                .unwrap_or_else(|| fallback_ev.to_string()),
-            action_needed: action.to_string(),
         };
     }
     if !checks.anti_tautology_ok {
@@ -1413,27 +1429,35 @@ fn build_blocker(checks: &CheckSummary, mid_run_mutated: bool) -> Blocker {
         return Blocker {
             condition: "anti_tautology_lint_failed".to_string(),
             evidence: first,
-            action_needed: "Replace source-reading, assertionless, or self-mocking tests with real behavioral tests.".to_string(),
+            action_needed:
+                "Replace source-reading, assertionless, or self-mocking tests with real behavioral tests."
+                    .to_string(),
         };
     }
-    let failed_test_step = first_failed_step(checks, "test");
-    let (condition, fallback_ev) = match failed_test_step.map(|s| s.language) {
-        Some(VerifyLanguage::Python) => ("python_test_failed", "Python tests exited non-zero"),
-        Some(VerifyLanguage::Typescript) => ("typescript_test_failed", "bun test exited non-zero"),
-        _ => ("cargo_test_failed", "cargo test exited non-zero"),
+
+    let failed_kind = if first_failed_step(checks, "format").is_some() {
+        "format"
+    } else if !checks.check_ok {
+        "typecheck"
+    } else if !checks.clippy_ok {
+        "lint"
+    } else {
+        "test"
+    };
+    let lang = first_failed_step(checks, failed_kind).map_or(VerifyLanguage::Rust, |s| s.language);
+    let (condition, fallback_ev, action) = step_blocker_meta(failed_kind, lang);
+    let evidence = if failed_kind == "test" && !checks.failing_tests.is_empty() {
+        format!("Failing test(s): {}", checks.failing_tests.join(", "))
+    } else {
+        checks
+            .diagnostics
+            .first()
+            .cloned()
+            .unwrap_or_else(|| fallback_ev.to_string())
     };
     Blocker {
         condition: condition.to_string(),
-        evidence: if !checks.failing_tests.is_empty() {
-            format!("Failing test(s): {}", checks.failing_tests.join(", "))
-        } else {
-            checks
-                .diagnostics
-                .first()
-                .cloned()
-                .unwrap_or_else(|| fallback_ev.to_string())
-        },
-        action_needed: "Fix failing implementation or test assertions and re-run `anvil verify`."
-            .to_string(),
+        evidence,
+        action_needed: action.to_string(),
     }
 }

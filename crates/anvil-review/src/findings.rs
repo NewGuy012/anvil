@@ -1,14 +1,31 @@
 use std::path::Path;
 
-use anvil_git::{resolve_task_root, try_head_sha};
+use anvil_git::{compute_lines_blake3, resolve_task_root, try_head_sha};
 use anvil_intent::{Finding, FindingStatus, IntentError, IntentStore, OpenFindingInput, Task};
 use anvil_verify::{StampStatus, verify_status};
 
 use crate::error::{Result, ReviewError};
 
-/// Opens a new SARIF-lite adversarial finding in `.anvil/state.db` + `.anvil/events.jsonl`.
+/// Opens a new SARIF-lite adversarial finding in `.anvil/state.db`, auto-computing `hunk_hash` when omitted.
 pub fn finding_open(workspace_root: impl AsRef<Path>, input: OpenFindingInput) -> Result<Finding> {
-    let store = IntentStore::open(workspace_root)?;
+    let root = workspace_root.as_ref();
+    let store = IntentStore::open(root)?;
+    open_finding_in_store(&store, root, input)
+}
+
+pub(crate) fn open_finding_in_store(
+    store: &IntentStore,
+    workspace_root: &Path,
+    mut input: OpenFindingInput,
+) -> Result<Finding> {
+    if input.hunk_hash.is_none()
+        && let Some(l) = input.line.filter(|&l| l > 0)
+    {
+        let target_root = resolve_task_root(workspace_root, input.task_id.as_deref());
+        input.hunk_hash = compute_lines_blake3(&target_root, &input.file, l, input.line_end)
+            .ok()
+            .flatten();
+    }
     Ok(store.open_finding(input)?)
 }
 

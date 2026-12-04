@@ -7,7 +7,7 @@
 **Guardrails, isolated workspaces, and a live supervision UI for AI coding agents.**
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-E44D26?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![MCP](https://img.shields.io/badge/MCP-rmcp-0EA5E9?style=flat-square)](https://modelcontextprotocol.io/)
+[![MCP](https://img.shields.io/badge/MCP-JSON--RPC%202.0-0EA5E9?style=flat-square)](https://modelcontextprotocol.io/)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20%2B%20JSONL-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![License](https://img.shields.io/badge/License-BSD--3--Clause-64748B?style=flat-square)](LICENSE)
 
@@ -42,7 +42,7 @@ Relying on prompt instructions alone when letting AI agents edit a repository le
 
 ## Quickstart
 
-1. **Install `anvil` onto `$PATH`:**
+1. **Install `anvil` onto `$PATH`** (omit `--no-default-features` for the TUI, or pass it for a slim headless CLI/MCP binary):
 
    ```bash
    cargo install --path crates/anvil-cli
@@ -97,12 +97,12 @@ Safe local guardrails work out of the box—nothing calls an external LLM or blo
 **On by default**
 - **Interactive TUI (`anvil`):** Bare `anvil` launches the dashboard (pass any subcommand for CLI mode).
 - **Auto-format on verify:** `anvil verify` (and **`v`** in the TUI) formats before running checks, scoped to `owned_paths` when leased.
-- **Commit hooks & review queue:** `anvil init` installs `pre-commit` (lease audit) and `post-commit` (logs commits and queues `pending` metadata with no LLM call); skip with `--no-hooks` or disable queueing in [`REVIEW.md`](REVIEW.md).
-- **Task-tier review & MCP:** `standard`/`arch` tasks run agent code review (`quick` skips it); `anvil` MCP starts enabled in [`.agents/mcp_config.json`](.agents/mcp_config.json).
+- **Commit hooks & activity log:** `anvil init` installs `pre-commit` (lease audit) and `post-commit` (records commits in `.anvil/events.jsonl`; commit review queueing is off by default); skip with `--no-hooks`.
+- **Headless CLI & MCP:** `anvil` MCP starts enabled in [`.agents/mcp_config.json`](.agents/mcp_config.json) over synchronous stdio JSON-RPC 2.0.
 
 **Opt-in (off by default)**
+- **Automatic code review:** Off by default (`auto_enqueue_on_commit: false` and `auto_run_worker: false`); trigger reviews manually via `/code-review`, `anvil review run`, or `anvil review pack` + `ingest`, or opt into commit queueing in [`REVIEW.md`](REVIEW.md) and `.anvil/worker.json`.
 - **`pre-push` verification gate:** Pass `anvil init --pre-push` (or `anvil hooks install --pre-push`) to block pushes until `HEAD` is verified clean.
-- **Background AI review worker:** Off (`auto_run_worker: false`, `panel_agents: []`) until you configure untracked `.anvil/worker.json` (or `~/.config/anvil/worker.json`) or run `anvil review run`.
 - **Restricted MCP & shell Git guard:** `anvil-reviewer` and `anvil-readonly` start disabled in [`.agents/mcp_config.json`](.agents/mcp_config.json), and `anvil git-guard` only intercepts shells/rules routed through it.
 
 ## Compatibility

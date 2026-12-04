@@ -15,7 +15,7 @@ flowchart LR
     end
 
     subgraph ANV["Anvil Binary (anvil) & Workspace State"]
-        McpSrv["anvil mcp Server (rmcp stdio: 18 RW tools or 8 --read-only)"]
+        McpSrv["anvil mcp Server (stdio JSON-RPC 2.0: 29 RW / 17 Reviewer / 13 RO)"]
         Engines["Engines (git-guard, hooks, cargo+AST verify, ctx, review)"]
         Ledger[".anvil/ Control Plane (state.db WAL, events.jsonl, worktrees/, leases/, verify/)"]
     end
@@ -42,7 +42,7 @@ flowchart LR
 | Channel | How Antigravity Connects | Where It Lives / How It Is Controlled |
 | --- | --- | --- |
 | **1. Rules & Skills Discovery** | Antigravity walks up from the working directory to the repository root to load `AGENTS.md`, flat `.agents/rules/*.md`, and `.agents/skills/*/SKILL.md` on demand. | Scaffolded by `anvil init` and audited by `anvil doctor`. Skills (`worktree-start`, `spec-converge`, `verify-branch`, `pr-distill`) steer agents to use `anvil` tools. |
-| **2. Live Stdio MCP Bridge** | Antigravity spawns `anvil mcp --workspace .` over `stdin`/`stdout` JSON-RPC via `rmcp`, exposing 8 read-only tools and 10 mutating tools (or read-only only with `--read-only`). | `anvil init` writes workspace `.agents/mcp_config.json` (checked by `anvil doctor`). Register the `anvil` server in Antigravity's global `~/.gemini/config/mcp_config.json`, UI **MCP Servers** settings, or a plugin `mcp_config.json` so sessions attach the tools. |
+| **2. Live Stdio MCP Bridge** | Antigravity spawns `anvil mcp --workspace .` over synchronous `stdin`/`stdout` JSON-RPC 2.0, exposing 29 tools (or 17 with `--reviewer`, or 13 strict read-only tools with `--read-only`). | `anvil init` writes workspace `.agents/mcp_config.json` (checked by `anvil doctor`). Register the `anvil` server in Antigravity's global `~/.gemini/config/mcp_config.json`, UI **MCP Servers** settings, or a plugin `mcp_config.json` so sessions attach the tools. |
 | **3. Shell Guardrails & HUD** | Agent terminal commands can execute via `anvil git-guard` and `anvil worktree exec <task_id> --audit`, backed by `.git/hooks/` and `settings.json` command deny rules. | Baseline `permissions.deny` rules live in `~/.gemini/antigravity-cli/settings.json`; `anvil statusline` reads Antigravity session JSON on `stdin`. |
 | **4. Shared `.anvil/` Ledger** | Antigravity (`anvil mcp`) and the human (`anvil ui` / CLI) read and write the same workspace-local files — there is no separate background daemon or socket. | `.anvil/state.db` (SQLite WAL), `.anvil/events.jsonl`, `.anvil/worktrees/<task_id>/`, `.anvil/leases/<task_id>.json`, `.anvil/verify/*.json`, and `.anvil/override_token.json`. |
 
@@ -103,7 +103,7 @@ Launch `anvil` (or `anvil ui` / `anvil tui`) in a terminal split alongside your 
   - `pre-commit`: installed automatically by `anvil init` in Git repos (`--no-hooks` skips); runs `worktree audit` inside `.anvil/worktrees/<task_id>` to catch `owned_paths` violations before committing.
   - `post-commit`: logs commits into `.anvil/events.jsonl`.
   - `--pre-push` (optional): blocks `git push` unless `anvil verify --status-only` is clean on `HEAD`.
-- **Read-only reviewer MCP (`--read-only`):** `anvil mcp --workspace . --read-only` physically omits all 10 mutating tools and never writes `.anvil/` on disk, letting a reviewer agent audit tasks, diffs, and `ctx_pack` bundles without write access.
+- **Read-only MCP (`--read-only` / `--reviewer`):** `anvil mcp --workspace . --read-only` physically omits all 16 mutating/review-writing tools (exposing 13 read-only inspection tools) and never writes `.anvil/` on disk, while `--reviewer` exposes 17 tools including review ledger writes.
 - **Evidence-gated closing:** `anvil intent close` (and MCP `intent_close`) refuses to close a task unless `HEAD` verification is `clean` and open findings equal `0` (unless `--force` is passed).
 - **Session HUD & metrics:** Pipe Antigravity session JSON into `anvil statusline` for `[task_id | tier | worktree | HEAD: verified/dirty | N open findings | !HUMAN]`, or run `anvil stats` for per-task verify and finding-resolution totals.
 

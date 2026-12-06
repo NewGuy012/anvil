@@ -11,7 +11,7 @@ flowchart LR
     Reviewer --> Ingest["anvil review ingest (panel dedup + learning suppression + min severity/confidence)"]
     Ingest --> Ledger["findings (title, guideline_ref) + guideline_checks + walkthrough + diagrams in .anvil/state.db"]
     Ledger --> CLI["anvil finding list/show & anvil review status/show (human default, --json opt-in)"]
-    Ledger --> TUI["anvil ui Tab 4 (full scrollable mechanism, -/+ diff, [t] task scope, [a]pply, [c]omment, [l]earn, [L] Walkthrough/Guidelines)"]
+    Ledger --> TUI["anvil ui Tab 4 Review (open-by-default, What's Wrong + -/+ fix before metadata, [f] open/all, [t] task/all, [a]pply, [c]omment, [l] mute rule, [L] Summary)"]
     Ledger --> Refine["anvil review refine (compact -> verify -> review -> fixer loop + 2x !HUMAN circuit breaker)"]
     Ledger --> Insights["anvil review insights -> Inverse-Pyramid anvil.json rules & tests (false-positive learnings only)"]
 ```

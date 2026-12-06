@@ -55,7 +55,7 @@ Relying on prompt instructions alone when letting AI agents edit a repository le
    anvil init
    ```
 
-   One command scaffolds `AGENTS.md`, `CLAUDE.md`, `.agents/`, updates `.gitignore`, installs `pre-commit` + `post-commit` hooks inside Git repos (pass `--no-hooks` to skip or `--pre-push` to opt into the push gate), and runs `doctor`. *(Or launch bare `anvil` and press **`I`** in the TUI Overview.)*
+   One command scaffolds `AGENTS.md`, `CLAUDE.md`, `.agents/`, updates `.gitignore`, installs `pre-commit` + `post-commit` hooks inside Git repos (pass `--no-hooks` to skip or `--pre-push` to opt into the push gate), and runs `doctor`. *(Or launch bare `anvil` and press **`I`** on the **Tasks** tab.)*
 
 3. **Attach `anvil` in Antigravity:**
 
@@ -69,10 +69,10 @@ Relying on prompt instructions alone when letting AI agents edit a repository le
 
    *(Bare `anvil` opens the interactive TUI; `anvil ui` / `anvil tui` remain aliases.)*
 
-   - If a repo isn't initialized yet, press **`I`** on **Overview** to scaffold `.agents/`, `AGENTS.md`, hooks, and run `doctor`.
-   - Press **`n`** to create a task with `owned_paths` globs, then **`w`** to open `.anvil/worktrees/<task_id>`.
-   - Let your Antigravity agent claim the task and edit inside that worktree.
-   - Use Tabs **`1`–`5`**: press **`v`** to run `HEAD` verification, **`a`** / **`x`** / **`W`** / **`l`** on Tab 4 to apply patches, resolve, skip, or suppress false positives, and **`A`** to approve and close once checks pass and open findings hit `0`.
+   - If a repo isn't initialized yet, press **`I`** on **Tasks** (`1`) to scaffold `.agents/`, `AGENTS.md`, hooks, and run setup checks.
+   - Press **`n`** to create a task with optional allowed file paths, then **`w`** to open an isolated workspace (`.anvil/worktrees/<task_id>`).
+   - Let your Antigravity agent claim the task and edit inside that workspace.
+   - Use Tabs **`1`–`5`**: press **`v`** on **Checks** (`3`) to run build/lint/test checks, **`a`** / **`x`** / **`W`** / **`l`** on **Review** (`4`) to apply fixes, mark fixed, ignore, or mute similar issues (`f` toggles open vs. history, `L` toggles the review summary), and **`A`** to approve and close once checks pass and open issues hit `0`.
 
 <details>
 <summary>Example CLI task workflow</summary>

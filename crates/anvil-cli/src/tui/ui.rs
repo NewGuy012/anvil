@@ -182,10 +182,7 @@ fn render_decision_card(frame: &mut Frame<'_>, area: Rect, card: DecisionCard) {
             .map(|sec| Span::styled(format!("   {sec}"), Style::default().fg(TEXT_MUTED)))
             .unwrap_or_else(|| Span::raw("")),
     ]);
-    let summary_line = Line::from(Span::styled(
-        card.summary,
-        Style::default().fg(Color::White),
-    ));
+    let summary_line = styled_line(card.summary, Color::White);
 
     frame.render_widget(Paragraph::new(header_line), chunks[0]);
     frame.render_widget(
@@ -690,30 +687,21 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn how_anvil_works_lines() -> Vec<Line<'static>> {
     vec![
         section_heading("How Anvil Works"),
-        Line::from(Span::styled(
-            "  1. Create a task [n]",
-            Style::default().fg(INFO_FG),
-        )),
-        Line::from(Span::styled(
+        styled_line("  1. Create a task [n]", INFO_FG),
+        styled_line(
             "     Give the AI a goal and choose which files it may edit.",
-            Style::default().fg(TEXT_SOFT),
-        )),
-        Line::from(Span::styled(
-            "  2. Open a workspace [w]",
-            Style::default().fg(INFO_FG),
-        )),
-        Line::from(Span::styled(
+            TEXT_SOFT,
+        ),
+        styled_line("  2. Open a workspace [w]", INFO_FG),
+        styled_line(
             "     Isolate AI edits so your main branch stays untouched.",
-            Style::default().fg(TEXT_SOFT),
-        )),
-        Line::from(Span::styled(
-            "  3. Run checks [v] & Approve [A]",
-            Style::default().fg(INFO_FG),
-        )),
-        Line::from(Span::styled(
+            TEXT_SOFT,
+        ),
+        styled_line("  3. Run checks [v] & Approve [A]", INFO_FG),
+        styled_line(
             "     Confirm build and tests pass, then press [A] to approve.",
-            Style::default().fg(TEXT_SOFT),
-        )),
+            TEXT_SOFT,
+        ),
     ]
 }
 
@@ -721,14 +709,11 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     let Some(t) = app.selected_task_ref() else {
         if app.needs_init {
             let mut lines = vec![
-                Line::from(Span::styled(
-                    "This repository hasn't been set up for Anvil yet.",
-                    Style::default().fg(WARN_FG),
-                )),
-                Line::from(Span::styled(
+                styled_line("This repository hasn't been set up for Anvil yet.", WARN_FG),
+                styled_line(
                     "Press [I] to add AGENTS.md, .agents/ rules & skills, safe Git hooks, and run setup checks.",
-                    Style::default().fg(TEXT_SOFT),
-                )),
+                    TEXT_SOFT,
+                ),
                 Line::from(""),
             ];
             lines.extend(how_anvil_works_lines());
@@ -810,10 +795,7 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     if let Some(ref note) = t.handoff_note {
         lines.push(Line::from(""));
         lines.push(section_heading("Latest Note"));
-        lines.push(Line::from(Span::styled(
-            note.clone(),
-            Style::default().fg(Color::White),
-        )));
+        lines.push(styled_line(note.clone(), Color::White));
     }
 
     if !t.acceptance_criteria.is_empty() {
@@ -830,10 +812,7 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     lines.push(section_heading("Recent Activity"));
     if app.recent_events.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No activity recorded yet.",
-            Style::default().fg(TEXT_MUTED),
-        )));
+        lines.push(styled_line("  No activity recorded yet.", TEXT_MUTED));
     } else {
         for ev in app.recent_events.iter().take(6) {
             let ts = ev.ts.format_hms();
@@ -953,10 +932,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
                         Span::styled(row.lease.task_id.clone(), Style::default().fg(Color::White)),
                         status_badge,
                     ]),
-                    Line::from(Span::styled(
-                        format!("  {}", row.lease.branch),
-                        Style::default().fg(TEXT_MUTED),
-                    )),
+                    styled_line(format!("  {}", row.lease.branch), TEXT_MUTED),
                 ])
             })
             .collect()
@@ -1036,10 +1012,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             lines.push(Line::from(""));
             lines.push(section_heading("Changed Files"));
             if dirty.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  No uncommitted changes.",
-                    Style::default().fg(OK_FG),
-                )));
+                lines.push(styled_line("  No uncommitted changes.", OK_FG));
             } else {
                 let path_color = if row.lease_violation.is_some() {
                     WARN_FG
@@ -1194,16 +1167,11 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ),
         ]));
     } else {
-        check_items.push(ListItem::new(vec![
-            Line::from(Span::styled(
-                "No check results yet.",
-                Style::default().fg(TEXT_SOFT),
-            )),
-            Line::from(Span::styled(
-                "Press [v] to run checks now.",
-                Style::default().fg(TEXT_MUTED),
-            )),
-        ]));
+        check_items.extend(empty_list_item(
+            "No check results yet.",
+            TEXT_SOFT,
+            "Press [v] to run checks now.",
+        ));
     }
 
     render_sidebar_list(frame, layout.sidebar, "Checks", check_items, None);
@@ -1234,10 +1202,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     "  • [{}] {}:{} — {}",
                     pv.rule_id, pv.file, pv.line, pv.detail
                 )));
-                right_lines.push(Line::from(Span::styled(
-                    format!("    Fix: {}", pv.remediation),
-                    Style::default().fg(WARN_FG),
-                )));
+                right_lines.push(styled_line(format!("    Fix: {}", pv.remediation), WARN_FG));
             }
             right_lines.push(Line::from(""));
         }
@@ -1309,10 +1274,10 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
             }
         }
     } else {
-        right_lines.push(Line::from(Span::styled(
+        right_lines.push(styled_line(
             "Press [v] to run build, lint, and test checks.",
-            Style::default().fg(TEXT_MUTED),
-        )));
+            TEXT_MUTED,
+        ));
     }
 
     render_detail_pane(
@@ -1348,10 +1313,7 @@ fn check_list_item(name: &str, detail: &str, state: CheckState) -> ListItem<'sta
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::from(Span::styled(
-            format!("  {detail}"),
-            Style::default().fg(TEXT_MUTED),
-        )),
+        styled_line(format!("  {detail}"), TEXT_MUTED),
     ])
 }
 
@@ -1668,10 +1630,10 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
     let mut layer_items = Vec::new();
     if let Some(job) = active_job {
         if job.walkthrough_layers.is_empty() {
-            layer_items.push(ListItem::new(Line::from(Span::styled(
+            layer_items.push(ListItem::new(styled_line(
                 "No file breakdown recorded for this review.",
-                Style::default().fg(TEXT_MUTED),
-            ))));
+                TEXT_MUTED,
+            )));
         } else {
             for wf in &job.walkthrough_layers {
                 layer_items.push(ListItem::new(vec![
@@ -1682,18 +1644,15 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
                         ),
                         Span::styled(wf.path.clone(), Style::default().fg(Color::White)),
                     ]),
-                    Line::from(Span::styled(
-                        format!("  {}", wf.summary),
-                        Style::default().fg(TEXT_SOFT),
-                    )),
+                    styled_line(format!("  {}", wf.summary), TEXT_SOFT),
                 ]));
             }
         }
     } else {
-        layer_items.push(ListItem::new(Line::from(Span::styled(
+        layer_items.push(ListItem::new(styled_line(
             "No code reviews yet. Ask your AI to run /code-review.",
-            Style::default().fg(TEXT_MUTED),
-        ))));
+            TEXT_MUTED,
+        )));
     }
     let rev_noun = if scoped_jobs.len() == 1 {
         "review"
@@ -1784,18 +1743,15 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
         if !job.nitpicks.is_empty() {
             lines.push(section_heading("Minor Notes"));
             for n in &job.nitpicks {
-                lines.push(Line::from(Span::styled(
-                    format!("  • {n}"),
-                    Style::default().fg(TEXT_MUTED),
-                )));
+                lines.push(styled_line(format!("  • {n}"), TEXT_MUTED));
             }
         }
     }
     if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             "Press [L] to go back to the review issues list.",
-            Style::default().fg(TEXT_MUTED),
-        )));
+            TEXT_MUTED,
+        ));
     }
     render_detail_pane(
         frame,
@@ -1808,10 +1764,10 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
 
 fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
     let Some(f) = app.selected_finding_ref() else {
-        return vec![Line::from(Span::styled(
+        return vec![styled_line(
             "Select an issue on the left to inspect code and apply a fix.",
-            Style::default().fg(TEXT_MUTED),
-        ))];
+            TEXT_MUTED,
+        )];
     };
 
     let mut lines = Vec::new();
@@ -1835,16 +1791,10 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
         ) {
             match dline {
                 DiffLine::Removed { text, .. } => {
-                    lines.push(Line::from(Span::styled(
-                        format!("- {text}"),
-                        Style::default().fg(ERR_FG),
-                    )));
+                    lines.push(styled_line(format!("- {text}"), ERR_FG));
                 }
                 DiffLine::Added { text } => {
-                    lines.push(Line::from(Span::styled(
-                        format!("+ {text}"),
-                        Style::default().fg(OK_FG),
-                    )));
+                    lines.push(styled_line(format!("+ {text}"), OK_FG));
                 }
             }
         }
@@ -1869,10 +1819,7 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
             )));
         }
     } else {
-        lines.push(Line::from(Span::styled(
-            "  Code snippet unavailable.",
-            Style::default().fg(TEXT_MUTED),
-        )));
+        lines.push(styled_line("  Code snippet unavailable.", TEXT_MUTED));
     }
 
     lines.push(Line::from(""));

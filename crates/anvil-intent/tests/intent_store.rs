@@ -567,11 +567,8 @@ fn repo_policy_validates_schema_rejects_exec_keys_and_symlinks() {
 }
 
 #[test]
-fn verify_steps_worker_config_and_schema_v2_migration_behave_safely() {
-    use anvil_intent::{
-        CompleteReviewJobInput, IntentStore, ReviewJobStatus, ReviewVerdict, VerifyProfile,
-        load_worker_config, parse_repo_policy_str,
-    };
+fn verify_steps_and_worker_config_behave_safely() {
+    use anvil_intent::{VerifyProfile, load_worker_config, parse_repo_policy_str};
     use std::str::FromStr;
 
     assert_eq!(

@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 
 use anvil_git::{git_status_snapshot, resolve_task_root};
@@ -21,10 +21,11 @@ struct SessionInput {
 
 /// Renders `[task-id | tier | worktree | HEAD: verified/dirty | open findings]` from stdin session JSON.
 pub fn render_statusline(cli_workspace: &Path, explicit_task: Option<&str>) -> Result<String> {
-    let mut raw = String::new();
-    if !io::stdin().is_terminal() {
-        let _ = io::stdin().read_to_string(&mut raw);
-    }
+    let raw = if !io::stdin().is_terminal() {
+        crate::read_stdin_bounded(64 * 1024, "statusline").unwrap_or_default()
+    } else {
+        String::new()
+    };
     render_statusline_from_str(cli_workspace, explicit_task, &raw)
 }
 

@@ -240,11 +240,6 @@ impl App {
             .count()
     }
 
-    pub fn selected_finding_review_job(&self) -> Option<&ReviewJob> {
-        let jid = self.selected_finding_ref()?.review_job_id.as_deref()?;
-        self.review_jobs.iter().find(|j| j.id == jid)
-    }
-
     /// Reloads all state including Doctor and PR preview.
     pub fn refresh(&mut self) -> Result<()> {
         self.refresh_inner(true)
@@ -367,9 +362,7 @@ impl App {
             Tab::Findings if !self.findings_walkthrough_view => {
                 if step_index(&mut self.selected_finding, self.findings.len()) {
                     self.detail_scroll = 0;
-                    if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
-                        self.refresh_selected_finding_context(&store);
-                    }
+                    self.reload_selected_finding_context();
                 }
             }
             Tab::Findings | Tab::Verify | Tab::DoctorPr => {
@@ -387,9 +380,7 @@ impl App {
         self.verify_report = verify_status(&self.workspace_root, tid.as_deref()).ok();
         if self.findings_task_only {
             self.apply_findings_filters();
-            if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
-                self.refresh_selected_finding_context(&store);
-            }
+            self.reload_selected_finding_context();
         }
         if self.tab == Tab::DoctorPr {
             self.pr_preview = pr_bundle(&self.workspace_root, tid.as_deref(), None).ok();
@@ -479,15 +470,7 @@ impl App {
             })
         });
         self.run_action(res, "Failed updating task status", |_| {
-            let label = match next {
-                TaskStatus::Open => "open",
-                TaskStatus::InProgress => "in progress",
-                TaskStatus::InReview => "in review",
-                TaskStatus::Done => "approved",
-                TaskStatus::Blocked => "blocked",
-                TaskStatus::Cancelled => "cancelled",
-            };
-            format!("Task `{}` marked {label}", task.id)
+            format!("Task `{}` marked {}", task.id, task_status_label(next))
         });
     }
 
@@ -508,11 +491,7 @@ impl App {
             })
         });
         self.run_action(res, "Failed updating edit access", |_| {
-            let label = match next {
-                TaskMode::Implement => "AI can edit files",
-                TaskMode::ReadOnly => "Read-only (no edits)",
-            };
-            format!("Task `{}` edit access -> {label}", task.id)
+            format!("Task `{}` edit access -> {}", task.id, task_mode_label(next))
         });
     }
 
@@ -594,6 +573,12 @@ impl App {
         });
     }
 
+    fn reload_selected_finding_context(&mut self) {
+        if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
+            self.refresh_selected_finding_context(&store);
+        }
+    }
+
     fn refresh_selected_finding_context(&mut self, store: &IntentStore) {
         let Some(f) = self.selected_finding_ref().cloned() else {
             self.selected_finding_comments.clear();
@@ -613,9 +598,7 @@ impl App {
         self.findings_open_only = !self.findings_open_only;
         self.detail_scroll = 0;
         self.apply_findings_filters();
-        if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
-            self.refresh_selected_finding_context(&store);
-        }
+        self.reload_selected_finding_context();
         self.set_info(if self.findings_open_only {
             "Showing open issues only"
         } else {
@@ -627,9 +610,7 @@ impl App {
         self.findings_task_only = !self.findings_task_only;
         self.detail_scroll = 0;
         self.apply_findings_filters();
-        if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
-            self.refresh_selected_finding_context(&store);
-        }
+        self.reload_selected_finding_context();
         self.set_info(match (self.findings_task_only, self.selected_task_ref()) {
             (true, Some(t)) => format!("Showing issues for `{}` only", t.id),
             (true, None) => "Showing issues for active task (none selected)".to_string(),
@@ -769,16 +750,12 @@ impl App {
             self.selected_task = 0;
         }
         self.run_action(res, "Failed creating task", |created| {
-            let tier_txt = match created.tier {
-                TaskTier::Quick => "Quick",
-                TaskTier::Standard => "Standard",
-                TaskTier::Arch => "Architecture",
-            };
-            let mode_txt = match created.mode {
-                TaskMode::Implement => "AI can edit",
-                TaskMode::ReadOnly => "Read-only",
-            };
-            format!("Created task `{}` ({tier_txt}, {mode_txt})", created.id)
+            format!(
+                "Created task `{}` ({}, {})",
+                created.id,
+                task_tier_label(created.tier),
+                task_mode_label(created.mode)
+            )
         });
     }
 
@@ -850,11 +827,6 @@ impl App {
             || !self.workspace_root.join(".agents/rules").is_dir()
     }
 
-    /// Returns cached status of whether the workspace is missing Anvil onboarding files.
-    pub fn needs_workspace_init(&self) -> bool {
-        self.needs_init
-    }
-
     /// Scaffolds `.agents/`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`, installs Git hooks, and refreshes.
     pub fn init_workspace_in_tui(&mut self) {
         let exe = std::env::current_exe().ok();
@@ -901,6 +873,36 @@ impl App {
     pub fn set_error(&mut self, msg: impl Into<String>) {
         self.banner_message = msg.into();
         self.banner_is_error = true;
+    }
+}
+
+pub(crate) fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 { singular } else { plural }
+}
+
+pub(crate) fn task_status_label(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Open => "open",
+        TaskStatus::InProgress => "in progress",
+        TaskStatus::InReview => "in review",
+        TaskStatus::Done => "approved",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::Cancelled => "cancelled",
+    }
+}
+
+pub(crate) fn task_tier_label(tier: TaskTier) -> &'static str {
+    match tier {
+        TaskTier::Quick => "Quick",
+        TaskTier::Standard => "Standard",
+        TaskTier::Arch => "Architecture",
+    }
+}
+
+pub(crate) fn task_mode_label(mode: TaskMode) -> &'static str {
+    match mode {
+        TaskMode::Implement => "AI can edit files",
+        TaskMode::ReadOnly => "Read-only (no edits)",
     }
 }
 

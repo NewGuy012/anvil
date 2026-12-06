@@ -438,7 +438,7 @@ fn tui_uninitialized_repo_prompts_and_initializes_on_uppercase_i() {
     run_git(dir.path(), &["config", "user.email", "anvil@example.com"]);
 
     let mut app = App::new(dir.path().to_path_buf()).unwrap();
-    assert!(app.needs_workspace_init());
+    assert!(app.needs_init);
 
     let backend = TestBackend::new(120, 36);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -454,7 +454,7 @@ fn tui_uninitialized_repo_prompts_and_initializes_on_uppercase_i() {
         "unexpected error: {}",
         app.banner_message
     );
-    assert!(!app.needs_workspace_init());
+    assert!(!app.needs_init);
     assert!(dir.path().join("AGENTS.md").exists());
     assert!(dir.path().join(".agents/mcp_config.json").exists());
     assert!(dir.path().join(".git/hooks/pre-commit").exists());

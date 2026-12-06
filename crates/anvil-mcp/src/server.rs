@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{worktree_close, worktree_open};
 use anvil_intent::{
-    AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory, FindingConfidence,
-    FindingSeverity, FindingStatus, IntentStore, ListTasksFilter, OpenFindingInput,
-    ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, resolve_feature,
+    AttentionState, CreateLearningInput, CreateTaskInput, FindingSeverity, FindingStatus,
+    IntentStore, ListTasksFilter, OpenFindingInput, UpdateTaskInput, VerifyProfile,
+    merge_feature_paths,
 };
 use anvil_review::{
     DoctorOptions, FindingFilter, IngestReviewInput, ReviewPackOptions, apply_finding_patch,
@@ -727,18 +727,23 @@ impl AnvilMcpServer {
 
     /// Reads line-delimited JSON-RPC 2.0 frames from `reader` and writes responses to `writer`.
     pub fn serve_io<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> Result<()> {
-        let mut line = String::new();
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(resp) = self.handle_json_line(trimmed) {
+            let resp = match read_rpc_frame(&mut reader, MAX_RPC_FRAME_BYTES)? {
+                FrameRead::Eof => break,
+                FrameRead::TooLarge => Some(rpc_error(
+                    Value::Null,
+                    -32700,
+                    format!("JSON-RPC frame exceeds {MAX_RPC_FRAME_BYTES} byte limit"),
+                )),
+                FrameRead::Line(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    self.handle_json_line(trimmed)
+                }
+            };
+            if let Some(resp) = resp {
                 serde_json::to_writer(&mut writer, &resp)?;
                 writer.write_all(b"\n")?;
                 writer.flush()?;
@@ -849,13 +854,9 @@ impl AnvilMcpServer {
         let root = &self.workspace_root;
         match name {
             "intent_list" => run_json::<IntentListParams, _, _>(args, |p| {
-                let status = p
-                    .status
-                    .as_deref()
-                    .map(str::parse::<TaskStatus>)
-                    .transpose()?;
-                let tier = p.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = p.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+                let status = parse_opt(p.status.as_deref())?;
+                let tier = parse_opt(p.tier.as_deref())?;
+                let mode = parse_opt(p.mode.as_deref())?;
                 Ok(
                     IntentStore::open_readonly(root)?.list_tasks(ListTasksFilter {
                         status,
@@ -887,16 +888,8 @@ impl AnvilMcpServer {
                 Ok(verify_status(root, p.task_id.as_deref())?)
             }),
             "finding_list" => run_text::<FindingListParams, _>(args, |p| {
-                let status = p
-                    .status
-                    .as_deref()
-                    .map(str::parse::<FindingStatus>)
-                    .transpose()?;
-                let min_severity = p
-                    .min_severity
-                    .as_deref()
-                    .map(str::parse::<FindingSeverity>)
-                    .transpose()?;
+                let status = parse_opt(p.status.as_deref())?;
+                let min_severity = parse_opt(p.min_severity.as_deref())?;
                 let raw = finding_list(root, p.task_id.as_deref(), p.open_only.unwrap_or(false))?;
                 let filtered = filter_and_sort_findings(
                     raw,
@@ -946,11 +939,7 @@ impl AnvilMcpServer {
                 )?)
             }),
             "review_status" => run_json::<ReviewStatusParams, _, _>(args, |p| {
-                let status = p
-                    .status
-                    .as_deref()
-                    .map(str::parse::<ReviewJobStatus>)
-                    .transpose()?;
+                let status = parse_opt(p.status.as_deref())?;
                 Ok(IntentStore::open_readonly(root)?
                     .list_review_jobs(p.task_id.as_deref(), status)?)
             }),
@@ -966,16 +955,8 @@ impl AnvilMcpServer {
             }),
             "finding_open" => run_json::<FindingOpenParams, _, _>(args, |p| {
                 let severity: FindingSeverity = p.severity.parse()?;
-                let category = p
-                    .category
-                    .as_deref()
-                    .map(str::parse::<FindingCategory>)
-                    .transpose()?;
-                let confidence = p
-                    .confidence
-                    .as_deref()
-                    .map(str::parse::<FindingConfidence>)
-                    .transpose()?;
+                let category = parse_opt(p.category.as_deref())?;
+                let confidence = parse_opt(p.confidence.as_deref())?;
                 Ok(finding_open(
                     root,
                     OpenFindingInput {
@@ -1026,8 +1007,8 @@ impl AnvilMcpServer {
                 })?)
             }),
             "intent_create" => run_json::<IntentCreateParams, _, _>(args, |p| {
-                let tier = p.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = p.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
+                let tier = parse_opt(p.tier.as_deref())?;
+                let mode = parse_opt(p.mode.as_deref())?;
                 let store = IntentStore::open(root)?;
                 let task = store.create_task(CreateTaskInput {
                     id: p.id,
@@ -1042,13 +1023,9 @@ impl AnvilMcpServer {
                 Ok(json!({ "task": task, "scale_route": scale_route }))
             }),
             "intent_update" => run_json::<IntentUpdateParams, _, _>(args, |p| {
-                let tier = p.tier.as_deref().map(str::parse::<TaskTier>).transpose()?;
-                let mode = p.mode.as_deref().map(str::parse::<TaskMode>).transpose()?;
-                let status = p
-                    .status
-                    .as_deref()
-                    .map(str::parse::<TaskStatus>)
-                    .transpose()?;
+                let tier = parse_opt(p.tier.as_deref())?;
+                let mode = parse_opt(p.mode.as_deref())?;
+                let status = parse_opt(p.status.as_deref())?;
                 Ok(IntentStore::open(root)?.update_task(UpdateTaskInput {
                     id: p.id,
                     expected_revision: p.expected_revision,
@@ -1072,12 +1049,7 @@ impl AnvilMcpServer {
                 )?)
             }),
             "intent_handoff" => run_json::<IntentHandoffParams, _, _>(args, |p| {
-                let attention = p
-                    .attention
-                    .as_deref()
-                    .map(str::parse::<AttentionState>)
-                    .transpose()?
-                    .unwrap_or(AttentionState::NeedsHuman);
+                let attention = parse_opt(p.attention.as_deref())?.unwrap_or(AttentionState::NeedsHuman);
                 Ok(IntentStore::open(root)?.handoff_task(
                     &p.id,
                     &p.note,
@@ -1094,15 +1066,11 @@ impl AnvilMcpServer {
                 )?)
             }),
             "worktree_open" => run_json::<WorktreeOpenParams, _, _>(args, |p| {
-                let mut owned_paths = p.owned_paths.unwrap_or_default();
-                if let Some(ref feat_name) = p.feature {
-                    let feat = resolve_feature(root, feat_name)?;
-                    for path in feat.paths {
-                        if !owned_paths.contains(&path) {
-                            owned_paths.push(path);
-                        }
-                    }
-                }
+                let owned_paths = merge_feature_paths(
+                    root,
+                    p.feature.as_deref(),
+                    p.owned_paths.unwrap_or_default(),
+                )?;
                 Ok(worktree_open(
                     root,
                     &p.task_id,
@@ -1116,15 +1084,7 @@ impl AnvilMcpServer {
                 Ok(json!({ "closed": true, "task_id": p.task_id }))
             }),
             "verify_run" => run_json::<VerifyParams, _, _>(args, |p| {
-                let profile = p
-                    .profile
-                    .as_deref()
-                    .map(|raw| {
-                        raw.parse::<anvil_verify::VerifyProfile>()
-                            .map_err(anvil_verify::VerifyError::Intent)
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
+                let profile: VerifyProfile = parse_opt(p.profile.as_deref())?.unwrap_or_default();
                 Ok(verify_run(
                     root,
                     VerifyOptions {
@@ -1140,12 +1100,7 @@ impl AnvilMcpServer {
                 )?)
             }),
             "finding_resolve" => run_json::<FindingResolveParams, _, _>(args, |p| {
-                let status = p
-                    .status
-                    .as_deref()
-                    .map(str::parse::<FindingStatus>)
-                    .transpose()?
-                    .unwrap_or(FindingStatus::Resolved);
+                let status = parse_opt(p.status.as_deref())?.unwrap_or(FindingStatus::Resolved);
                 Ok(finding_resolve(
                     root,
                     &p.id,
@@ -1174,6 +1129,57 @@ impl AnvilMcpServer {
             _ => unreachable!("tool checked against TOOLS"),
         }
     }
+}
+
+const MAX_RPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+enum FrameRead {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+fn read_rpc_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<FrameRead> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(FrameRead::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !oversized && buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&avail[..take]);
+            } else {
+                oversized = true;
+            }
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if !oversized && buf.len() + len <= max_bytes {
+            buf.extend_from_slice(avail);
+        } else {
+            oversized = true;
+        }
+        reader.consume(len);
+    }
+    if oversized {
+        return Ok(FrameRead::TooLarge);
+    }
+    String::from_utf8(buf)
+        .map(FrameRead::Line)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn parse_opt<T: std::str::FromStr>(
+    raw: Option<&str>,
+) -> std::result::Result<Option<T>, T::Err> {
+    raw.map(str::parse::<T>).transpose()
 }
 
 fn run_text<P: DeserializeOwned, F: FnOnce(P) -> Result<String>>(

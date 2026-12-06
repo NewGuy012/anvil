@@ -1,6 +1,6 @@
 use anvil_intent::{
     AttentionState, FindingCategory, FindingSeverity, FindingStatus, GuidelineCheckStatus,
-    ReviewJob, ReviewJobStatus, ReviewVerdict, Task, TaskMode, TaskStatus, TaskTier,
+    ReviewJob, ReviewJobStatus, ReviewVerdict, Task, TaskStatus,
 };
 use anvil_review::{DiffLine, build_patch_diff_lines, format_finding_location, short_sha};
 use anvil_verify::StampStatus;
@@ -15,7 +15,9 @@ use ratatui::{
     },
 };
 
-use super::app::{App, FormField, ModalState, Tab};
+use super::app::{
+    App, FormField, ModalState, Tab, plural, task_mode_label, task_status_label, task_tier_label,
+};
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
@@ -371,11 +373,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let open_findings = app.open_findings_count();
     if open_findings > 0 {
-        let noun = if open_findings == 1 {
-            "review issue"
-        } else {
-            "review issues"
-        };
+        let noun = plural(open_findings, "review issue", "review issues");
         right_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
         right_spans.push(Span::styled(
             format!("{open_findings} {noun}"),
@@ -387,11 +385,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         && !d.ok
     {
         let err_count = d.errors.len();
-        let noun = if err_count == 1 {
-            "setup issue"
-        } else {
-            "setup issues"
-        };
+        let noun = plural(err_count, "setup issue", "setup issues");
         right_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
         right_spans.push(Span::styled(
             format!("{err_count} {noun}"),
@@ -401,6 +395,13 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let right_line = Line::from(right_spans);
     let right_w = right_line.width() as u16;
+    let render_top_bar = |frame: &mut Frame<'_>, row: Rect| {
+        let bar = Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w)])
+            .flex(Flex::SpaceBetween)
+            .split(row);
+        frame.render_widget(Paragraph::new(left), bar[0]);
+        frame.render_widget(Paragraph::new(right_line), bar[1]);
+    };
 
     if area.height >= 3 && area.width >= 70 {
         let rows = Layout::vertical([Constraint::Length(2), Constraint::Length(1)]).split(area);
@@ -409,30 +410,24 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
         let right_rows =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(cols[1]);
-        let bar = Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w)])
-            .flex(Flex::SpaceBetween)
-            .split(right_rows[0]);
-        frame.render_widget(Paragraph::new(left), bar[0]);
-        frame.render_widget(Paragraph::new(right_line), bar[1]);
+        render_top_bar(frame, right_rows[0]);
 
-        let task_noun = if app.tasks.len() == 1 {
-            "task"
-        } else {
-            "tasks"
-        };
-        let ws_noun = if app.worktrees.len() == 1 {
-            "workspace"
-        } else {
-            "workspaces"
-        };
         let sub = Line::from(vec![
             Span::styled(
-                format!("{} {task_noun}", app.tasks.len()),
+                format!(
+                    "{} {}",
+                    app.tasks.len(),
+                    plural(app.tasks.len(), "task", "tasks")
+                ),
                 Style::default().fg(TEXT_MUTED),
             ),
             Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
             Span::styled(
-                format!("{} {ws_noun}", app.worktrees.len()),
+                format!(
+                    "{} {}",
+                    app.worktrees.len(),
+                    plural(app.worktrees.len(), "workspace", "workspaces")
+                ),
                 Style::default().fg(TEXT_MUTED),
             ),
         ]);
@@ -440,11 +435,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         hairline(frame, rows[1]);
     } else {
         let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
-        let bar = Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w)])
-            .flex(Flex::SpaceBetween)
-            .split(rows[0]);
-        frame.render_widget(Paragraph::new(left), bar[0]);
-        frame.render_widget(Paragraph::new(right_line), bar[1]);
+        render_top_bar(frame, rows[0]);
         hairline(frame, rows[1]);
     }
 }
@@ -614,16 +605,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let layout = split_tab_layout(area);
 
     let items: Vec<ListItem<'_>> = if app.tasks.is_empty() {
-        vec![ListItem::new(vec![
-            Line::from(Span::styled(
-                "No tasks yet.",
-                Style::default().fg(TEXT_SOFT),
-            )),
-            Line::from(Span::styled(
-                "Press [n] to create one.",
-                Style::default().fg(TEXT_MUTED),
-            )),
-        ])]
+        empty_list_item("No tasks yet.", TEXT_SOFT, "Press [n] to create one.")
     } else {
         app.tasks
             .iter()
@@ -654,13 +636,12 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
                 let open_f = app.open_findings_for_task(&t.id);
                 let mut line2 = vec![Span::styled(
-                    format!("  {} · {}", t.id, human_task_status(t.status)),
+                    format!("  {} · {}", t.id, task_status_label(t.status)),
                     Style::default().fg(TEXT_MUTED),
                 )];
                 if open_f > 0 {
-                    let noun = if open_f == 1 { "issue" } else { "issues" };
                     line2.push(Span::styled(
-                        format!(" · {open_f} {noun}"),
+                        format!(" · {open_f} {}", plural(open_f, "issue", "issues")),
                         Style::default().fg(WARN_FG),
                     ));
                 }
@@ -764,23 +745,14 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
             Style::default().fg(Color::White),
         ));
     }
-    let tier_label = match t.tier {
-        TaskTier::Quick => "Quick",
-        TaskTier::Standard => "Standard",
-        TaskTier::Arch => "Architecture",
-    };
-    let mode_label = match t.mode {
-        TaskMode::Implement => "AI can edit files",
-        TaskMode::ReadOnly => "Read-only (no edits)",
-    };
     lines.push(kv_line(
         "Review Level",
-        tier_label,
+        task_tier_label(t.tier),
         Style::default().fg(TEXT_SOFT),
     ));
     lines.push(kv_line(
         "Edit Access",
-        mode_label,
+        task_mode_label(t.mode),
         Style::default().fg(TEXT_SOFT),
     ));
     lines.push(kv_line(
@@ -880,15 +852,30 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn human_task_status(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Open => "open",
-        TaskStatus::InProgress => "in progress",
-        TaskStatus::InReview => "in review",
-        TaskStatus::Done => "approved",
-        TaskStatus::Blocked => "blocked",
-        TaskStatus::Cancelled => "cancelled",
+fn empty_list_item(title: impl Into<String>, fg: Color, hint: &'static str) -> Vec<ListItem<'static>> {
+    vec![ListItem::new(vec![
+        Line::from(Span::styled(title.into(), Style::default().fg(fg))),
+        Line::from(Span::styled(hint, Style::default().fg(TEXT_MUTED))),
+    ])]
+}
+
+fn push_indented_section(
+    lines: &mut Vec<Line<'static>>,
+    heading: &'static str,
+    body: &str,
+    fg: Color,
+) {
+    lines.push(section_heading(heading));
+    for line in body.lines() {
+        lines.push(Line::from(Span::styled(
+            format!("  {line}"),
+            Style::default().fg(fg),
+        )));
     }
+    if body.lines().count() == 0 {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(""));
 }
 
 fn human_event_label(kind: &str) -> &str {
@@ -920,16 +907,11 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let layout = split_tab_layout(area);
 
     let items: Vec<ListItem<'_>> = if app.worktrees.is_empty() {
-        vec![ListItem::new(vec![
-            Line::from(Span::styled(
-                "No isolated workspaces yet.",
-                Style::default().fg(TEXT_SOFT),
-            )),
-            Line::from(Span::styled(
-                "Pick a task in Tab 1 and press [w] to isolate AI edits.",
-                Style::default().fg(TEXT_MUTED),
-            )),
-        ])]
+        empty_list_item(
+            "No isolated workspaces yet.",
+            TEXT_SOFT,
+            "Pick a task in Tab 1 and press [w] to isolate AI edits.",
+        )
     } else {
         app.worktrees
             .iter()
@@ -1485,27 +1467,17 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let sidebar_inner_w = layout.sidebar.width.saturating_sub(6) as usize;
     let items: Vec<ListItem<'_>> = if app.findings.is_empty() {
         if app.findings_open_only && total_in_scope > 0 {
-            vec![ListItem::new(vec![
-                Line::from(Span::styled(
-                    format!("All clear — 0 open issues ({total_in_scope} in history)."),
-                    Style::default().fg(OK_FG),
-                )),
-                Line::from(Span::styled(
-                    "Press [f] to view history, or [L] for review summary.",
-                    Style::default().fg(TEXT_MUTED),
-                )),
-            ])]
+            empty_list_item(
+                format!("All clear — 0 open issues ({total_in_scope} in history)."),
+                OK_FG,
+                "Press [f] to view history, or [L] for review summary.",
+            )
         } else {
-            vec![ListItem::new(vec![
-                Line::from(Span::styled(
-                    "No review issues yet.",
-                    Style::default().fg(OK_FG),
-                )),
-                Line::from(Span::styled(
-                    "Press [f] (open/all), [t] (this task/all), or [L] (summary).",
-                    Style::default().fg(TEXT_MUTED),
-                )),
-            ])]
+            empty_list_item(
+                "No review issues yet.",
+                OK_FG,
+                "Press [f] (open/all), [t] (this task/all), or [L] (summary).",
+            )
         }
     } else {
         app.findings
@@ -1799,24 +1771,10 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             lines.push(Line::from(""));
         }
         if let Some(ref diag) = job.mermaid_diagram {
-            lines.push(section_heading("Flow Diagram"));
-            for dline in diag.lines() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {dline}"),
-                    Style::default().fg(TEXT_SOFT),
-                )));
-            }
-            lines.push(Line::from(""));
+            push_indented_section(&mut lines, "Flow Diagram", diag, TEXT_SOFT);
         }
         if let Some(ref sc) = job.statechart_mermaid {
-            lines.push(section_heading("User Flow"));
-            for sline in sc.lines() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {sline}"),
-                    Style::default().fg(TEXT_SOFT),
-                )));
-            }
-            lines.push(Line::from(""));
+            push_indented_section(&mut lines, "User Flow", sc, TEXT_SOFT);
         }
         if !job.nitpicks.is_empty() {
             lines.push(section_heading("Minor Notes"));
@@ -1852,17 +1810,7 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
     };
 
     let mut lines = Vec::new();
-    lines.push(section_heading("What's Wrong"));
-    for mline in f.mechanism.lines() {
-        lines.push(Line::from(Span::styled(
-            format!("  {mline}"),
-            Style::default().fg(Color::White),
-        )));
-    }
-    if f.mechanism.lines().count() == 0 {
-        lines.push(Line::from(""));
-    }
-    lines.push(Line::from(""));
+    push_indented_section(&mut lines, "What's Wrong", &f.mechanism, Color::White);
 
     if let Some(ref patch) = f.suggested_patch {
         let fix_heading = if f.status == FindingStatus::Open {

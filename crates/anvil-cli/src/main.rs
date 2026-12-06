@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anvil_cli::statusline::render_statusline;
+use anvil_cli::{read_stdin_bounded, statusline::render_statusline};
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
     GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease, execute_git_guard,
@@ -13,7 +13,7 @@ use anvil_intent::{
     AnvilStats, AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory,
     FindingConfidence, FindingSeverity, FindingStatus, IntentStore, ListTasksFilter,
     OpenFindingInput, ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
-    VerifyProfile, resolve_feature,
+    VerifyProfile, merge_feature_paths,
 };
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
@@ -670,18 +670,11 @@ fn run() -> Result<ExitCode> {
             WorktreeCmd::Open {
                 task_id,
                 branch,
-                mut owned_paths,
+                owned_paths,
                 base_ref,
                 feature,
             } => {
-                if let Some(ref feat_name) = feature {
-                    let feat = resolve_feature(ws, feat_name)?;
-                    for path in feat.paths {
-                        if !owned_paths.contains(&path) {
-                            owned_paths.push(path);
-                        }
-                    }
-                }
+                let owned_paths = merge_feature_paths(ws, feature.as_deref(), owned_paths)?;
                 let lease = worktree_open(
                     ws,
                     &task_id,
@@ -786,12 +779,7 @@ fn run() -> Result<ExitCode> {
             } => {
                 let raw = match text {
                     Some(t) => t,
-                    None => {
-                        let mut buf = String::new();
-                        io::Read::read_to_string(&mut io::stdin(), &mut buf)
-                            .context("failed reading stdin for ctx fence")?;
-                        buf
-                    }
+                    None => read_stdin_bounded(8 * 1024 * 1024, "ctx fence")?,
                 };
                 let fenced = ctx_fence(&source, label.as_deref(), &raw);
                 println!("{}", fenced.xml);
@@ -996,10 +984,7 @@ fn run() -> Result<ExitCode> {
             } => {
                 let mut outputs = Vec::new();
                 if panel_files.is_empty() {
-                    let mut buf = String::new();
-                    io::Read::read_to_string(&mut io::stdin(), &mut buf)
-                        .context("failed reading reviewer JSON from stdin")?;
-                    outputs.push(buf);
+                    outputs.push(read_stdin_bounded(8 * 1024 * 1024, "review ingest")?);
                 } else {
                     for pf in panel_files {
                         outputs.push(

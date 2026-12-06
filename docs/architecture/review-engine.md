@@ -9,8 +9,9 @@ flowchart LR
     Trigger["Manual trigger (/code-review, anvil review run) or optional post-commit enqueue"] --> Pack["anvil review pack (diff + enclosing Rust AST + blast radius + verify + REVIEW.md + learnings)"]
     Pack --> Reviewer["Antigravity Subagent (--reviewer MCP) or Local CLI Panel"]
     Reviewer --> Ingest["anvil review ingest (panel dedup + learning suppression + min severity/confidence)"]
-    Ingest --> Ledger["findings + walkthrough + Mermaid + statechart stored in .anvil/state.db"]
-    Ledger --> TUI["anvil ui Tab 4 (Hunk + Patch Preview, [a]pply, [c]omment, [l]earn, [C]ompact, [L] Walkthrough/Statechart)"]
+    Ingest --> Ledger["findings (title, guideline_ref) + guideline_checks + walkthrough + diagrams in .anvil/state.db"]
+    Ledger --> CLI["anvil finding list/show & anvil review status/show (human default, --json opt-in)"]
+    Ledger --> TUI["anvil ui Tab 4 (full scrollable mechanism, -/+ diff, [t] task scope, [a]pply, [c]omment, [l]earn, [L] Walkthrough/Guidelines)"]
     Ledger --> Refine["anvil review refine (compact -> verify -> review -> fixer loop + 2x !HUMAN circuit breaker)"]
     Ledger --> Insights["anvil review insights -> Inverse-Pyramid anvil.json rules & tests (false-positive learnings only)"]
 ```

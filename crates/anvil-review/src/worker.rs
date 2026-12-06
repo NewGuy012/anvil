@@ -1,11 +1,11 @@
-use std::io::Write;
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anvil_git::{audit_worktree_leases, resolve_task_root, try_head_sha};
 use anvil_intent::{
-    AttentionState, EnqueueReviewJobInput, IntentStore, ReviewJob, ReviewJobStatus, ReviewVerdict,
+    AttentionState, DEFAULT_MAX_OUTPUT_BYTES, EnqueueReviewJobInput, IntentStore, ProcessRequest,
+    ReviewJob, ReviewJobStatus, ReviewVerdict, run_command_bounded,
 };
 use anvil_verify::{VerifyOptions, verify_run};
 use serde::{Deserialize, Serialize};
@@ -428,7 +428,7 @@ fn builtin_backend_preset(name: &str) -> Option<AgentBackendSpec> {
 
 fn invoke_agent_cli(spec: &AgentBackendSpec, cwd: &Path, prompt: &str) -> Result<String> {
     let timeout = Duration::from_secs(spec.timeout_secs.unwrap_or(180).clamp(5, 900));
-    run_process_with_stdin_timeout(
+    run_worker_command(
         &spec.name,
         &spec.command,
         &spec.args,
@@ -443,15 +443,16 @@ fn invoke_fixer_cli(cmd: &[String], cwd: &Path, task_id: &str, payload: &str) ->
     if cmd.is_empty() || cmd[0].trim().is_empty() {
         return Err(ReviewError::InvalidInput("empty fixer command".to_string()));
     }
+    let cwd_display = cwd.display().to_string();
     let timeout = Duration::from_secs(600);
-    run_process_with_stdin_timeout(
+    run_worker_command(
         &cmd[0],
         &cmd[0],
         &cmd[1..],
         cwd,
         &[
-            ("ANVIL_TASK_ID", task_id),
-            ("ANVIL_WORKTREE", &cwd.display().to_string()),
+            ("ANVIL_TASK_ID", OsStr::new(task_id)),
+            ("ANVIL_WORKTREE", OsStr::new(&cwd_display)),
         ],
         payload,
         timeout,
@@ -459,104 +460,44 @@ fn invoke_fixer_cli(cmd: &[String], cwd: &Path, task_id: &str, payload: &str) ->
     Ok(())
 }
 
-fn run_process_with_stdin_timeout(
+fn run_worker_command(
     label: &str,
-    command: &str,
+    program: &str,
     args: &[String],
     cwd: &Path,
-    envs: &[(&str, &str)],
+    envs: &[(&str, &OsStr)],
     stdin_payload: &str,
     timeout: Duration,
 ) -> Result<String> {
-    use std::io::Read;
-
-    if command.trim().is_empty() {
+    if program.trim().is_empty() {
         return Err(ReviewError::WorkerFailed(format!(
             "worker '{label}' has empty command"
         )));
     }
-    let mut cmd = Command::new(command);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in envs {
-        cmd.env(k, v);
+    let out = run_command_bounded(ProcessRequest {
+        program,
+        args,
+        cwd,
+        envs,
+        stdin: Some(stdin_payload.as_bytes()),
+        timeout,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+    })
+    .map_err(|e| ReviewError::WorkerFailed(format!("failed spawning '{program}': {e}")))?;
+
+    if out.timed_out {
+        return Err(ReviewError::WorkerFailed(format!(
+            "worker '{label}' timed out after {}s",
+            timeout.as_secs()
+        )));
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ReviewError::WorkerFailed(format!("failed spawning '{command}': {e}")))?;
-
-    let mut stdin_pipe = child
-        .stdin
-        .take()
-        .ok_or_else(|| ReviewError::WorkerFailed("missing child stdin".to_string()))?;
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| ReviewError::WorkerFailed("missing child stdout".to_string()))?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| ReviewError::WorkerFailed("missing child stderr".to_string()))?;
-
-    let deadline = Instant::now() + timeout;
-    let payload_bytes = stdin_payload.as_bytes().to_vec();
-
-    let in_handle = std::thread::spawn(move || -> std::io::Result<()> {
-        let res = stdin_pipe.write_all(&payload_bytes);
-        drop(stdin_pipe);
-        match res {
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-            other => other,
-        }
-    });
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ReviewError::WorkerFailed(e.to_string()));
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ReviewError::WorkerFailed(format!(
-                "worker '{label}' timed out after {}s",
-                timeout.as_secs()
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-
-    if let Ok(Err(e)) = in_handle.join() {
-        return Err(ReviewError::Io(e));
-    }
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
-
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if !out.success {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(ReviewError::WorkerFailed(format!(
             "worker '{label}' exited with {:?}: {}",
-            status.code(),
+            out.exit_code,
             stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

@@ -3,12 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anvil_intent::{GlobMatcher, safe_rel_path};
+use anvil_intent::{GlobMatcher, read_bounded_file, safe_rel_path};
 use serde::{Deserialize, Serialize};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::error::{CtxError, Result};
 use crate::fence::{xml_escape_attr, xml_escape_text};
+
+pub(crate) const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
 /// User-facing Feature Map slice attached when packing context with a feature selector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +105,9 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
     let files_scanned = files.len();
 
     for (rel_path, abs_path) in files {
-        let source = fs::read_to_string(&abs_path)?;
+        let Some(source) = read_bounded_file(&abs_path, MAX_SOURCE_BYTES, "rust source")? else {
+            continue;
+        };
         raw_bytes += source.len();
         let line_count = source.lines().count();
 
@@ -112,9 +116,11 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
             target_entries.push((rel_path.clone(), line_count, source.clone()));
         }
 
-        let symbols = extract_file_symbols(&mut parser, &source, opts.include_private);
-        if !symbols.is_empty() {
-            symbol_entries.push((rel_path, line_count, symbols));
+        if let Some(tree) = parser.parse(&source, None) {
+            let symbols = extract_tree_symbols(tree.root_node(), &source, opts.include_private);
+            if !symbols.is_empty() {
+                symbol_entries.push((rel_path, line_count, symbols));
+            }
         }
     }
 
@@ -141,37 +147,11 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
             xml_escape_attr(&fc.name),
             xml_escape_attr(&fc.description),
         );
-        for p in &fc.paths {
-            let _ = writeln!(feat_xml, "    <path>{}</path>", xml_escape_text(p));
-        }
-        for ep in &fc.entry_points {
-            let _ = writeln!(
-                feat_xml,
-                "    <entry_point>{}</entry_point>",
-                xml_escape_text(ep)
-            );
-        }
-        for flow in &fc.user_flows {
-            let _ = writeln!(
-                feat_xml,
-                "    <user_flow>{}</user_flow>",
-                xml_escape_text(flow)
-            );
-        }
-        for step in &fc.verify_steps {
-            let _ = writeln!(
-                feat_xml,
-                "    <verify_step>{}</verify_step>",
-                xml_escape_text(step)
-            );
-        }
-        for ev in &fc.runtime_evidence {
-            let _ = writeln!(
-                feat_xml,
-                "    <runtime_evidence>{}</runtime_evidence>",
-                xml_escape_text(ev)
-            );
-        }
+        push_xml_tags(&mut feat_xml, "path", &fc.paths);
+        push_xml_tags(&mut feat_xml, "entry_point", &fc.entry_points);
+        push_xml_tags(&mut feat_xml, "user_flow", &fc.user_flows);
+        push_xml_tags(&mut feat_xml, "verify_step", &fc.verify_steps);
+        push_xml_tags(&mut feat_xml, "runtime_evidence", &fc.runtime_evidence);
         feat_xml.push_str("  </feature_map>\n");
         if fits_budget(xml.len(), feat_xml.len()) {
             xml.push_str(&feat_xml);
@@ -270,6 +250,12 @@ pub fn ctx_pack(workspace_root: impl AsRef<Path>, opts: PackOptions) -> Result<P
         reduction_percent,
         feature_context,
     })
+}
+
+fn push_xml_tags(out: &mut String, tag: &str, items: &[String]) {
+    for item in items {
+        let _ = writeln!(out, "    <{tag}>{}</{tag}>", xml_escape_text(item));
+    }
 }
 
 fn compute_reduction(raw_bytes: usize, packed_bytes: usize) -> f64 {
@@ -371,17 +357,6 @@ pub(crate) fn extract_tree_symbols(
     let mut out = Vec::new();
     collect_module_items(root, source.as_bytes(), include_private, &mut out);
     out
-}
-
-pub(crate) fn extract_file_symbols(
-    parser: &mut Parser,
-    source: &str,
-    include_private: bool,
-) -> Vec<String> {
-    let Some(tree) = parser.parse(source, None) else {
-        return Vec::new();
-    };
-    extract_tree_symbols(tree.root_node(), source, include_private)
 }
 
 fn collect_module_items(

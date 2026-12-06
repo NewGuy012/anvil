@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use anvil_git::worktree_list;
-use anvil_intent::{GlobMatcher, IntentStore, TaskStatus, load_repo_policy};
+use anvil_git::{git_ls_files, worktree_list};
+use anvil_intent::{
+    GlobMatcher, IntentStore, RepoPolicy, TaskStatus, load_repo_policy, read_bounded_file,
+    reject_if_symlink,
+};
 use anvil_verify::{PolicyViolationKind, lint_policy_in_diff};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
 const MAX_RULE_BYTES: usize = 24_000;
+const MAX_CONFIG_FILE_BYTES: usize = 64_000;
 const MAX_AGENTS_TOKENS: usize = 4_000;
 const MAX_ALWAYS_ON_BUDGET_TOKENS: usize = 20_000;
 
@@ -99,437 +102,31 @@ pub fn doctor_check_with_options(
     let mut checks_passed = 0usize;
     let mut always_on_tokens = 0usize;
 
-    // 1. AGENTS.md
-    let agents_path = root.join("AGENTS.md");
-    if !agents_path.exists() {
-        push_issue(
-            &mut errors,
-            IssueLevel::Error,
-            "agents_md",
-            "AGENTS.md",
-            "Missing root AGENTS.md",
-        );
-    } else {
-        let content = fs::read_to_string(&agents_path)?;
-        let bytes = content.len();
-        let est_tokens = bytes.div_ceil(4);
-        always_on_tokens += est_tokens;
+    check_agents_and_claude(
+        root,
+        &mut errors,
+        &mut warnings,
+        &mut checks_passed,
+        &mut always_on_tokens,
+    )?;
+    check_rules_and_skills(
+        root,
+        &mut errors,
+        &mut warnings,
+        &mut checks_passed,
+        &mut always_on_tokens,
+    )?;
+    check_workspace_configs(root, &mut errors, &mut warnings, &mut checks_passed)?;
 
-        if content.trim_start().starts_with("---") {
-            push_issue(
-                &mut errors,
-                IssueLevel::Error,
-                "agents_md_frontmatter",
-                "AGENTS.md",
-                "AGENTS.md must be plain Markdown without YAML frontmatter",
-            );
-        } else if bytes > MAX_RULE_BYTES {
-            push_issue(
-                &mut errors,
-                IssueLevel::Error,
-                "agents_md_size",
-                "AGENTS.md",
-                format!("AGENTS.md exceeds 24,000 byte limit ({bytes} bytes)"),
-            );
-        } else if est_tokens > MAX_AGENTS_TOKENS {
-            push_issue(
-                &mut warnings,
-                IssueLevel::Warning,
-                "agents_md_budget",
-                "AGENTS.md",
-                format!("AGENTS.md is large (~{est_tokens} tokens); keep concise"),
-            );
-        } else {
-            checks_passed += 1;
-        }
-    }
-
-    // 2. CLAUDE.md -> AGENTS.md symlink
-    let claude_path = root.join("CLAUDE.md");
-    match fs::symlink_metadata(&claude_path) {
-        Ok(meta) if !meta.file_type().is_symlink() => {
-            push_issue(
-                &mut errors,
-                IssueLevel::Error,
-                "claude_symlink",
-                "CLAUDE.md",
-                "CLAUDE.md must be a symlink pointing to AGENTS.md",
-            );
-        }
-        Ok(_) => {
-            let target = fs::read_link(&claude_path)?;
-            let resolved = if target.is_absolute() {
-                target.clone()
-            } else {
-                root.join(&target)
-            };
-            match (fs::canonicalize(&resolved), fs::canonicalize(&agents_path)) {
-                (Ok(a), Ok(b)) if a == b => checks_passed += 1,
-                _ => push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "claude_symlink",
-                    "CLAUDE.md",
-                    format!(
-                        "CLAUDE.md symlink target `{}` does not resolve to AGENTS.md",
-                        target.display()
-                    ),
-                ),
-            }
-        }
-        Err(_) => push_issue(
-            &mut errors,
-            IssueLevel::Error,
-            "claude_symlink",
-            "CLAUDE.md",
-            "Missing CLAUDE.md symlink to AGENTS.md",
-        ),
-    }
-
-    // 3. Deprecated .agents/workflows/
-    if root.join(".agents/workflows").exists() {
-        push_issue(
-            &mut errors,
-            IssueLevel::Error,
-            "deprecated_workflows",
-            ".agents/workflows",
-            "Deprecated .agents/workflows/ directory found; use .agents/skills/*/SKILL.md instead",
-        );
-    } else {
-        checks_passed += 1;
-    }
-
-    // 4. Flat .agents/rules/*.md and YAML trigger frontmatter
-    let rules_dir = root.join(".agents/rules");
-    if !rules_dir.is_dir() {
-        push_issue(
-            &mut errors,
-            IssueLevel::Error,
-            "rules_dir",
-            ".agents/rules",
-            "Missing .agents/rules directory",
-        );
-    } else {
-        let mut rule_count = 0usize;
-        for entry in fs::read_dir(&rules_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let rel = format!(".agents/rules/{}", entry.file_name().to_string_lossy());
-            if path.is_dir() {
-                push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "rules_flat",
-                    rel,
-                    ".agents/rules/ must be a flat directory with no subfolders",
-                );
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
-            }
-            rule_count += 1;
-            let content = fs::read_to_string(&path)?;
-            if content.len() > MAX_RULE_BYTES {
-                push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "rule_size",
-                    rel,
-                    format!("Rule exceeds 24,000 bytes ({} bytes)", content.len()),
-                );
-                continue;
-            }
-            match parse_frontmatter(&content) {
-                Ok(Some(fm)) => {
-                    let trigger = fm.get("trigger").map(String::as_str).unwrap_or("");
-                    if trigger.is_empty() || !is_snake_case(trigger) {
-                        push_issue(
-                            &mut errors,
-                            IssueLevel::Error,
-                            "rule_trigger",
-                            rel,
-                            "Rule frontmatter missing valid snake_case `trigger`",
-                        );
-                    } else if !matches!(trigger, "always_on" | "glob" | "model_decision" | "manual")
-                    {
-                        push_issue(
-                            &mut warnings,
-                            IssueLevel::Warning,
-                            "rule_trigger",
-                            rel,
-                            format!("Unrecognized rule trigger `{trigger}`"),
-                        );
-                    } else {
-                        if trigger == "always_on" {
-                            always_on_tokens += content.len().div_ceil(4);
-                        }
-                        if trigger == "glob"
-                            && fm.get("globs").map(|s| s.trim().is_empty()).unwrap_or(true)
-                        {
-                            push_issue(
-                                &mut errors,
-                                IssueLevel::Error,
-                                "rule_globs",
-                                rel,
-                                "Rule with `trigger: glob` must declare `globs`",
-                            );
-                        } else {
-                            checks_passed += 1;
-                        }
-                    }
-                }
-                Ok(None) => push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "rule_frontmatter",
-                    rel,
-                    "Rule file missing YAML frontmatter",
-                ),
-                Err(msg) => push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "rule_frontmatter",
-                    rel,
-                    format!("Invalid YAML frontmatter: {msg}"),
-                ),
-            }
-        }
-        if rule_count == 0 {
-            push_issue(
-                &mut warnings,
-                IssueLevel::Warning,
-                "rules_empty",
-                ".agents/rules",
-                "No .md rules found in .agents/rules/",
-            );
-        }
-    }
-
-    if always_on_tokens > MAX_ALWAYS_ON_BUDGET_TOKENS {
-        push_issue(
-            &mut warnings,
-            IssueLevel::Warning,
-            "rules_budget",
-            "AGENTS.md",
-            format!(
-                "Always-on rules estimated at {always_on_tokens} tokens (limit {MAX_ALWAYS_ON_BUDGET_TOKENS})"
-            ),
-        );
-    } else {
-        checks_passed += 1;
-    }
-
-    // 5. .agents/skills/*/SKILL.md
-    let skills_dir = root.join(".agents/skills");
-    if !skills_dir.is_dir() {
-        push_issue(
-            &mut warnings,
-            IssueLevel::Warning,
-            "skills_dir",
-            ".agents/skills",
-            "Missing .agents/skills directory",
-        );
-    } else {
-        let mut skill_count = 0usize;
-        for entry in fs::read_dir(&skills_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let skill_md = path.join("SKILL.md");
-            let rel = format!(
-                ".agents/skills/{}/SKILL.md",
-                entry.file_name().to_string_lossy()
-            );
-            if !skill_md.exists() {
-                push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "skill_file",
-                    rel,
-                    "Skill folder missing SKILL.md",
-                );
-                continue;
-            }
-            skill_count += 1;
-            let content = fs::read_to_string(&skill_md)?;
-            match parse_frontmatter(&content) {
-                Ok(Some(fm))
-                    if !fm.get("name").map(|s| s.trim()).unwrap_or("").is_empty()
-                        && !fm
-                            .get("description")
-                            .map(|s| s.trim())
-                            .unwrap_or("")
-                            .is_empty() =>
-                {
-                    checks_passed += 1;
-                }
-                Ok(Some(_)) => push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "skill_frontmatter",
-                    rel,
-                    "SKILL.md frontmatter must include non-empty `name` and `description`",
-                ),
-                _ => push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "skill_frontmatter",
-                    rel,
-                    "SKILL.md missing valid YAML frontmatter",
-                ),
-            }
-        }
-        if skill_count == 0 {
-            push_issue(
-                &mut warnings,
-                IssueLevel::Warning,
-                "skills_empty",
-                ".agents/skills",
-                "No skills registered under .agents/skills/",
-            );
-        }
-    }
-
-    // 6. .agents/mcp_config.json (valid JSON, no ${VAR} placeholders)
-    let mcp_path = root.join(".agents/mcp_config.json");
-    if !mcp_path.exists() {
-        push_issue(
-            &mut errors,
-            IssueLevel::Error,
-            "mcp_config",
-            ".agents/mcp_config.json",
-            "Missing .agents/mcp_config.json",
-        );
-    } else {
-        let raw = fs::read_to_string(&mcp_path)?;
-        if contains_env_placeholder(&raw) {
-            push_issue(
-                &mut errors,
-                IssueLevel::Error,
-                "mcp_env_interpolation",
-                ".agents/mcp_config.json",
-                "Workspace mcp_config.json must not contain `${VAR}` placeholders (not expanded by Antigravity)",
-            );
-        } else {
-            match serde_json::from_str::<serde_json::Value>(&raw) {
-                Ok(val) if val.get("mcpServers").and_then(|v| v.as_object()).is_some() => {
-                    checks_passed += 1;
-                }
-                Ok(_) => push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "mcp_config_schema",
-                    ".agents/mcp_config.json",
-                    "mcp_config.json missing top-level `mcpServers` object",
-                ),
-                Err(e) => push_issue(
-                    &mut errors,
-                    IssueLevel::Error,
-                    "mcp_config_json",
-                    ".agents/mcp_config.json",
-                    format!("Invalid JSON in mcp_config.json: {e}"),
-                ),
-            }
-        }
-    }
-
-    // 7. Rotting plan/scratch files
-    check_rotting_plans(root, &mut warnings, &mut checks_passed);
-
-    // 8. .anvil/state.db integrity if initialized
-    if root.join(".anvil/state.db").exists() {
-        match IntentStore::open_readonly(root).and_then(|s| s.quick_check()) {
-            Ok(()) => checks_passed += 1,
-            Err(e) => push_issue(
-                &mut errors,
-                IssueLevel::Error,
-                "intent_db",
-                ".anvil/state.db",
-                format!("Failed .anvil/state.db integrity check: {e}"),
-            ),
-        }
-    }
-
-    // 9. Optional unified REVIEW.md + .anvil/worker.json validation + legacy .anvil/review.json deprecation
-    if root.join("REVIEW.md").exists() {
-        match crate::config::load_review_config(root) {
-            Ok(_) => checks_passed += 1,
-            Err(e) => push_issue(
-                &mut errors,
-                IssueLevel::Error,
-                "review_config",
-                "REVIEW.md",
-                format!("Invalid REVIEW.md configuration: {e}"),
-            ),
-        }
-    }
-    if root.join(".anvil/worker.json").exists() {
-        match crate::config::load_worker_config(root) {
-            Ok(_) => checks_passed += 1,
-            Err(e) => push_issue(
-                &mut errors,
-                IssueLevel::Error,
-                "worker_config",
-                ".anvil/worker.json",
-                format!("Invalid .anvil/worker.json configuration: {e}"),
-            ),
-        }
-    }
-    if root.join(".anvil/review.json").exists() {
-        push_issue(
-            &mut warnings,
-            IssueLevel::Warning,
-            "legacy_review_config",
-            ".anvil/review.json",
-            "Legacy .anvil/review.json is deprecated and ignored; move settings into REVIEW.md frontmatter and delete .anvil/review.json",
-        );
-    }
-
-    // 10. Optional repo-tracked anvil.json schema and Feature Map glob validation
-    let mut loaded_policy = None;
     let workspace_files = collect_workspace_files(root);
-    if root.join("anvil.json").exists() {
-        match load_repo_policy(root) {
-            Ok(Some(policy)) => {
-                checks_passed += 1;
-                if !policy.features.is_empty() {
-                    let mut all_features_valid = true;
-                    for (slug, feat) in &policy.features {
-                        let matcher = GlobMatcher::compile(&feat.paths)?;
-                        if !workspace_files.iter().any(|f| matcher.is_match(f)) {
-                            all_features_valid = false;
-                            push_issue(
-                                &mut warnings,
-                                IssueLevel::Warning,
-                                "feature_map_glob",
-                                format!("anvil.json#features.{slug}"),
-                                format!(
-                                    "Feature `{slug}` paths matched 0 workspace files (stale Feature Map entry)"
-                                ),
-                            );
-                        }
-                    }
-                    if all_features_valid {
-                        checks_passed += 1;
-                    }
-                }
-                loaded_policy = Some(policy);
-            }
-            Ok(None) => {}
-            Err(e) => push_issue(
-                &mut errors,
-                IssueLevel::Error,
-                "repo_policy",
-                "anvil.json",
-                format!("Invalid anvil.json policy: {e}"),
-            ),
-        }
-    }
+    let loaded_policy = check_repo_policy(
+        root,
+        &workspace_files,
+        &mut errors,
+        &mut warnings,
+        &mut checks_passed,
+    )?;
 
-    // 11. Optional deep codebase gardening audit (`anvil doctor --garden`)
     let garden = if options.garden {
         let audit = run_garden_audit(
             root,
@@ -556,6 +153,488 @@ pub fn doctor_check_with_options(
         warnings,
         garden,
     })
+}
+
+fn read_rule_bounded(
+    path: &Path,
+    label: &str,
+) -> Result<std::result::Result<Option<String>, u64>> {
+    let Some(meta) = reject_if_symlink(path, label)? else {
+        return Ok(Ok(None));
+    };
+    if !meta.is_file() {
+        return Ok(Ok(None));
+    }
+    if meta.len() > MAX_RULE_BYTES as u64 {
+        return Ok(Err(meta.len()));
+    }
+    Ok(Ok(read_bounded_file(path, MAX_RULE_BYTES, label)?))
+}
+
+fn check_agents_and_claude(
+    root: &Path,
+    errors: &mut Vec<DoctorIssue>,
+    warnings: &mut Vec<DoctorIssue>,
+    checks_passed: &mut usize,
+    always_on_tokens: &mut usize,
+) -> Result<()> {
+    let agents_path = root.join("AGENTS.md");
+    match read_rule_bounded(&agents_path, "AGENTS.md")? {
+        Ok(None) => push_issue(
+            errors,
+            IssueLevel::Error,
+            "agents_md",
+            "AGENTS.md",
+            "Missing root AGENTS.md",
+        ),
+        Err(bytes) => {
+            *always_on_tokens += (bytes as usize).div_ceil(4);
+            push_issue(
+                errors,
+                IssueLevel::Error,
+                "agents_md_size",
+                "AGENTS.md",
+                format!("AGENTS.md exceeds 24,000 byte limit ({bytes} bytes)"),
+            );
+        }
+        Ok(Some(content)) => {
+            let est_tokens = content.len().div_ceil(4);
+            *always_on_tokens += est_tokens;
+            if content.trim_start().starts_with("---") {
+                push_issue(
+                    errors,
+                    IssueLevel::Error,
+                    "agents_md_frontmatter",
+                    "AGENTS.md",
+                    "AGENTS.md must be plain Markdown without YAML frontmatter",
+                );
+            } else if est_tokens > MAX_AGENTS_TOKENS {
+                push_issue(
+                    warnings,
+                    IssueLevel::Warning,
+                    "agents_md_budget",
+                    "AGENTS.md",
+                    format!("AGENTS.md is large (~{est_tokens} tokens); keep concise"),
+                );
+            } else {
+                *checks_passed += 1;
+            }
+        }
+    }
+
+    let claude_path = root.join("CLAUDE.md");
+    match fs::symlink_metadata(&claude_path) {
+        Ok(meta) if !meta.file_type().is_symlink() => push_issue(
+            errors,
+            IssueLevel::Error,
+            "claude_symlink",
+            "CLAUDE.md",
+            "CLAUDE.md must be a symlink pointing to AGENTS.md",
+        ),
+        Ok(_) => {
+            let target = fs::read_link(&claude_path)?;
+            let resolved = if target.is_absolute() {
+                target.clone()
+            } else {
+                root.join(&target)
+            };
+            match (fs::canonicalize(&resolved), fs::canonicalize(&agents_path)) {
+                (Ok(a), Ok(b)) if a == b => *checks_passed += 1,
+                _ => push_issue(
+                    errors,
+                    IssueLevel::Error,
+                    "claude_symlink",
+                    "CLAUDE.md",
+                    format!(
+                        "CLAUDE.md symlink target `{}` does not resolve to AGENTS.md",
+                        target.display()
+                    ),
+                ),
+            }
+        }
+        Err(_) => push_issue(
+            errors,
+            IssueLevel::Error,
+            "claude_symlink",
+            "CLAUDE.md",
+            "Missing CLAUDE.md symlink to AGENTS.md",
+        ),
+    }
+    Ok(())
+}
+
+fn check_rules_and_skills(
+    root: &Path,
+    errors: &mut Vec<DoctorIssue>,
+    warnings: &mut Vec<DoctorIssue>,
+    checks_passed: &mut usize,
+    always_on_tokens: &mut usize,
+) -> Result<()> {
+    if root.join(".agents/workflows").exists() {
+        push_issue(
+            errors,
+            IssueLevel::Error,
+            "deprecated_workflows",
+            ".agents/workflows",
+            "Deprecated .agents/workflows/ directory found; use .agents/skills/*/SKILL.md instead",
+        );
+    } else {
+        *checks_passed += 1;
+    }
+
+    let rules_dir = root.join(".agents/rules");
+    reject_if_symlink(&rules_dir, ".agents/rules directory")?;
+    if !rules_dir.is_dir() {
+        push_issue(
+            errors,
+            IssueLevel::Error,
+            "rules_dir",
+            ".agents/rules",
+            "Missing .agents/rules directory",
+        );
+    } else {
+        let mut rule_count = 0usize;
+        for entry in fs::read_dir(&rules_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = format!(".agents/rules/{}", entry.file_name().to_string_lossy());
+            if path.is_dir() {
+                push_issue(
+                    errors,
+                    IssueLevel::Error,
+                    "rules_flat",
+                    rel,
+                    ".agents/rules/ must be a flat directory with no subfolders",
+                );
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            rule_count += 1;
+            let content = match read_rule_bounded(&path, &rel)? {
+                Ok(Some(c)) => c,
+                Ok(None) => continue,
+                Err(bytes) => {
+                    push_issue(
+                        errors,
+                        IssueLevel::Error,
+                        "rule_size",
+                        rel,
+                        format!("Rule exceeds 24,000 bytes ({bytes} bytes)"),
+                    );
+                    continue;
+                }
+            };
+            match parse_frontmatter(&content) {
+                Ok(Some(fm)) => {
+                    let trigger = fm.get("trigger").map(String::as_str).unwrap_or("");
+                    if trigger.is_empty() || !is_snake_case(trigger) {
+                        push_issue(
+                            errors,
+                            IssueLevel::Error,
+                            "rule_trigger",
+                            rel,
+                            "Rule frontmatter missing valid snake_case `trigger`",
+                        );
+                    } else if !matches!(trigger, "always_on" | "glob" | "model_decision" | "manual")
+                    {
+                        push_issue(
+                            warnings,
+                            IssueLevel::Warning,
+                            "rule_trigger",
+                            rel,
+                            format!("Unrecognized rule trigger `{trigger}`"),
+                        );
+                    } else {
+                        if trigger == "always_on" {
+                            *always_on_tokens += content.len().div_ceil(4);
+                        }
+                        if trigger == "glob"
+                            && fm.get("globs").map(|s| s.trim().is_empty()).unwrap_or(true)
+                        {
+                            push_issue(
+                                errors,
+                                IssueLevel::Error,
+                                "rule_globs",
+                                rel,
+                                "Rule with `trigger: glob` must declare `globs`",
+                            );
+                        } else {
+                            *checks_passed += 1;
+                        }
+                    }
+                }
+                Ok(None) => push_issue(
+                    errors,
+                    IssueLevel::Error,
+                    "rule_frontmatter",
+                    rel,
+                    "Rule file missing YAML frontmatter",
+                ),
+                Err(msg) => push_issue(
+                    errors,
+                    IssueLevel::Error,
+                    "rule_frontmatter",
+                    rel,
+                    format!("Invalid YAML frontmatter: {msg}"),
+                ),
+            }
+        }
+        if rule_count == 0 {
+            push_issue(
+                warnings,
+                IssueLevel::Warning,
+                "rules_empty",
+                ".agents/rules",
+                "No .md rules found in .agents/rules/",
+            );
+        }
+    }
+
+    if *always_on_tokens > MAX_ALWAYS_ON_BUDGET_TOKENS {
+        push_issue(
+            warnings,
+            IssueLevel::Warning,
+            "rules_budget",
+            "AGENTS.md",
+            format!(
+                "Always-on rules estimated at {} tokens (limit {MAX_ALWAYS_ON_BUDGET_TOKENS})",
+                *always_on_tokens
+            ),
+        );
+    } else {
+        *checks_passed += 1;
+    }
+
+    let skills_dir = root.join(".agents/skills");
+    reject_if_symlink(&skills_dir, ".agents/skills directory")?;
+    if !skills_dir.is_dir() {
+        push_issue(
+            warnings,
+            IssueLevel::Warning,
+            "skills_dir",
+            ".agents/skills",
+            "Missing .agents/skills directory",
+        );
+    } else {
+        let mut skill_count = 0usize;
+        for entry in fs::read_dir(&skills_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let skill_md = path.join("SKILL.md");
+            let rel = format!(
+                ".agents/skills/{}/SKILL.md",
+                entry.file_name().to_string_lossy()
+            );
+            let Some(content) = read_bounded_file(&skill_md, MAX_CONFIG_FILE_BYTES, &rel)? else {
+                push_issue(
+                    errors,
+                    IssueLevel::Error,
+                    "skill_file",
+                    rel,
+                    "Skill folder missing SKILL.md",
+                );
+                continue;
+            };
+            skill_count += 1;
+            match parse_frontmatter(&content) {
+                Ok(Some(fm))
+                    if !fm.get("name").map(|s| s.trim()).unwrap_or("").is_empty()
+                        && !fm
+                            .get("description")
+                            .map(|s| s.trim())
+                            .unwrap_or("")
+                            .is_empty() =>
+                {
+                    *checks_passed += 1;
+                }
+                Ok(Some(_)) => push_issue(
+                    errors,
+                    IssueLevel::Error,
+                    "skill_frontmatter",
+                    rel,
+                    "SKILL.md frontmatter must include non-empty `name` and `description`",
+                ),
+                _ => push_issue(
+                    errors,
+                    IssueLevel::Error,
+                    "skill_frontmatter",
+                    rel,
+                    "SKILL.md missing valid YAML frontmatter",
+                ),
+            }
+        }
+        if skill_count == 0 {
+            push_issue(
+                warnings,
+                IssueLevel::Warning,
+                "skills_empty",
+                ".agents/skills",
+                "No skills registered under .agents/skills/",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_workspace_configs(
+    root: &Path,
+    errors: &mut Vec<DoctorIssue>,
+    warnings: &mut Vec<DoctorIssue>,
+    checks_passed: &mut usize,
+) -> Result<()> {
+    let mcp_path = root.join(".agents/mcp_config.json");
+    let Some(raw) = read_bounded_file(&mcp_path, MAX_CONFIG_FILE_BYTES, ".agents/mcp_config.json")?
+    else {
+        push_issue(
+            errors,
+            IssueLevel::Error,
+            "mcp_config",
+            ".agents/mcp_config.json",
+            "Missing .agents/mcp_config.json",
+        );
+        return check_local_state(root, errors, warnings, checks_passed);
+    };
+    if contains_env_placeholder(&raw) {
+        push_issue(
+            errors,
+            IssueLevel::Error,
+            "mcp_env_interpolation",
+            ".agents/mcp_config.json",
+            "Workspace mcp_config.json must not contain `${VAR}` placeholders (not expanded by Antigravity)",
+        );
+    } else {
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(val) if val.get("mcpServers").and_then(|v| v.as_object()).is_some() => {
+                *checks_passed += 1;
+            }
+            Ok(_) => push_issue(
+                errors,
+                IssueLevel::Error,
+                "mcp_config_schema",
+                ".agents/mcp_config.json",
+                "mcp_config.json missing top-level `mcpServers` object",
+            ),
+            Err(e) => push_issue(
+                errors,
+                IssueLevel::Error,
+                "mcp_config_json",
+                ".agents/mcp_config.json",
+                format!("Invalid JSON in mcp_config.json: {e}"),
+            ),
+        }
+    }
+    check_local_state(root, errors, warnings, checks_passed)
+}
+
+fn check_local_state(
+    root: &Path,
+    errors: &mut Vec<DoctorIssue>,
+    warnings: &mut Vec<DoctorIssue>,
+    checks_passed: &mut usize,
+) -> Result<()> {
+    check_rotting_plans(root, warnings, checks_passed);
+
+    if root.join(".anvil/state.db").exists() {
+        match IntentStore::open_readonly(root).and_then(|s| s.quick_check()) {
+            Ok(()) => *checks_passed += 1,
+            Err(e) => push_issue(
+                errors,
+                IssueLevel::Error,
+                "intent_db",
+                ".anvil/state.db",
+                format!("Failed .anvil/state.db integrity check: {e}"),
+            ),
+        }
+    }
+    if root.join("REVIEW.md").exists() {
+        match crate::config::load_review_config(root) {
+            Ok(_) => *checks_passed += 1,
+            Err(e) => push_issue(
+                errors,
+                IssueLevel::Error,
+                "review_config",
+                "REVIEW.md",
+                format!("Invalid REVIEW.md configuration: {e}"),
+            ),
+        }
+    }
+    if root.join(".anvil/worker.json").exists() {
+        match crate::config::load_worker_config(root) {
+            Ok(_) => *checks_passed += 1,
+            Err(e) => push_issue(
+                errors,
+                IssueLevel::Error,
+                "worker_config",
+                ".anvil/worker.json",
+                format!("Invalid .anvil/worker.json configuration: {e}"),
+            ),
+        }
+    }
+    if root.join(".anvil/review.json").exists() {
+        push_issue(
+            warnings,
+            IssueLevel::Warning,
+            "legacy_review_config",
+            ".anvil/review.json",
+            "Legacy .anvil/review.json is deprecated and ignored; move settings into REVIEW.md frontmatter and delete .anvil/review.json",
+        );
+    }
+    Ok(())
+}
+
+fn check_repo_policy(
+    root: &Path,
+    workspace_files: &[String],
+    errors: &mut Vec<DoctorIssue>,
+    warnings: &mut Vec<DoctorIssue>,
+    checks_passed: &mut usize,
+) -> Result<Option<RepoPolicy>> {
+    if !root.join("anvil.json").exists() {
+        return Ok(None);
+    }
+    match load_repo_policy(root) {
+        Ok(Some(policy)) => {
+            *checks_passed += 1;
+            if !policy.features.is_empty() {
+                let mut all_features_valid = true;
+                for (slug, feat) in &policy.features {
+                    let matcher = GlobMatcher::compile(&feat.paths)?;
+                    if !workspace_files.iter().any(|f| matcher.is_match(f)) {
+                        all_features_valid = false;
+                        push_issue(
+                            warnings,
+                            IssueLevel::Warning,
+                            "feature_map_glob",
+                            format!("anvil.json#features.{slug}"),
+                            format!(
+                                "Feature `{slug}` paths matched 0 workspace files (stale Feature Map entry)"
+                            ),
+                        );
+                    }
+                }
+                if all_features_valid {
+                    *checks_passed += 1;
+                }
+            }
+            Ok(Some(policy))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            push_issue(
+                errors,
+                IssueLevel::Error,
+                "repo_policy",
+                "anvil.json",
+                format!("Invalid anvil.json policy: {e}"),
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn run_garden_audit(
@@ -682,27 +761,16 @@ fn run_garden_audit(
 }
 
 fn collect_workspace_files(root: &Path) -> Vec<String> {
-    let git_out = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(root)
-        .output();
-    if let Ok(out) = git_out
-        && out.status.success()
-    {
-        let mut set = BTreeSet::new();
-        for raw in out.stdout.split(|b| *b == 0) {
-            if raw.is_empty() {
-                continue;
-            }
-            let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-            if !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
-                set.insert(rel);
+    if let Ok(tracked) = git_ls_files(root, false) {
+        let mut set: BTreeSet<String> = tracked
+            .into_iter()
+            .filter(|rel| !rel.starts_with(".anvil/") && !rel.starts_with("target/"))
+            .collect();
+        if let Ok(untracked) = git_ls_files(root, true) {
+            for rel in untracked {
+                if !rel.starts_with(".anvil/") && !rel.starts_with("target/") {
+                    set.insert(rel);
+                }
             }
         }
         return set.into_iter().collect();

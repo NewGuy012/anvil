@@ -1,13 +1,18 @@
-use std::fs;
 use std::ops::ControlFlow;
 use std::path::Path;
 
 use anvil_ctx::{new_rust_parser, visit_ast};
 use anvil_git::get_lease;
-use anvil_intent::{CommentGuardConfig, GlobMatcher, RepoPolicy, StructuralRule, safe_rel_path};
+use anvil_intent::{
+    CommentGuardConfig, CompiledMarkdownGuard, GlobMatcher, MarkdownGuardConfig, RepoPolicy,
+    StructuralRule,
+};
 use tree_sitter::{Node, Parser};
 
-use crate::diff_scope::{collect_diff_scope, line_in_ranges, range_overlaps};
+use crate::diff_scope::{
+    DiffScope, collect_diff_scope, is_python_source, is_ts_js_source, line_in_ranges,
+    range_overlaps, read_safe_source,
+};
 use crate::error::Result;
 use crate::model::{PolicyViolation, PolicyViolationKind};
 
@@ -37,6 +42,17 @@ pub fn lint_policy_in_diff(
     scan_all: bool,
 ) -> Result<Vec<PolicyViolation>> {
     let scope = collect_diff_scope(target_root, base_ref, scan_all)?;
+    lint_policy_in_scope(workspace_root, target_root, policy, task_id, &scope, scan_all)
+}
+
+pub(crate) fn lint_policy_in_scope(
+    workspace_root: &Path,
+    target_root: &Path,
+    policy: &RepoPolicy,
+    task_id: Option<&str>,
+    scope: &DiffScope,
+    scan_all: bool,
+) -> Result<Vec<PolicyViolation>> {
     let mut violations = Vec::new();
 
     if policy.markdown_guard.enabled {
@@ -44,7 +60,7 @@ pub fn lint_policy_in_diff(
             workspace_root,
             task_id,
             &scope.newly_added,
-            &policy.markdown_guard.allow_new_globs,
+            &policy.markdown_guard,
             &mut violations,
         )?;
     }
@@ -66,16 +82,7 @@ pub fn lint_policy_in_diff(
     let mut rust_parser = new_rust_parser()?;
 
     for (rel_path, ranges) in &scope.changed_ranges {
-        let Ok(safe_rel) = safe_rel_path(target_root, Path::new(rel_path)) else {
-            continue;
-        };
-        let abs_path = target_root.join(&safe_rel);
-        if !fs::symlink_metadata(&abs_path)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-        {
-            continue;
-        }
-        let Ok(source) = fs::read_to_string(&abs_path) else {
+        let Some(source) = read_safe_source(target_root, rel_path)? else {
             continue;
         };
 
@@ -100,9 +107,9 @@ pub fn lint_policy_in_diff(
             lint_rust_policy(&mut rust_parser, &ctx, &mut violations);
         } else if rel_path == "Cargo.toml" || rel_path.ends_with("/Cargo.toml") {
             lint_cargo_toml(&ctx, &mut violations);
-        } else if is_python_path(rel_path) {
+        } else if is_python_source(rel_path) {
             lint_script_policy(&ctx, ScriptKind::Python, &mut violations);
-        } else if is_ts_js_path(rel_path) {
+        } else if is_ts_js_source(rel_path) {
             lint_script_policy(&ctx, ScriptKind::TypeScript, &mut violations);
         } else if !active_rules.is_empty() {
             lint_plain_patterns(&ctx, &mut violations);
@@ -116,27 +123,17 @@ fn check_markdown_guard(
     workspace_root: &Path,
     task_id: Option<&str>,
     newly_added: &std::collections::BTreeSet<String>,
-    allow_new_globs: &[String],
+    config: &MarkdownGuardConfig,
     violations: &mut Vec<PolicyViolation>,
 ) -> Result<()> {
-    let allow_matcher = GlobMatcher::compile(allow_new_globs)?;
-    let exact_leases: Vec<String> = task_id
+    let owned_paths = task_id
         .and_then(|tid| get_lease(workspace_root, tid).ok())
-        .map(|l| {
-            l.owned_paths
-                .into_iter()
-                .filter(|p| !p.contains(['*', '?', '[', '{']))
-                .collect()
-        })
+        .map(|l| l.owned_paths)
         .unwrap_or_default();
-    let exact_matcher = GlobMatcher::compile(&exact_leases)?;
+    let guard = CompiledMarkdownGuard::compile(config, &owned_paths)?;
 
     for path in newly_added {
-        let lower = path.to_ascii_lowercase();
-        if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
-            continue;
-        }
-        if !allow_matcher.is_match(path) && !exact_matcher.is_match(path) {
+        if guard.is_unsolicited(path) {
             violations.push(PolicyViolation {
                 rule_id: "markdown-guard".to_string(),
                 file: path.clone(),
@@ -491,14 +488,31 @@ enum ScriptKind {
     TypeScript,
 }
 
-fn is_python_path(rel: &str) -> bool {
-    rel.ends_with(".py") || rel.ends_with(".pyi")
-}
-
-fn is_ts_js_path(rel: &str) -> bool {
-    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
-        .iter()
-        .any(|ext| rel.ends_with(ext))
+fn strip_ts_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'/' if bytes.get(i + 1) == Some(&b'/') => return &line[..i],
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    line
 }
 
 fn lint_script_policy(
@@ -630,7 +644,7 @@ fn lint_script_policy(
 
         let code = match kind {
             ScriptKind::Python => raw_line.split('#').next().unwrap_or("").trim(),
-            ScriptKind::TypeScript => raw_line.split("//").next().unwrap_or("").trim(),
+            ScriptKind::TypeScript => strip_ts_inline_comment(raw_line).trim(),
         };
 
         for rule in rules {
@@ -667,14 +681,17 @@ fn lint_script_policy(
 }
 
 fn python_import_matches(code: &str, forbidden: &str) -> bool {
-    let module = if let Some(rest) = code.strip_prefix("from ") {
-        rest.split_whitespace().next().unwrap_or("")
-    } else if let Some(rest) = code.strip_prefix("import ") {
-        rest.split([',', ' ']).next().unwrap_or("")
-    } else {
-        return false;
-    };
-    module == forbidden || module.starts_with(&format!("{forbidden}."))
+    if let Some(rest) = code.strip_prefix("from ") {
+        let module = rest.split_whitespace().next().unwrap_or("");
+        return module == forbidden || module.starts_with(&format!("{forbidden}."));
+    }
+    if let Some(rest) = code.strip_prefix("import ") {
+        return rest.split(',').any(|part| {
+            let module = part.split_whitespace().next().unwrap_or("");
+            module == forbidden || module.starts_with(&format!("{forbidden}."))
+        });
+    }
+    false
 }
 
 fn ts_import_matches(code: &str, forbidden: &str) -> bool {

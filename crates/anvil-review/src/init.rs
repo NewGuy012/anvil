@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_git::hooks_install;
+use anvil_intent::{read_bounded_file, reject_if_symlink, write_atomic};
 use serde::{Deserialize, Serialize};
 
 use crate::doctor::{DoctorReport, doctor_check};
@@ -237,18 +238,14 @@ pub fn init_workspace_with_options(
     }
 
     let gitignore_path = root.join(".gitignore");
-    let gi = if gitignore_path.exists() {
-        fs::read_to_string(&gitignore_path)?
-    } else {
-        String::new()
-    };
+    let gi = read_bounded_file(&gitignore_path, 256 * 1024, ".gitignore")?.unwrap_or_default();
     if !gi.lines().any(|l| matches!(l.trim(), ".anvil" | ".anvil/")) {
         let mut next = gi;
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
         next.push_str(".anvil/\n");
-        fs::write(&gitignore_path, next)?;
+        write_atomic(&gitignore_path, next.as_bytes(), false)?;
         created.push(".gitignore".to_string());
     } else {
         skipped.push(".gitignore".to_string());
@@ -279,14 +276,23 @@ fn write_scaffold(
     skipped: &mut Vec<String>,
 ) -> Result<()> {
     let target = root.join(rel);
-    if target.exists() && !force {
+    if let Some(parent) = target.parent()
+        && parent != root
+    {
+        let mut cursor = root.to_path_buf();
+        if let Ok(rel_parent) = parent.strip_prefix(root) {
+            for comp in rel_parent.components() {
+                cursor.push(comp);
+                reject_if_symlink(&cursor, &cursor.display().to_string())?;
+            }
+        }
+        fs::create_dir_all(parent)?;
+    }
+    if reject_if_symlink(&target, rel)?.is_some() && !force {
         skipped.push(rel.to_string());
         return Ok(());
     }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&target, content)?;
+    write_atomic(&target, content.as_bytes(), false)?;
     created.push(rel.to_string());
     Ok(())
 }

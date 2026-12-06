@@ -5,32 +5,57 @@ use std::process::Command;
 use anvil_git::{
     diff_changed_line_ranges, git_ls_files, parse_unified_diff, resolve_merge_base_target,
 };
+use anvil_intent::{read_bounded_bytes, safe_rel_path};
 
 use crate::error::{Result, VerifyError};
 
-const EXCLUDED_PREFIXES: &[&str] = &[
-    ".anvil/",
-    "target/",
-    ".venv/",
-    "venv/",
-    "__pycache__/",
-    ".pytest_cache/",
-    ".ruff_cache/",
-    ".mypy_cache/",
-    "node_modules/",
+pub(crate) const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) const IGNORED_DIRS: &[&str] = &[
+    ".anvil",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "node_modules",
 ];
 
+#[derive(Clone, Default)]
 pub(crate) struct DiffScope {
     pub changed_ranges: BTreeMap<String, Vec<(usize, usize)>>,
     pub newly_added: BTreeSet<String>,
 }
 
-pub(crate) fn is_excluded_rel(rel: &str) -> bool {
+pub(crate) fn has_ignored_dir(rel: &str) -> bool {
     let norm = rel.replace('\\', "/");
-    EXCLUDED_PREFIXES.iter().any(|p| norm.starts_with(p))
-        || norm.contains("/target/")
-        || norm.contains("/node_modules/")
-        || norm.contains("/.venv/")
+    let dir_part = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    dir_part
+        .split('/')
+        .any(|seg| !seg.is_empty() && IGNORED_DIRS.contains(&seg))
+}
+
+pub(crate) fn is_python_source(rel: &str) -> bool {
+    rel.ends_with(".py") || rel.ends_with(".pyi")
+}
+
+pub(crate) fn is_ts_js_source(rel: &str) -> bool {
+    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| rel.ends_with(ext))
+}
+
+pub(crate) fn read_safe_source(root: &Path, rel_path: &str) -> Result<Option<String>> {
+    let Ok(safe_rel) = safe_rel_path(root, Path::new(rel_path)) else {
+        return Ok(None);
+    };
+    let abs = root.join(&safe_rel);
+    let Some(bytes) = read_bounded_bytes(&abs, MAX_SOURCE_BYTES, "source file")? else {
+        return Ok(None);
+    };
+    Ok(String::from_utf8(bytes).ok())
 }
 
 pub(crate) fn line_in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
@@ -67,7 +92,7 @@ pub(crate) fn collect_diff_scope(
         if diff_out.status.success() {
             let parsed = parse_unified_diff(&String::from_utf8_lossy(&diff_out.stdout));
             for (path, file_ranges) in diff_changed_line_ranges(&parsed) {
-                if !is_excluded_rel(&path) {
+                if !has_ignored_dir(&path) {
                     changed_ranges.insert(path, file_ranges);
                 }
             }
@@ -80,7 +105,7 @@ pub(crate) fn collect_diff_scope(
         if added_out.status.success() {
             for line in String::from_utf8_lossy(&added_out.stdout).lines() {
                 let p = line.trim().replace('\\', "/");
-                if !p.is_empty() && !is_excluded_rel(&p) {
+                if !p.is_empty() && !has_ignored_dir(&p) {
                     newly_added.insert(p);
                 }
             }
@@ -88,7 +113,7 @@ pub(crate) fn collect_diff_scope(
     }
 
     for rel in git_ls_files(repo_root, true)? {
-        if !is_excluded_rel(&rel) {
+        if !has_ignored_dir(&rel) {
             newly_added.insert(rel.clone());
             changed_ranges.entry(rel).or_default().push((1, usize::MAX));
         }
@@ -96,7 +121,7 @@ pub(crate) fn collect_diff_scope(
 
     if scan_all {
         for rel in git_ls_files(repo_root, false)? {
-            if !is_excluded_rel(&rel) {
+            if !has_ignored_dir(&rel) {
                 changed_ranges.insert(rel, vec![(1, usize::MAX)]);
             }
         }

@@ -1,15 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use anvil_intent::{GlobMatcher, safe_rel_path};
+use anvil_intent::{GlobMatcher, read_bounded_file, safe_rel_path};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::error::{CtxError, Result};
 use crate::fence::{xml_escape_attr, xml_escape_text};
-use crate::packer::{collect_rust_files, extract_tree_symbols};
+use crate::packer::{MAX_SOURCE_BYTES, collect_rust_files, extract_tree_symbols};
 
 /// Options controlling AST enclosing & blast-radius extraction for code reviews.
 #[derive(Debug, Clone)]
@@ -132,10 +131,9 @@ pub fn build_review_context(
             continue;
         }
         let abs = root.join(&safe_rel);
-        if !abs.is_file() {
+        let Some(source) = read_bounded_file(&abs, MAX_SOURCE_BYTES, "rust source")? else {
             continue;
-        }
-        let source = fs::read_to_string(&abs)?;
+        };
         let Some(tree) = parser.parse(&source, None) else {
             continue;
         };
@@ -176,7 +174,8 @@ pub fn build_review_context(
             if changed_ranges.contains_key(&rel_path) {
                 continue;
             }
-            let Ok(source) = fs::read_to_string(&abs_path) else {
+            let Ok(Some(source)) = read_bounded_file(&abs_path, MAX_SOURCE_BYTES, "rust source")
+            else {
                 continue;
             };
             let is_test_file = rel_path.contains("/tests/")

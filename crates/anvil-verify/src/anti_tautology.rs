@@ -1,13 +1,11 @@
 use std::collections::HashSet;
-use std::fs;
 use std::ops::ControlFlow;
 use std::path::Path;
 
 use anvil_ctx::{new_rust_parser, visit_ast};
-use anvil_intent::safe_rel_path;
 use tree_sitter::Node;
 
-use crate::diff_scope::{collect_diff_scope, range_overlaps};
+use crate::diff_scope::{DiffScope, collect_diff_scope, range_overlaps, read_safe_source};
 use crate::error::Result;
 use crate::model::{LintViolationKind, TestLintViolation};
 
@@ -18,48 +16,47 @@ pub fn lint_tests_in_diff(
     scan_all: bool,
 ) -> Result<Vec<TestLintViolation>> {
     let scope = collect_diff_scope(repo_root, base_ref, scan_all)?;
-    let changed_ranges = scope.changed_ranges;
+    lint_tests_in_scope(repo_root, &scope, scan_all)
+}
 
+pub(crate) fn lint_tests_in_scope(
+    repo_root: &Path,
+    scope: &DiffScope,
+    scan_all: bool,
+) -> Result<Vec<TestLintViolation>> {
+    let changed_ranges = &scope.changed_ranges;
     if changed_ranges.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut parser = new_rust_parser()?;
-
     let mut violations = Vec::new();
     for (rel_path, ranges) in changed_ranges {
         let is_rust = rel_path.ends_with(".rs");
-        let is_py = is_python_test_path(&rel_path);
-        let is_ts = is_ts_js_test_path(&rel_path);
+        let is_py = is_python_test_path(rel_path);
+        let is_ts = is_ts_js_test_path(rel_path);
         if !is_rust && !is_py && !is_ts {
             continue;
         }
-        let Ok(safe_rel) = safe_rel_path(repo_root, Path::new(&rel_path)) else {
+        let Some(source) = read_safe_source(repo_root, rel_path)? else {
             continue;
         };
-        let abs_path = repo_root.join(&safe_rel);
-        if !fs::symlink_metadata(&abs_path)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-        {
-            continue;
-        }
-        let source = fs::read_to_string(&abs_path)?;
         if is_rust {
             let Some(tree) = parser.parse(&source, None) else {
                 continue;
             };
             lint_rust_tests(
-                &rel_path,
+                rel_path,
                 &source,
                 tree.root_node(),
-                &ranges,
+                ranges,
                 scan_all,
                 &mut violations,
             );
         } else if is_py {
-            lint_python_tests(&rel_path, &source, &ranges, scan_all, &mut violations);
+            lint_python_tests(rel_path, &source, ranges, scan_all, &mut violations);
         } else if is_ts {
-            lint_ts_js_tests(&rel_path, &source, &ranges, scan_all, &mut violations);
+            lint_ts_js_tests(rel_path, &source, ranges, scan_all, &mut violations);
         }
     }
 

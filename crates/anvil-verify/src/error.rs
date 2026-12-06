@@ -18,9 +18,6 @@ pub enum VerifyError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("tree-sitter error: {0}")]
-    TreeSitter(String),
-
     #[error("command execution error: {0}")]
     Command(String),
 }

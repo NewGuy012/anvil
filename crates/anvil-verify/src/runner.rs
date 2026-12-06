@@ -1,40 +1,33 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anvil_git::{current_head_sha, get_lease, git_ls_files, resolve_task_root};
 use anvil_intent::{
-    CustomVerifyStep, GlobMatcher, IntentStore, RecordVerifyRunInput, RepoPolicy, Timestamp,
-    VerifyCommandSpec, VerifyProfile, load_repo_policy, load_worker_config, read_bounded_file,
-    safe_rel_path, validate_task_id, write_atomic,
+    CustomVerifyStep, DEFAULT_MAX_OUTPUT_BYTES, GlobMatcher, IntentError, IntentStore,
+    ProcessRequest, RecordVerifyRunInput, RepoPolicy, Timestamp, VerifyCommandSpec, VerifyProfile,
+    load_repo_policy, load_worker_config, read_bounded_bytes, read_bounded_file,
+    reject_if_symlink, run_command_bounded, safe_rel_path, validate_task_id, write_atomic,
 };
 
-use crate::anti_tautology::lint_tests_in_diff;
-use crate::diff_scope::collect_diff_scope;
+use crate::anti_tautology::lint_tests_in_scope;
+use crate::diff_scope::{
+    DiffScope, collect_diff_scope, has_ignored_dir, is_python_source, is_ts_js_source,
+};
 use crate::error::{Result, VerifyError};
 use crate::model::{
     BenchmarkResult, Blocker, CheckSummary, PolicyViolation, StampStatus, TestLintViolation,
     VerifiedArtifact, VerifyLanguage, VerifyOptions, VerifyReport, VerifyStep,
 };
-use crate::policy_lint::lint_policy_in_diff;
+use crate::policy_lint::lint_policy_in_scope;
 
-const IGNORED_DIRS: &[&str] = &[
-    ".anvil",
-    "target",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".mypy_cache",
-    "node_modules",
-];
+const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
 const PYTHON_MARKERS: &[&str] = &[
     "pyproject.toml",
@@ -70,13 +63,6 @@ fn report_path_for(workspace_root: &Path, task_id: Option<&str>) -> PathBuf {
     }
 }
 
-fn has_ignored_dir(rel: &str) -> bool {
-    let dir_part = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    dir_part
-        .split('/')
-        .any(|seg| !seg.is_empty() && IGNORED_DIRS.contains(&seg))
-}
-
 fn is_lockfile(rel: &str) -> bool {
     let name = rel.rsplit_once('/').map(|(_, f)| f).unwrap_or(rel);
     matches!(name, "Cargo.lock" | "uv.lock" | "bun.lock" | "bun.lockb")
@@ -88,11 +74,25 @@ pub fn compute_tree_blake3(target_root: &Path, head_sha: &str) -> Result<String>
     Ok(tree.unwrap_or_default())
 }
 
-fn hash_entry(hasher: &mut blake3::Hasher, rel: &str, payload: &[u8]) {
-    hasher.update(rel.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(payload);
-    hasher.update(b"\0");
+fn update_hashers(
+    source_h: Option<&mut blake3::Hasher>,
+    tree_h: Option<&mut blake3::Hasher>,
+    bytes: &[u8],
+) {
+    if let Some(h) = source_h {
+        h.update(bytes);
+    }
+    if let Some(h) = tree_h {
+        h.update(bytes);
+    }
+}
+
+fn write_verify_file(workspace_root: &Path, path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
+    reject_if_symlink(&workspace_root.join(".anvil"), "anvil directory")?;
+    reject_if_symlink(&verify_dir(workspace_root), "verify directory")?;
+    reject_if_symlink(path, label)?;
+    write_atomic(path, bytes, false)?;
+    Ok(())
 }
 
 fn compute_repo_blake3s(
@@ -109,28 +109,42 @@ fn compute_repo_blake3s(
         h.update(b"\0");
         h
     });
+    let mut buf = [0u8; 65_536];
 
     for rel in git_ls_files(target_root, false)? {
         if has_ignored_dir(&rel) {
             continue;
         }
+        let mut sh = (!is_lockfile(&rel)).then_some(&mut source_hasher);
+        let mut th = tree_hasher.as_mut();
+        update_hashers(sh.as_deref_mut(), th.as_deref_mut(), rel.as_bytes());
+        update_hashers(sh.as_deref_mut(), th.as_deref_mut(), b"\0");
+
         let full = target_root.join(&rel);
-        let payload = match fs::symlink_metadata(&full) {
+        match fs::symlink_metadata(&full) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                let mut buf = b"<symlink>".to_vec();
-                buf.extend_from_slice(fs::read_link(&full)?.to_string_lossy().as_bytes());
-                buf
+                update_hashers(sh.as_deref_mut(), th.as_deref_mut(), b"<symlink>");
+                let target = fs::read_link(&full)?;
+                update_hashers(
+                    sh.as_deref_mut(),
+                    th.as_deref_mut(),
+                    target.to_string_lossy().as_bytes(),
+                );
             }
-            Ok(meta) if meta.is_file() => fs::read(&full)?,
-            Ok(_) => b"<nonfile>".to_vec(),
-            Err(_) => b"<deleted>".to_vec(),
-        };
-        if !is_lockfile(&rel) {
-            hash_entry(&mut source_hasher, &rel, &payload);
+            Ok(meta) if meta.is_file() => {
+                let mut file = fs::File::open(&full)?;
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    update_hashers(sh.as_deref_mut(), th.as_deref_mut(), &buf[..n]);
+                }
+            }
+            Ok(_) => update_hashers(sh.as_deref_mut(), th.as_deref_mut(), b"<nonfile>"),
+            Err(_) => update_hashers(sh.as_deref_mut(), th.as_deref_mut(), b"<deleted>"),
         }
-        if let Some(ref mut th) = tree_hasher {
-            hash_entry(th, &rel, &payload);
-        }
+        update_hashers(sh, th, b"\0");
     }
 
     let source = source_hasher.finalize().to_hex().to_string();
@@ -268,9 +282,26 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         }
     }
 
+    let base_scope = collect_diff_scope(&target_root, opts.base_ref.as_deref(), false)?;
+    let full_scope = if opts.scan_all_tests || opts.scan_all_policy {
+        let mut s = base_scope.clone();
+        for rel in git_ls_files(&target_root, false)? {
+            if !has_ignored_dir(&rel) {
+                s.changed_ranges.insert(rel, vec![(1, usize::MAX)]);
+            }
+        }
+        Some(s)
+    } else {
+        None
+    };
+
     // Run anti-tautology test checks across changed Rust, Python, and TypeScript test files.
-    let lint_violations =
-        lint_tests_in_diff(&target_root, opts.base_ref.as_deref(), opts.scan_all_tests)?;
+    let lint_scope = if opts.scan_all_tests {
+        full_scope.as_ref().unwrap_or(&base_scope)
+    } else {
+        &base_scope
+    };
+    let lint_violations = lint_tests_in_scope(&target_root, lint_scope, opts.scan_all_tests)?;
     let anti_tautology_ok = lint_violations.is_empty();
     let violation_count = lint_violations.len();
     state.lint_violations.extend(lint_violations);
@@ -296,12 +327,17 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
     };
 
     if let Some(ref policy) = loaded_policy {
-        let p_violations = lint_policy_in_diff(
+        let policy_scope = if opts.scan_all_policy {
+            full_scope.as_ref().unwrap_or(&base_scope)
+        } else {
+            &base_scope
+        };
+        let p_violations = lint_policy_in_scope(
             workspace_root,
             &target_root,
             policy,
             opts.task_id.as_deref(),
-            opts.base_ref.as_deref(),
+            policy_scope,
             opts.scan_all_policy,
         )?;
         let policy_ok = p_violations.is_empty();
@@ -342,6 +378,7 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
             &target_root,
             policy,
             &opts,
+            &base_scope,
             *languages.first().unwrap_or(&VerifyLanguage::Rust),
             &mut state,
         )?;
@@ -450,17 +487,19 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
     // Persist report JSON atomically (scoped/task runs only stamp latest.json when workspace-wide).
     let report_json = serde_json::to_string_pretty(&report)?;
     if opts.task_id.is_none() && opts.package.is_none() {
-        write_atomic(
+        write_verify_file(
+            workspace_root,
             &report_path_for(workspace_root, None),
+            "verify report",
             report_json.as_bytes(),
-            false,
         )?;
     }
     if let Some(ref tid) = opts.task_id {
-        write_atomic(
+        write_verify_file(
+            workspace_root,
             &report_path_for(workspace_root, Some(tid)),
+            "verify report",
             report_json.as_bytes(),
-            false,
         )?;
     }
 
@@ -497,16 +536,6 @@ fn step_group_ok(steps: &[VerifyStep], kind: &str) -> bool {
 
 fn is_rust_source(rel: &str) -> bool {
     rel.ends_with(".rs")
-}
-
-fn is_python_source(rel: &str) -> bool {
-    rel.ends_with(".py") || rel.ends_with(".pyi")
-}
-
-fn is_ts_js_source(rel: &str) -> bool {
-    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
-        .iter()
-        .any(|ext| rel.ends_with(ext))
 }
 
 fn detect_rust_edition(target_root: &Path) -> &'static str {
@@ -937,13 +966,15 @@ pub fn verify_status(
         validate_task_id(tid)?;
     }
     let workspace_root = workspace_root.as_ref();
+    reject_if_symlink(&workspace_root.join(".anvil"), "anvil directory")?;
+    reject_if_symlink(&verify_dir(workspace_root), "verify directory")?;
     let path = report_path_for(workspace_root, task_id);
 
     let target_root = resolve_task_root(workspace_root, task_id);
     let current_head = current_head_sha(&target_root)?;
     let current_tree = compute_tree_blake3(&target_root, &current_head)?;
 
-    if !path.exists() {
+    let Some(raw) = read_bounded_file(&path, 4 * 1024 * 1024, "verify report")? else {
         return Ok(VerifyReport {
             task_id: task_id.map(str::to_string),
             target_root: target_root.display().to_string(),
@@ -969,13 +1000,6 @@ pub fn verify_status(
                 action_needed: "Run `anvil verify` to emit a HEAD-stamped report.".to_string(),
             }),
         });
-    }
-
-    let Some(raw) = read_bounded_file(&path, 4 * 1024 * 1024, "verify report")? else {
-        return Err(VerifyError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("missing verify report '{}'", path.display()),
-        )));
     };
     let mut report: VerifyReport = serde_json::from_str(&raw)?;
 
@@ -1055,11 +1079,15 @@ fn resolve_program_and_path(program: &str) -> (PathBuf, Option<OsString>) {
         }
     }
 
-    let resolved = dirs
-        .iter()
-        .map(|d| d.join(program))
-        .find(|cand| is_executable_file(cand))
-        .unwrap_or_else(|| PathBuf::from(program));
+    let prog_path = Path::new(program);
+    let resolved = if prog_path.components().count() > 1 {
+        prog_path.to_path_buf()
+    } else {
+        dirs.iter()
+            .map(|d| d.join(program))
+            .find(|cand| is_executable_file(cand))
+            .unwrap_or_else(|| PathBuf::from(program))
+    };
 
     let joined_path = env::join_paths(&dirs).ok();
     (resolved, joined_path)
@@ -1078,6 +1106,19 @@ fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
+}
+
+fn tail_non_empty_lines(text: &str, max_lines: usize) -> Vec<String> {
+    text.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(str::to_string)
+        .collect()
 }
 
 fn run_tool_capture(
@@ -1115,17 +1156,7 @@ fn run_tool_capture(
     };
     let mut diags = extract_diagnostic_blocks(source);
     if !out.status.success() && diags.is_empty() {
-        let tail: Vec<String> = combined
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .rev()
-            .take(12)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(str::to_string)
-            .collect();
+        let tail = tail_non_empty_lines(&combined, 12);
         if !tail.is_empty() {
             diags.push(tail.join("\n"));
         }
@@ -1618,8 +1649,12 @@ fn persist_benchmark_baselines(
         baselines.insert(k.clone(), *v);
     }
     let json = serde_json::to_string_pretty(&baselines)?;
-    write_atomic(&benchmarks_path(workspace_root), json.as_bytes(), false)?;
-    Ok(())
+    write_verify_file(
+        workspace_root,
+        &benchmarks_path(workspace_root),
+        "benchmarks.json",
+        json.as_bytes(),
+    )
 }
 
 fn warn_unverified_formal_specs(target_root: &Path, state: &mut RunState) -> Result<()> {
@@ -1651,19 +1686,23 @@ fn run_custom_verify_steps(
     target_root: &Path,
     policy: &RepoPolicy,
     opts: &VerifyOptions,
+    diff: &DiffScope,
     default_lang: VerifyLanguage,
     state: &mut RunState,
 ) -> Result<BTreeMap<String, f64>> {
-    let diff = collect_diff_scope(target_root, opts.base_ref.as_deref(), false)?;
     let changed_paths: Vec<String> = diff.changed_ranges.keys().cloned().collect();
     let worker_cfg = load_worker_config(workspace_root)?;
     let baselines = load_benchmark_baselines(workspace_root)?;
     let mut new_baselines = BTreeMap::new();
 
     let scope_slug = opts.task_id.as_deref().unwrap_or("latest");
-    let artifacts_root = verify_dir(workspace_root)
-        .join("artifacts")
-        .join(scope_slug);
+    let v_dir = verify_dir(workspace_root);
+    let artifacts_base = v_dir.join("artifacts");
+    let artifacts_root = artifacts_base.join(scope_slug);
+    reject_if_symlink(&workspace_root.join(".anvil"), "anvil directory")?;
+    reject_if_symlink(&v_dir, "verify directory")?;
+    reject_if_symlink(&artifacts_base, "artifacts directory")?;
+    reject_if_symlink(&artifacts_root, "scoped artifacts directory")?;
 
     for step in &policy.verify_steps {
         if !step.profiles.contains(&opts.profile) {
@@ -1686,7 +1725,8 @@ fn run_custom_verify_steps(
         };
 
         let step_art_dir = artifacts_root.join(&step.name);
-        let (mut ok, output, mut diags) = run_command_with_timeout(
+        reject_if_symlink(&step_art_dir, "step artifact directory")?;
+        let (mut ok, output, mut diags) = run_custom_step(
             target_root,
             cmd_spec,
             opts.profile,
@@ -1771,10 +1811,19 @@ fn collect_step_artifacts(
             continue;
         };
 
-        let bytes = fs::read(&src_path)?;
+        let Some(bytes) = read_bounded_bytes(&src_path, MAX_ARTIFACT_BYTES, "verify artifact")?
+        else {
+            *ok = false;
+            diags.push(format!(
+                "Custom step `{}` succeeded but declared artifact `{ap}` is missing",
+                step.name
+            ));
+            continue;
+        };
         let digest = blake3::hash(&bytes).to_hex().to_string();
         let dest = step_art_dir.join(&safe_ap);
         if src_path != dest {
+            reject_if_symlink(&dest, "destination artifact")?;
             write_atomic(&dest, &bytes, false)?;
         }
         let rel_from_ws = dest
@@ -1879,7 +1928,7 @@ fn evaluate_step_benchmark(
     bench_ok
 }
 
-fn run_command_with_timeout(
+fn run_custom_step(
     cwd: &Path,
     spec: &VerifyCommandSpec,
     profile: VerifyProfile,
@@ -1890,67 +1939,40 @@ fn run_command_with_timeout(
     let (bin, augmented_path) = resolve_program_and_path(prog);
     fs::create_dir_all(artifact_dir)?;
 
-    let mut cmd = Command::new(&bin);
-    cmd.args(&spec.command[1..])
-        .current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .env("ANVIL_PROFILE", profile.as_str())
-        .env("ANVIL_STEP", step_name)
-        .env("ANVIL_ARTIFACT_DIR", artifact_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(path_val) = augmented_path {
-        cmd.env("PATH", path_val);
+    let bin_str = bin.to_string_lossy();
+    let timeout_secs = spec.timeout_secs.unwrap_or(120).clamp(1, 3_600);
+    let mut envs: Vec<(&str, &OsStr)> = vec![
+        ("NO_COLOR", OsStr::new("1")),
+        ("ANVIL_PROFILE", OsStr::new(profile.as_str())),
+        ("ANVIL_STEP", OsStr::new(step_name)),
+        ("ANVIL_ARTIFACT_DIR", artifact_dir.as_os_str()),
+    ];
+    if let Some(ref p) = augmented_path {
+        envs.push(("PATH", p.as_os_str()));
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+    let out = match run_command_bounded(ProcessRequest {
+        program: &bin_str,
+        args: &spec.command[1..],
+        cwd,
+        envs: &envs,
+        stdin: None,
+        timeout: Duration::from_secs(timeout_secs),
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+    }) {
+        Ok(o) => o,
+        Err(IntentError::Io(e)) if e.kind() == ErrorKind::NotFound => {
             let msg = format!("Custom step `{step_name}` missing executable `{prog}`: {e}");
             return Ok((false, msg.clone(), vec![msg]));
         }
-        Err(e) => return Err(VerifyError::Io(e)),
+        Err(e) => return Err(VerifyError::Intent(e)),
     };
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let timeout_secs = spec.timeout_secs.unwrap_or(120).clamp(1, 3_600);
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait()? {
-            Some(st) => break Some(st),
-            None if Instant::now() >= deadline => {
-                timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            None => std::thread::sleep(Duration::from_millis(25)),
-        }
-    };
-
-    let stdout = strip_ansi(&out_handle.join().unwrap_or_default());
-    let stderr = strip_ansi(&err_handle.join().unwrap_or_default());
+    let stdout = strip_ansi(&out.stdout);
+    let stderr = strip_ansi(&out.stderr);
     let combined = format!("{stdout}\n{stderr}");
 
-    if timed_out {
+    if out.timed_out {
         return Ok((
             false,
             combined,
@@ -1960,20 +1982,9 @@ fn run_command_with_timeout(
         ));
     }
 
-    let ok = status.is_some_and(|s| s.success());
     let mut diags = Vec::new();
-    if !ok {
-        let tail: Vec<String> = combined
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .rev()
-            .take(10)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(str::to_string)
-            .collect();
+    if !out.success {
+        let tail = tail_non_empty_lines(&combined, 10);
         if tail.is_empty() {
             diags.push(format!("Custom step `{step_name}` exited non-zero"));
         } else {
@@ -1983,5 +1994,5 @@ fn run_command_with_timeout(
             ));
         }
     }
-    Ok((ok, combined, diags))
+    Ok((out.success, combined, diags))
 }

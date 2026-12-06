@@ -283,7 +283,8 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
         let _ = writeln!(out, "- **{lens}**: {}", lens_instructions(lens));
     }
     if let Some(custom) = s.custom_instructions {
-        let _ = writeln!(out, "- **custom**: {custom}");
+        let fenced_custom = ctx_fence("custom_review_instructions", None, custom);
+        let _ = writeln!(out, "- **custom**:\n{}", fenced_custom.xml);
     }
     if let Some(guides) = s.guidelines {
         let fenced_guides = ctx_fence("review_md_guidelines", None, guides);
@@ -305,11 +306,12 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
     if !s.matched_learnings.is_empty() {
         let _ = writeln!(out, "\n## Suppress Known False Positives / Team Learnings");
         for lrn in s.matched_learnings {
-            let _ = writeln!(
-                out,
-                "- [{}] (glob `{}`): pattern `{}` — {}",
-                lrn.id, lrn.path_glob, lrn.pattern, lrn.rationale
+            let body = format!(
+                "glob: `{}` | pattern `{}` — {}",
+                lrn.path_glob, lrn.pattern, lrn.rationale
             );
+            let fenced = ctx_fence("learning_rule", Some(&lrn.id), &body);
+            let _ = writeln!(out, "- [{}]\n{}", lrn.id, fenced.xml);
         }
     }
 
@@ -321,16 +323,17 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
                 .as_deref()
                 .map(|g| format!(" [{g}]"))
                 .unwrap_or_default();
+            let title_body = format!("{}{guide}", f.display_title());
+            let fenced_title = ctx_fence("finding_title", Some(&f.id), &title_body);
             let _ = writeln!(
                 out,
-                "- [{}] {} {}:{} ({}){} — {}",
+                "- [{}] {} {}:{} ({})\n{}",
                 f.id,
                 f.severity,
                 f.file,
                 f.line.unwrap_or(0),
                 f.category,
-                guide,
-                f.display_title()
+                fenced_title.xml
             );
             if let Some(comments) = s.open_comments.get(&f.id) {
                 for c in comments {

@@ -184,6 +184,8 @@ pub struct VerifyStatusParams {
 pub struct FindingOpenParams {
     pub task_id: Option<String>,
     pub severity: String,
+    pub title: Option<String>,
+    pub guideline_ref: Option<String>,
     pub file: String,
     pub line: Option<u32>,
     pub line_end: Option<u32>,
@@ -201,6 +203,10 @@ pub struct FindingOpenParams {
 pub struct FindingListParams {
     pub task_id: Option<String>,
     pub open_only: Option<bool>,
+    pub status: Option<String>,
+    pub min_severity: Option<String>,
+    pub review_job_id: Option<String>,
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

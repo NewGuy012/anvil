@@ -317,3 +317,80 @@ fn mcp_reviewer_mode_exposes_review_tools_and_omits_repo_mutations() {
     assert!(resps[2]["error"].is_object());
     assert_eq!(resps[3]["result"]["isError"], false);
 }
+
+#[test]
+fn mcp_finding_open_and_list_support_guidelines_filters_and_markdown() {
+    let dir = TempDir::new().expect("tempdir");
+    let server = AnvilMcpServer::with_mode(dir.path(), McpAccessMode::Reviewer);
+
+    let mut frames = init_frames();
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "finding_open",
+            "arguments": {
+                "severity": "low",
+                "title": "Minor naming nit",
+                "guideline_ref": "REVIEW.md: Concise comments",
+                "file": "src/lib.rs",
+                "line": 2,
+                "mechanism": "Rename variable for clarity"
+            }
+        }
+    }));
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "finding_open",
+            "arguments": {
+                "severity": "critical",
+                "title": "Unchecked path traversal",
+                "guideline_ref": "REVIEW.md: Robustness & security",
+                "file": "src/lib.rs",
+                "line": 8,
+                "mechanism": "User input joins directly without safe_rel_path validation."
+            }
+        }
+    }));
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "finding_list",
+            "arguments": {
+                "min_severity": "high",
+                "format": "markdown"
+            }
+        }
+    }));
+    frames.push(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "finding_list",
+            "arguments": {
+                "status": "open"
+            }
+        }
+    }));
+
+    let resps = run_session(&server, frames);
+    assert_eq!(resps.len(), 6);
+    let md = response_text(&resps[4]);
+    assert!(md.contains("Unchecked path traversal"));
+    assert!(md.contains("REVIEW.md: Robustness & security"));
+    assert!(!md.contains("Minor naming nit"));
+
+    let json_list: Vec<Value> = serde_json::from_str(response_text(&resps[5])).unwrap();
+    assert_eq!(json_list.len(), 2);
+    // Ordered actionable: critical comes before low.
+    assert_eq!(json_list[0]["severity"], "critical");
+    assert_eq!(json_list[0]["title"], "Unchecked path traversal");
+    assert_eq!(json_list[1]["severity"], "low");
+}

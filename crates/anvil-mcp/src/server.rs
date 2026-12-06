@@ -9,9 +9,10 @@ use anvil_intent::{
     ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput, resolve_feature,
 };
 use anvil_review::{
-    DoctorOptions, IngestReviewInput, ReviewPackOptions, apply_finding_patch, build_review_packet,
-    compact_findings, doctor_check_with_options, finding_comment, finding_comment_list,
-    finding_list, finding_open, finding_resolve, generate_insights, ingest_review_output,
+    DoctorOptions, FindingFilter, IngestReviewInput, ReviewPackOptions, apply_finding_patch,
+    build_review_packet, compact_findings, doctor_check_with_options, filter_and_sort_findings,
+    finding_comment, finding_comment_list, finding_list, finding_open, finding_resolve,
+    format_findings_markdown, format_findings_text, generate_insights, ingest_review_output,
     pr_bundle_with_walkthrough, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
@@ -163,10 +164,34 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "finding_list",
         min_mode: McpAccessMode::ReadOnly,
-        description: "List SARIF-lite adversarial review findings from .anvil/state.db.",
+        description: "List SARIF-lite adversarial review findings from .anvil/state.db with optional filtering and formatting.",
         fields: &[
             field("task_id", FieldKind::Str, false, ""),
             field("open_only", FieldKind::Bool, false, ""),
+            field(
+                "status",
+                FieldKind::Str,
+                false,
+                "Optional status filter: open, resolved, wont_fix.",
+            ),
+            field(
+                "min_severity",
+                FieldKind::Str,
+                false,
+                "Optional minimum severity: info, low, medium, high, critical.",
+            ),
+            field(
+                "review_job_id",
+                FieldKind::Str,
+                false,
+                "Optional parent review job ID filter (e.g. REV-1).",
+            ),
+            field(
+                "format",
+                FieldKind::Str,
+                false,
+                "Output format: json (default), markdown, or text.",
+            ),
         ],
     },
     ToolDef {
@@ -251,6 +276,18 @@ const TOOLS: &[ToolDef] = &[
                 FieldKind::Str,
                 true,
                 "Severity: critical, high, medium, low, info.",
+            ),
+            field(
+                "title",
+                FieldKind::Str,
+                false,
+                "Optional short plain-English headline (<= 80 chars).",
+            ),
+            field(
+                "guideline_ref",
+                FieldKind::Str,
+                false,
+                "Optional REVIEW.md rule, anvil.json rule, acceptance criterion, or lens enforced.",
             ),
             field(
                 "file",
@@ -849,12 +886,35 @@ impl AnvilMcpServer {
             "verify_status" => run_json::<VerifyStatusParams, _, _>(args, |p| {
                 Ok(verify_status(root, p.task_id.as_deref())?)
             }),
-            "finding_list" => run_json::<FindingListParams, _, _>(args, |p| {
-                Ok(finding_list(
-                    root,
-                    p.task_id.as_deref(),
-                    p.open_only.unwrap_or(false),
-                )?)
+            "finding_list" => run_text::<FindingListParams, _>(args, |p| {
+                let status = p
+                    .status
+                    .as_deref()
+                    .map(str::parse::<FindingStatus>)
+                    .transpose()?;
+                let min_severity = p
+                    .min_severity
+                    .as_deref()
+                    .map(str::parse::<FindingSeverity>)
+                    .transpose()?;
+                let raw = finding_list(root, p.task_id.as_deref(), p.open_only.unwrap_or(false))?;
+                let filtered = filter_and_sort_findings(
+                    raw,
+                    &FindingFilter {
+                        status,
+                        min_severity,
+                        review_job_id: p.review_job_id,
+                    },
+                );
+                match p.format.as_deref().map(str::trim) {
+                    None | Some("") | Some("json") => Ok(serde_json::to_string_pretty(&filtered)?),
+                    Some("markdown") | Some("md") => Ok(format_findings_markdown(&filtered)),
+                    Some("text") => Ok(format_findings_text(&filtered)),
+                    Some(other) => Err(anvil_intent::IntentError::InvalidInput(format!(
+                        "invalid finding_list format '{other}'; expected json, markdown, or text"
+                    ))
+                    .into()),
+                }
             }),
             "pr_bundle" => run_json::<PrBundleParams, _, _>(args, |p| {
                 Ok(pr_bundle_with_walkthrough(
@@ -921,8 +981,8 @@ impl AnvilMcpServer {
                     OpenFindingInput {
                         task_id: p.task_id,
                         severity,
-                        title: None,
-                        guideline_ref: None,
+                        title: p.title,
+                        guideline_ref: p.guideline_ref,
                         file: p.file,
                         line: p.line,
                         line_end: p.line_end,

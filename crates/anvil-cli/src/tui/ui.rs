@@ -1,6 +1,6 @@
 use anvil_intent::{
-    AttentionState, FindingSeverity, FindingStatus, GuidelineCheckStatus, ReviewJob,
-    ReviewJobStatus, ReviewVerdict, Task, TaskMode, TaskStatus, TaskTier,
+    AttentionState, FindingCategory, FindingSeverity, FindingStatus, GuidelineCheckStatus,
+    ReviewJob, ReviewJobStatus, ReviewVerdict, Task, TaskMode, TaskStatus, TaskTier,
 };
 use anvil_review::{DiffLine, build_patch_diff_lines, format_finding_location, short_sha};
 use anvil_verify::StampStatus;
@@ -110,8 +110,8 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         ModalState::FindingComment { finding_id, body } => {
             render_text_input_modal(
                 frame,
-                " Finding Comment ",
-                &format!("Comment on {finding_id} (Enter submits · Esc cancels)"),
+                " Add Comment ",
+                &format!("Comment on {finding_id} (Enter sends · Esc cancels)"),
                 body,
             );
         }
@@ -119,9 +119,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             render_text_input_modal(
                 frame,
                 " Request Changes ",
-                &format!(
-                    "Describe changes needed for {task_id} (Enter sends to agent · Esc cancels)"
-                ),
+                &format!("Tell the AI what to change for {task_id} (Enter sends · Esc cancels)"),
                 note,
             );
         }
@@ -342,22 +340,25 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let git_pill = if dirty_count == 0 {
         Span::styled("clean", Style::default().fg(OK_FG))
     } else {
-        Span::styled(format!("{dirty_count} dirty"), Style::default().fg(WARN_FG))
+        Span::styled(
+            format!("{dirty_count} modified"),
+            Style::default().fg(WARN_FG),
+        )
     };
 
     let verify_pill = if app.verifying {
         let ch = SPINNER[(app.tick_count as usize) % SPINNER.len()];
-        Span::styled(format!("{ch} verifying"), Style::default().fg(INFO_FG))
+        Span::styled(format!("{ch} running checks"), Style::default().fg(INFO_FG))
     } else {
         match app.verify_report.as_ref().map(|v| v.stamp_status) {
-            Some(StampStatus::Clean) => Span::styled("✓ verified", Style::default().fg(OK_FG)),
+            Some(StampStatus::Clean) => Span::styled("✓ checks passed", Style::default().fg(OK_FG)),
             Some(StampStatus::Failed) => {
                 Span::styled("✗ checks failed", Style::default().fg(ERR_FG))
             }
             Some(StampStatus::StaleModified | StampStatus::StaleHeadMoved) => {
-                Span::styled("○ stale", Style::default().fg(WARN_FG))
+                Span::styled("○ checks outdated", Style::default().fg(WARN_FG))
             }
-            _ => Span::styled("○ unverified", Style::default().fg(TEXT_MUTED)),
+            _ => Span::styled("○ not checked", Style::default().fg(TEXT_MUTED)),
         }
     };
 
@@ -370,13 +371,13 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let open_findings = app.open_findings_count();
     if open_findings > 0 {
         let noun = if open_findings == 1 {
-            "finding"
+            "review issue"
         } else {
-            "findings"
+            "review issues"
         };
         right_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
         right_spans.push(Span::styled(
-            format!("{open_findings} open {noun}"),
+            format!("{open_findings} {noun}"),
             Style::default().fg(WARN_FG),
         ));
     }
@@ -384,9 +385,15 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     if let Some(d) = &app.doctor_report
         && !d.ok
     {
+        let err_count = d.errors.len();
+        let noun = if err_count == 1 {
+            "setup issue"
+        } else {
+            "setup issues"
+        };
         right_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
         right_spans.push(Span::styled(
-            format!("{} hygiene err", d.errors.len()),
+            format!("{err_count} {noun}"),
             Style::default().fg(ERR_FG),
         ));
     }
@@ -407,14 +414,24 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new(left), bar[0]);
         frame.render_widget(Paragraph::new(right_line), bar[1]);
 
+        let task_noun = if app.tasks.len() == 1 {
+            "task"
+        } else {
+            "tasks"
+        };
+        let ws_noun = if app.worktrees.len() == 1 {
+            "workspace"
+        } else {
+            "workspaces"
+        };
         let sub = Line::from(vec![
             Span::styled(
-                format!("{} task(s)", app.tasks.len()),
+                format!("{} {task_noun}", app.tasks.len()),
                 Style::default().fg(TEXT_MUTED),
             ),
             Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
             Span::styled(
-                format!("{} worktree(s)", app.worktrees.len()),
+                format!("{} {ws_noun}", app.worktrees.len()),
                 Style::default().fg(TEXT_MUTED),
             ),
         ]);
@@ -478,12 +495,12 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
             "APPROVED",
             VerdictTone::Ready,
             format!(
-                "Closed at {sha} — {}",
-                task.close_evidence.as_deref().unwrap_or("verified")
+                "Approved on commit {sha} — {}",
+                task.close_evidence.as_deref().unwrap_or("checks passed")
             ),
             vec![
                 ("R", "Request changes"),
-                ("w", "Worktree"),
+                ("w", "Workspace"),
                 ("n", "New task"),
             ],
         )
@@ -496,10 +513,10 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
         )
     } else if has_violation {
         (
-            "BLOCKED — OUT OF SCOPE",
+            "BLOCKED — OUTSIDE ALLOWED FILES",
             VerdictTone::Blocked,
-            "Files were modified outside allowed paths. Review in Worktrees tab.".to_string(),
-            vec![("2", "Inspect worktree"), ("R", "Request changes")],
+            "The AI edited files outside this task's allowed list. Inspect in Tab 2.".to_string(),
+            vec![("2", "View workspace"), ("R", "Request changes")],
         )
     } else if task.status == TaskStatus::Blocked {
         (
@@ -507,83 +524,83 @@ fn evaluate_task_readiness(app: &App, task: &Task) -> DecisionCard {
             VerdictTone::Blocked,
             task.attention_msg
                 .clone()
-                .unwrap_or_else(|| "Task is blocked and needs intervention.".to_string()),
-            vec![("R", "Request changes"), ("v", "Run verify")],
+                .unwrap_or_else(|| "This task is blocked and needs your input.".to_string()),
+            vec![("R", "Request changes"), ("v", "Run checks")],
         )
     } else if open_findings > 0 {
         let noun = if open_findings == 1 {
-            "finding"
+            "issue"
         } else {
-            "findings"
+            "issues"
         };
         (
             "NEEDS REVIEW",
             VerdictTone::Warn,
-            format!("{open_findings} open {noun} must be resolved before approving."),
+            format!("{open_findings} review {noun} must be resolved before approving."),
             vec![
-                ("4", "Review findings"),
+                ("4", "Review issues"),
                 ("R", "Request changes"),
-                ("v", "Verify"),
+                ("v", "Run checks"),
             ],
         )
     } else if app.verifying {
         (
-            "VERIFYING...",
+            "RUNNING CHECKS...",
             VerdictTone::Info,
-            "Running compile, clippy, tests, and AST checks on HEAD.".to_string(),
+            "Running build, lint, and test checks on your latest code.".to_string(),
             vec![("3", "View checks")],
         )
     } else {
         match stamp {
             Some(StampStatus::Clean) if task.attention == AttentionState::NeedsAgent => (
-                "WAITING FOR AGENT",
+                "WAITING FOR AI",
                 VerdictTone::Info,
                 task.attention_msg
                     .clone()
-                    .unwrap_or_else(|| "Changes requested — waiting for agent update.".to_string()),
-                vec![("A", "Approve anyway"), ("s", "Cycle status")],
+                    .unwrap_or_else(|| "Change request sent — waiting for the AI to update.".to_string()),
+                vec![("A", "Approve anyway"), ("s", "Change status")],
             ),
             Some(StampStatus::Clean) => (
                 "READY TO APPROVE",
                 VerdictTone::Ready,
-                "All checks pass on HEAD, 0 open findings, and scope is clean.".to_string(),
+                "All checks passed on the latest commit, 0 open issues, and only allowed files were edited.".to_string(),
                 vec![
                     ("A", "Approve & close"),
                     ("R", "Request changes"),
-                    ("v", "Re-verify"),
+                    ("v", "Re-run checks"),
                 ],
             ),
             Some(StampStatus::Failed) => (
                 "CHECKS FAILED",
                 VerdictTone::Blocked,
-                "Typecheck, linter, or tests failed. Review errors in Verify tab.".to_string(),
+                "Build, lint, or tests failed. Inspect errors in Tab 3.".to_string(),
                 vec![
                     ("3", "View errors"),
-                    ("v", "Re-run verify"),
+                    ("v", "Re-run checks"),
                     ("R", "Request changes"),
                 ],
             ),
             Some(StampStatus::StaleModified | StampStatus::StaleHeadMoved) => (
-                "NEEDS RE-VERIFY",
+                "CHECKS OUTDATED",
                 VerdictTone::Warn,
-                "Files or commits changed since last verification.".to_string(),
-                vec![("v", "Re-verify"), ("R", "Request changes")],
+                "Files or commits changed after the last check run.".to_string(),
+                vec![("v", "Re-run checks"), ("R", "Request changes")],
             ),
             _ => (
-                "UNVERIFIED",
+                "NOT CHECKED YET",
                 VerdictTone::Warn,
-                "Run verification to confirm checks pass before approving.".to_string(),
+                "Run checks to confirm everything builds and passes before approving.".to_string(),
                 vec![
-                    ("v", "Run verify"),
+                    ("v", "Run checks"),
                     ("R", "Request changes"),
-                    ("w", "Worktree"),
+                    ("w", "Open workspace"),
                 ],
             ),
         }
     };
 
     DecisionCard {
-        title: "Approval Decision",
+        title: "Next Step",
         verdict: verdict.to_string(),
         tone,
         summary,
@@ -602,7 +619,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(TEXT_SOFT),
             )),
             Line::from(Span::styled(
-                "Press n to create a task.",
+                "Press [n] to create one.",
                 Style::default().fg(TEXT_MUTED),
             )),
         ])]
@@ -624,12 +641,12 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 ];
                 if t.attention == AttentionState::NeedsHuman {
                     line1.push(Span::styled(
-                        "  REVIEW",
+                        "  YOUR TURN",
                         Style::default().fg(WARN_FG).add_modifier(Modifier::BOLD),
                     ));
                 } else if t.attention == AttentionState::NeedsAgent {
                     line1.push(Span::styled(
-                        "  AGENT",
+                        "  AI WORKING",
                         Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
                     ));
                 }
@@ -640,8 +657,9 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     Style::default().fg(TEXT_MUTED),
                 )];
                 if open_f > 0 {
+                    let noun = if open_f == 1 { "issue" } else { "issues" };
                     line2.push(Span::styled(
-                        format!(" · {open_f} open"),
+                        format!(" · {open_f} {noun}"),
                         Style::default().fg(WARN_FG),
                     ));
                 }
@@ -661,53 +679,89 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let card = match app.selected_task_ref() {
         Some(t) => evaluate_task_readiness(app, t),
         None if app.needs_init => DecisionCard {
-            title: "Workspace Onboarding",
-            verdict: "REPO NOT INITIALIZED".to_string(),
+            title: "Getting Started",
+            verdict: "SETUP NEEDED".to_string(),
             tone: VerdictTone::Warn,
-            summary: "No Anvil scaffolding found (.agents/, AGENTS.md). Initialize repo setup, Git hooks, and health checks in one step.".to_string(),
+            summary: "This repo isn't set up for Anvil yet. Press [I] to add agent rules, safe Git hooks, and run setup checks.".to_string(),
             secondary: None,
-            actions: vec![("I", "Initialize repo"), ("n", "New task")],
+            actions: vec![("I", "Set up repo"), ("n", "New task")],
         },
         None => DecisionCard {
-            title: "Approval Decision",
+            title: "Next Step",
             verdict: "NO TASK SELECTED".to_string(),
             tone: VerdictTone::Info,
-            summary: "Create a task to track work, isolate edits, and approve changes.".to_string(),
+            summary: "Create a task so Anvil can isolate AI edits in a workspace and verify checks before you approve.".to_string(),
             secondary: None,
-            actions: vec![("n", "New task"), ("v", "Verify workspace")],
+            actions: vec![("n", "New task"), ("v", "Run checks")],
         },
     };
     render_decision_card(frame, layout.decision, card);
     render_detail_pane(
         frame,
         layout.detail,
-        "Task Summary & Activity",
+        "Task Details & Activity",
         build_overview_detail_lines(app),
         app.detail_scroll,
     );
 }
 
+fn how_anvil_works_lines() -> Vec<Line<'static>> {
+    vec![
+        section_heading("How Anvil Works"),
+        Line::from(vec![
+            Span::styled(
+                "  1. Create a task [n]        ",
+                Style::default().fg(INFO_FG),
+            ),
+            Span::styled(
+                "Give the AI a goal and choose which files it may edit.",
+                Style::default().fg(TEXT_SOFT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  2. Open a workspace [w]     ",
+                Style::default().fg(INFO_FG),
+            ),
+            Span::styled(
+                "AI edits in an isolated copy so your main branch stays clean.",
+                Style::default().fg(TEXT_SOFT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  3. Run checks [v] & [A]     ",
+                Style::default().fg(INFO_FG),
+            ),
+            Span::styled(
+                "Confirm build, lint, and tests pass, then press [A] to approve.",
+                Style::default().fg(TEXT_SOFT),
+            ),
+        ]),
+    ]
+}
+
 fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     let Some(t) = app.selected_task_ref() else {
         if app.needs_init {
-            return vec![
+            let mut lines = vec![
                 Line::from(Span::styled(
-                    "Workspace is not initialized for Anvil yet.",
+                    "This repository hasn't been set up for Anvil yet.",
                     Style::default().fg(WARN_FG),
                 )),
                 Line::from(Span::styled(
-                    "Press `I` to scaffold AGENTS.md, CLAUDE.md, .agents/, install Git hooks, and run doctor.",
-                    Style::default().fg(TEXT_MUTED),
+                    "Press [I] to add AGENTS.md, .agents/ rules & skills, safe Git hooks, and run setup checks.",
+                    Style::default().fg(TEXT_SOFT),
                 )),
+                Line::from(""),
             ];
+            lines.extend(how_anvil_works_lines());
+            return lines;
         }
-        return vec![Line::from(Span::styled(
-            "Select a task on the left or press `n` to create one.",
-            Style::default().fg(TEXT_MUTED),
-        ))];
+        return how_anvil_works_lines();
     };
 
-    let mut lines = vec![section_heading("Overview")];
+    let mut lines = vec![section_heading("Task Overview")];
     if !t.description.is_empty() {
         lines.push(kv_line(
             "Goal",
@@ -721,12 +775,17 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
         TaskTier::Arch => "Architecture",
     };
     let mode_label = match t.mode {
-        TaskMode::Implement => "Read-Write",
-        TaskMode::ReadOnly => "Read-Only",
+        TaskMode::Implement => "AI can edit files",
+        TaskMode::ReadOnly => "Read-only (no edits)",
     };
     lines.push(kv_line(
-        "Policy",
-        format!("{tier_label} · {mode_label}"),
+        "Review Level",
+        tier_label,
+        Style::default().fg(TEXT_SOFT),
+    ));
+    lines.push(kv_line(
+        "Edit Access",
+        mode_label,
         Style::default().fg(TEXT_SOFT),
     ));
     lines.push(kv_line(
@@ -736,15 +795,15 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     ));
     if let Some(ref wt) = t.worktree_path {
         lines.push(kv_line(
-            "Worktree",
+            "Workspace",
             wt.clone(),
             Style::default().fg(TEXT_SOFT),
         ));
     }
     lines.push(kv_line(
-        "Allowed Paths",
+        "Allowed Files",
         if t.owned_paths.is_empty() {
-            "unrestricted".to_string()
+            "Any file".to_string()
         } else {
             t.owned_paths.join(", ")
         },
@@ -752,17 +811,17 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     ));
     if let Some(ref owner) = t.claimed_by {
         lines.push(kv_line(
-            "Claimed By",
+            "Assigned To",
             owner.clone(),
             Style::default().fg(INFO_FG),
         ));
     }
     if let Some(ref gh) = app.git_health {
         lines.push(kv_line(
-            "Git 30d",
+            "Last 30 Days",
             format!(
-                "{} commits · {:.1}% revert · {:.1}% 48h-fix · {:+} net LOC",
-                gh.commits_analyzed, gh.revert_rate_pct, gh.fix_forward_rate_pct, gh.net_loc
+                "{} commits · {:.1}% reverted · {:+} lines",
+                gh.commits_analyzed, gh.revert_rate_pct, gh.net_loc
             ),
             Style::default().fg(TEXT_SOFT),
         ));
@@ -772,9 +831,9 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     {
         let rate = (st.clean_verify_runs as f64 / st.total_verify_runs as f64) * 100.0;
         lines.push(kv_line(
-            "Clean Verify",
+            "Checks Passed",
             format!(
-                "{}/{} ({rate:.1}%)",
+                "{}/{} ({rate:.0}%)",
                 st.clean_verify_runs, st.total_verify_runs
             ),
             Style::default().fg(OK_FG),
@@ -783,7 +842,7 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
 
     if let Some(ref note) = t.handoff_note {
         lines.push(Line::from(""));
-        lines.push(section_heading("Latest Handoff"));
+        lines.push(section_heading("Latest Note"));
         lines.push(Line::from(Span::styled(
             note.clone(),
             Style::default().fg(Color::White),
@@ -805,7 +864,7 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines.push(section_heading("Recent Activity"));
     if app.recent_events.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  No events recorded yet.",
+            "  No activity recorded yet.",
             Style::default().fg(TEXT_MUTED),
         )));
     } else {
@@ -814,7 +873,10 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
             let tid = ev.task_id.as_deref().unwrap_or("-");
             lines.push(Line::from(vec![
                 Span::styled(format!("  {ts}  "), Style::default().fg(TEXT_MUTED)),
-                Span::styled(format!("{:<18} ", ev.kind), Style::default().fg(INFO_FG)),
+                Span::styled(
+                    format!("{:<22} ", human_event_label(&ev.kind)),
+                    Style::default().fg(INFO_FG),
+                ),
                 Span::styled(tid.to_string(), Style::default().fg(TEXT_SOFT)),
             ]));
         }
@@ -834,17 +896,42 @@ fn human_task_status(status: TaskStatus) -> &'static str {
     }
 }
 
+fn human_event_label(kind: &str) -> &str {
+    match kind {
+        "task_created" => "Task created",
+        "task_updated" => "Task updated",
+        "task_claimed" => "AI started work",
+        "claim_expired" => "AI claim expired",
+        "task_handoff" => "Handed off",
+        "task_attention_flagged" => "Attention needed",
+        "task_closed" => "Task approved & closed",
+        "verify_recorded" => "Checks finished",
+        "commit_recorded" => "Git commit made",
+        "finding_opened" => "Issue opened",
+        "finding_reanchored" => "Issue line updated",
+        "finding_resolved" => "Issue updated",
+        "finding_commented" => "Comment added",
+        "review_enqueued" => "Review queued",
+        "review_started" => "Review started",
+        "review_completed" => "Code review finished",
+        "review_failed" => "Code review failed",
+        "learning_added" => "Mute rule saved",
+        "learning_deactivated" => "Mute rule removed",
+        other => other,
+    }
+}
+
 fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let layout = split_tab_layout(area);
 
     let items: Vec<ListItem<'_>> = if app.worktrees.is_empty() {
         vec![ListItem::new(vec![
             Line::from(Span::styled(
-                "No active worktrees.",
+                "No isolated workspaces yet.",
                 Style::default().fg(TEXT_SOFT),
             )),
             Line::from(Span::styled(
-                "Select a task in Overview and press w.",
+                "Pick a task in Tab 1 and press [w] to isolate AI edits.",
                 Style::default().fg(TEXT_MUTED),
             )),
         ])]
@@ -858,7 +945,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
                         "✕",
                         ERR_FG,
                         Span::styled(
-                            "  LEASE VIOLATION",
+                            "  OUTSIDE ALLOWED FILES",
                             Style::default().fg(ERR_FG).add_modifier(Modifier::BOLD),
                         ),
                     )
@@ -896,7 +983,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_sidebar_list(
         frame,
         layout.sidebar,
-        "Worktrees",
+        "Isolated Workspaces",
         items,
         (!app.worktrees.is_empty()).then_some(app.selected_worktree),
     );
@@ -904,41 +991,42 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let card = if let Some(row) = app.selected_worktree_ref() {
         if let Some(ref viol) = row.lease_violation {
             DecisionCard {
-                title: "Scope & Git Guard",
-                verdict: "LEASE VIOLATION".to_string(),
+                title: "Workspace & Git Safety",
+                verdict: "OUTSIDE ALLOWED FILES".to_string(),
                 tone: VerdictTone::Blocked,
                 summary: viol.clone(),
                 secondary: Some(format!("{} · {}", row.lease.task_id, row.lease.branch)),
-                actions: vec![("X", "Close worktree"), ("o", "120s override")],
+                actions: vec![("X", "Remove workspace"), ("o", "Unlock Git (2m)")],
             }
         } else {
             let dirty = row.status.as_ref().map(|s| s.dirty_count()).unwrap_or(0);
+            let file_noun = if dirty == 1 { "file" } else { "files" };
             DecisionCard {
-                title: "Scope & Git Guard",
-                verdict: "SCOPE CLEAN".to_string(),
+                title: "Workspace & Git Safety",
+                verdict: "SAFE — WITHIN ALLOWED FILES".to_string(),
                 tone: VerdictTone::Ready,
                 summary: format!(
-                    "All changes stay within allowed paths ({dirty} uncommitted file(s))."
+                    "All edits stay inside allowed files ({dirty} uncommitted {file_noun})."
                 ),
                 secondary: Some(format!("{} · {}", row.lease.task_id, row.lease.branch)),
-                actions: vec![("X", "Close worktree"), ("o", "120s override")],
+                actions: vec![("X", "Remove workspace"), ("o", "Unlock Git (2m)")],
             }
         }
     } else {
         DecisionCard {
-            title: "Scope & Git Guard",
-            verdict: "GIT GUARD ACTIVE".to_string(),
+            title: "Workspace & Git Safety",
+            verdict: "GIT SAFETY ON".to_string(),
             tone: VerdictTone::Info,
-            summary: "Destructive Git operations (reset, stash, clean, amend, force-push) require an override token.".to_string(),
+            summary: "Destructive Git commands (reset, stash, clean, amend, force-push) are blocked to protect your work.".to_string(),
             secondary: None,
-            actions: vec![("o", "Issue 120s override"), ("1", "Open task view")],
+            actions: vec![("o", "Unlock Git (2m)"), ("1", "Back to tasks")],
         }
     };
     render_decision_card(frame, layout.decision, card);
 
     let mut lines = Vec::new();
     if let Some(row) = app.selected_worktree_ref() {
-        lines.push(section_heading("Selected Worktree"));
+        lines.push(section_heading("Selected Workspace"));
         lines.push(kv_line(
             "Branch",
             row.lease.branch.clone(),
@@ -951,11 +1039,11 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .unwrap_or(&row.lease.worktree_path)
             .display()
             .to_string();
-        lines.push(kv_line("Path", rel_path, Style::default().fg(TEXT_SOFT)));
+        lines.push(kv_line("Folder", rel_path, Style::default().fg(TEXT_SOFT)));
         lines.push(kv_line(
-            "Allowed Paths",
+            "Allowed Files",
             if row.lease.owned_paths.is_empty() {
-                "unrestricted".to_string()
+                "Any file".to_string()
             } else {
                 row.lease.owned_paths.join(", ")
             },
@@ -967,7 +1055,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             lines.push(section_heading("Changed Files"));
             if dirty.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "  Working tree clean.",
+                    "  No uncommitted changes.",
                     Style::default().fg(OK_FG),
                 )));
             } else {
@@ -987,7 +1075,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
         lines.push(Line::from(""));
     }
 
-    lines.push(section_heading("Main Repository & Override Token"));
+    lines.push(section_heading("Main Repo & Git Safety"));
     if let Some(ref g) = app.repo_git {
         lines.push(kv_line(
             "Branch",
@@ -995,7 +1083,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Style::default().fg(Color::White),
         ));
         lines.push(kv_line(
-            "Status",
+            "Working Tree",
             format!(
                 "{} staged · {} modified · {} untracked",
                 g.staged.len(),
@@ -1008,19 +1096,19 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     match &app.active_override {
         Some(tok) => {
             lines.push(kv_line(
-                "Override",
-                format!("Active Git Override Token ({}s left)", tok.remaining_secs()),
+                "Git Safety",
+                format!("Temporarily unlocked ({}s left)", tok.remaining_secs()),
                 Style::default().fg(WARN_FG).add_modifier(Modifier::BOLD),
             ));
             lines.push(kv_line(
-                "Token",
-                tok.token.clone(),
+                "Run in shell",
+                format!("export ANVIL_GIT_OVERRIDE_TOKEN={}", tok.token),
                 Style::default().fg(TEXT_SOFT),
             ));
         }
         None => lines.push(kv_line(
-            "Git Override",
-            "Locked (press o to issue a 120s token)",
+            "Git Safety",
+            "Protected (press [o] to unlock for 2 min)",
             Style::default().fg(OK_FG),
         )),
     }
@@ -1028,7 +1116,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_detail_pane(
         frame,
         layout.detail,
-        "Files & Repository Guard",
+        "Workspace Details & Git Safety",
         lines,
         app.detail_scroll,
     );
@@ -1081,7 +1169,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ));
             check_items.push(check_list_item(
                 "Test quality",
-                "AST anti-tautology lint",
+                "Checks tests make real assertions",
                 state_for(v.checks.anti_tautology_ok),
             ));
         } else {
@@ -1113,12 +1201,12 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(Color::White),
             ),
             kv_line(
-                "Profile",
+                "Check Level",
                 v.profile.to_string(),
                 Style::default().fg(INFO_FG),
             ),
             kv_line(
-                "Scope",
+                "Language",
                 v.checks.scope.clone(),
                 Style::default().fg(TEXT_SOFT),
             ),
@@ -1126,11 +1214,11 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
     } else {
         check_items.push(ListItem::new(vec![
             Line::from(Span::styled(
-                "No checks recorded yet.",
+                "No check results yet.",
                 Style::default().fg(TEXT_SOFT),
             )),
             Line::from(Span::styled(
-                "Press `v` to verify the workspace.",
+                "Press [v] to run checks now.",
                 Style::default().fg(TEXT_MUTED),
             )),
         ]));
@@ -1143,7 +1231,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
     if let Some(ref v) = app.verify_report {
         if !v.checks.lint_violations.is_empty() {
             right_lines.push(Line::from(Span::styled(
-                "Anti-Tautology Lint Violations",
+                "Weak or Fake Tests Found",
                 Style::default().fg(ERR_FG).add_modifier(Modifier::BOLD),
             )));
             for lv in &v.checks.lint_violations {
@@ -1156,7 +1244,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
         if !v.checks.policy_violations.is_empty() {
             right_lines.push(Line::from(Span::styled(
-                "Policy Guard Violations",
+                "Project Rule Violations",
                 Style::default().fg(ERR_FG).add_modifier(Modifier::BOLD),
             )));
             for pv in &v.checks.policy_violations {
@@ -1173,7 +1261,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
         if !v.checks.diagnostics.is_empty() {
             right_lines.push(Line::from(Span::styled(
-                "Diagnostics",
+                "Errors & Warnings",
                 Style::default().fg(ERR_FG).add_modifier(Modifier::BOLD),
             )));
             for d in &v.checks.diagnostics {
@@ -1182,7 +1270,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
             right_lines.push(Line::from(""));
         }
 
-        right_lines.push(section_heading("Verified Facts"));
+        right_lines.push(section_heading("What Passed"));
         for f in &v.verified_facts {
             right_lines.push(Line::from(vec![
                 Span::styled("  ✓ ", Style::default().fg(OK_FG)),
@@ -1191,11 +1279,11 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
         if !v.artifacts.is_empty() {
             right_lines.push(Line::from(""));
-            right_lines.push(section_heading("Stamped Artifacts"));
+            right_lines.push(section_heading("Saved Outputs"));
             for art in &v.artifacts {
                 let short_hash = &art.blake3[..12.min(art.blake3.len())];
                 right_lines.push(Line::from(format!(
-                    "  • {} ({}) — blake3:{} ({} B)",
+                    "  • {} ({}) — {} ({} B)",
                     art.name, art.rel_path, short_hash, art.size_bytes
                 )));
             }
@@ -1223,7 +1311,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
         if !v.inferences.is_empty() {
             right_lines.push(Line::from(""));
-            right_lines.push(section_heading("Inferences"));
+            right_lines.push(section_heading("Notes"));
             for inf in &v.inferences {
                 right_lines.push(Line::from(format!("  • {inf}")));
             }
@@ -1231,7 +1319,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         if !v.unverified_assumptions.is_empty() {
             right_lines.push(Line::from(""));
             right_lines.push(Line::from(Span::styled(
-                "Unverified Assumptions",
+                "Not Checked Automatically",
                 Style::default().fg(WARN_FG).add_modifier(Modifier::BOLD),
             )));
             for ua in &v.unverified_assumptions {
@@ -1240,7 +1328,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
     } else {
         right_lines.push(Line::from(Span::styled(
-            "Press `v` to run verification checks.",
+            "Press [v] to run build, lint, and test checks.",
             Style::default().fg(TEXT_MUTED),
         )));
     }
@@ -1248,7 +1336,7 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_detail_pane(
         frame,
         layout.detail,
-        "Results & Diagnostics",
+        "Check Output & Details",
         right_lines,
         app.detail_scroll,
     );
@@ -1266,7 +1354,7 @@ fn check_list_item(name: &str, detail: &str, state: CheckState) -> ListItem<'sta
     let (icon, color, badge) = match state {
         CheckState::Pass => ("✓", OK_FG, "PASS"),
         CheckState::Fail => ("✕", ERR_FG, "FAIL"),
-        CheckState::Stale => ("○", WARN_FG, "STALE"),
+        CheckState::Stale => ("○", WARN_FG, "OUTDATED"),
         CheckState::Pending => ("○", TEXT_MUTED, "PENDING"),
     };
     ListItem::new(vec![
@@ -1288,10 +1376,10 @@ fn check_list_item(name: &str, detail: &str, state: CheckState) -> ListItem<'sta
 fn build_verify_decision_card(app: &App) -> DecisionCard {
     if app.verifying {
         return DecisionCard {
-            title: "Verification Verdict",
+            title: "Check Results",
             verdict: "RUNNING CHECKS...".to_string(),
             tone: VerdictTone::Info,
-            summary: "Executing format, typecheck, lint, and test verification checks.".to_string(),
+            summary: "Running formatting, lint, typecheck, and tests...".to_string(),
             secondary: None,
             actions: vec![("r", "Refresh")],
         };
@@ -1299,10 +1387,10 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
 
     let Some(ref v) = app.verify_report else {
         return DecisionCard {
-            title: "Verification Verdict",
-            verdict: "UNVERIFIED".to_string(),
+            title: "Check Results",
+            verdict: "NOT CHECKED YET".to_string(),
             tone: VerdictTone::Warn,
-            summary: "No verification run found for this workspace yet.".to_string(),
+            summary: "No checks have run for this task or workspace yet.".to_string(),
             secondary: None,
             actions: vec![("v", "Run checks")],
         };
@@ -1316,14 +1404,14 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
     };
     match v.stamp_status {
         StampStatus::Clean => DecisionCard {
-            title: "Verification Verdict",
-            verdict: "VERIFIED ON HEAD".to_string(),
+            title: "Check Results",
+            verdict: "ALL CHECKS PASSED".to_string(),
             tone: VerdictTone::Ready,
             summary: format!(
                 "All {total_steps} checks passed ({} test(s)) on commit {short_head} with no uncommitted edits.",
                 v.checks.tests_passed
             ),
-            secondary: Some(format!("HEAD {short_head}")),
+            secondary: Some(format!("Commit {short_head}")),
             actions: vec![("v", "Re-run checks"), ("A", "Approve task")],
         },
         StampStatus::Failed => {
@@ -1331,42 +1419,42 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
                 .blocker
                 .as_ref()
                 .map(|b| format!("{} — {}", b.condition, b.action_needed))
-                .unwrap_or_else(|| "One or more verification checks failed.".to_string());
+                .unwrap_or_else(|| "One or more checks failed.".to_string());
             DecisionCard {
-                title: "Verification Verdict",
+                title: "Check Results",
                 verdict: "CHECKS FAILED".to_string(),
                 tone: VerdictTone::Blocked,
                 summary: reason,
-                secondary: Some(format!("HEAD {short_head}")),
+                secondary: Some(format!("Commit {short_head}")),
                 actions: vec![("v", "Re-run checks")],
             }
         }
         StampStatus::StaleModified => DecisionCard {
-            title: "Verification Verdict",
-            verdict: "STALE — FILES EDITED".to_string(),
+            title: "Check Results",
+            verdict: "OUTDATED — FILES CHANGED".to_string(),
             tone: VerdictTone::Warn,
-            summary:
-                "Workspace files changed after the last passing check. Re-verify before approving."
-                    .to_string(),
-            secondary: Some(format!("HEAD {short_head}")),
-            actions: vec![("v", "Re-verify")],
+            summary: "Files changed after the last passing run. Re-run checks before approving."
+                .to_string(),
+            secondary: Some(format!("Commit {short_head}")),
+            actions: vec![("v", "Re-run checks")],
         },
         StampStatus::StaleHeadMoved => DecisionCard {
-            title: "Verification Verdict",
-            verdict: "STALE — NEW COMMIT".to_string(),
+            title: "Check Results",
+            verdict: "OUTDATED — NEW COMMIT".to_string(),
             tone: VerdictTone::Warn,
-            summary: "HEAD moved after the last passing check. Re-verify on the current commit."
-                .to_string(),
-            secondary: Some(format!("HEAD {short_head}")),
-            actions: vec![("v", "Re-verify")],
+            summary:
+                "New commits were added after the last passing run. Re-run checks on the latest commit."
+                    .to_string(),
+            secondary: Some(format!("Commit {short_head}")),
+            actions: vec![("v", "Re-run checks")],
         },
         StampStatus::Missing => DecisionCard {
-            title: "Verification Verdict",
-            verdict: "UNVERIFIED".to_string(),
+            title: "Check Results",
+            verdict: "NOT CHECKED YET".to_string(),
             tone: VerdictTone::Warn,
-            summary: "Run verification to prove typecheck, lint, and tests pass on HEAD."
+            summary: "Run checks to confirm everything builds and passes on the latest commit."
                 .to_string(),
-            secondary: Some(format!("HEAD {short_head}")),
+            secondary: Some(format!("Commit {short_head}")),
             actions: vec![("v", "Run checks")],
         },
     }
@@ -1385,60 +1473,88 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
     } else {
         "all"
     };
+    let active_tid = app.selected_task_ref().map(|t| t.id.as_str());
     let scope_label = if app.findings_task_only {
-        app.selected_task_ref()
-            .map(|t| t.id.as_str())
-            .unwrap_or("task")
+        active_tid.unwrap_or("task")
     } else {
         "all tasks"
     };
+    let total_in_scope = app
+        .all_findings
+        .iter()
+        .filter(|f| {
+            !app.findings_task_only || active_tid.is_none() || f.task_id.as_deref() == active_tid
+        })
+        .count();
+
+    let sidebar_inner_w = layout.sidebar.width.saturating_sub(6) as usize;
     let items: Vec<ListItem<'_>> = if app.findings.is_empty() {
-        vec![ListItem::new(vec![
-            Line::from(Span::styled(
-                "No findings match the current filter.",
-                Style::default().fg(OK_FG),
-            )),
-            Line::from(Span::styled(
-                "Press `f` (open/all), `t` (task scope), or `L` (walkthrough).",
-                Style::default().fg(TEXT_MUTED),
-            )),
-        ])]
+        if app.findings_open_only && total_in_scope > 0 {
+            vec![ListItem::new(vec![
+                Line::from(Span::styled(
+                    format!("All clear — 0 open issues ({total_in_scope} in history)."),
+                    Style::default().fg(OK_FG),
+                )),
+                Line::from(Span::styled(
+                    "Press [f] to view history, or [L] for review summary.",
+                    Style::default().fg(TEXT_MUTED),
+                )),
+            ])]
+        } else {
+            vec![ListItem::new(vec![
+                Line::from(Span::styled(
+                    "No review issues yet.",
+                    Style::default().fg(OK_FG),
+                )),
+                Line::from(Span::styled(
+                    "Press [f] (open/all), [t] (this task/all), or [L] (summary).",
+                    Style::default().fg(TEXT_MUTED),
+                )),
+            ])]
+        }
     } else {
         app.findings
             .iter()
             .map(|f| {
-                let sev_color = match f.severity {
-                    FindingSeverity::Critical | FindingSeverity::High => ERR_FG,
-                    FindingSeverity::Medium => WARN_FG,
-                    FindingSeverity::Low | FindingSeverity::Info => INFO_FG,
+                let is_open = f.status == FindingStatus::Open;
+                let sev_upper = f.severity.as_str().to_uppercase();
+                let sev_style = if is_open {
+                    let color = match f.severity {
+                        FindingSeverity::Critical | FindingSeverity::High => ERR_FG,
+                        FindingSeverity::Medium => WARN_FG,
+                        FindingSeverity::Low | FindingSeverity::Info => INFO_FG,
+                    };
+                    Style::default().fg(color).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT_MUTED)
                 };
-                let (st_label, st_color) = match f.status {
-                    FindingStatus::Open => ("OPEN", WARN_FG),
-                    FindingStatus::Resolved => ("RESOLVED", OK_FG),
-                    FindingStatus::WontFix => ("SKIPPED", TEXT_MUTED),
+                let (lead_icon, st_label, st_color, title_fg) = match f.status {
+                    FindingStatus::Open => ("●", "OPEN", WARN_FG, Color::White),
+                    FindingStatus::Resolved => ("✓", "FIXED", OK_FG, TEXT_SOFT),
+                    FindingStatus::WontFix => ("–", "IGNORED", TEXT_MUTED, TEXT_MUTED),
                 };
+
                 let loc = format_finding_location(f.file.as_str(), f.line, f.line_end);
+                let prefix = format!("  {} · ", f.id);
+                let show_patch_tag = is_open && f.suggested_patch.is_some();
+                let suffix_chars = if show_patch_tag { 12 } else { 0 };
+                let loc_budget = sidebar_inner_w
+                    .saturating_sub(prefix.chars().count() + st_label.len() + 3 + suffix_chars)
+                    .max(18);
+                let short_loc = shorten_location(&loc, loc_budget);
+
                 let mut line2 = vec![
-                    Span::styled(format!("  {} · ", f.id), Style::default().fg(TEXT_MUTED)),
+                    Span::styled(prefix, Style::default().fg(TEXT_MUTED)),
                     Span::styled(st_label, Style::default().fg(st_color)),
-                    Span::styled(format!(" · {loc}"), Style::default().fg(TEXT_MUTED)),
+                    Span::styled(format!(" · {short_loc}"), Style::default().fg(TEXT_MUTED)),
                 ];
-                if let Some(ref guide) = f.guideline_ref {
-                    line2.push(Span::styled(
-                        format!(" · {guide}"),
-                        Style::default().fg(INFO_FG),
-                    ));
-                }
-                if f.suggested_patch.is_some() {
-                    line2.push(Span::styled(" · patch ready", Style::default().fg(OK_FG)));
+                if show_patch_tag {
+                    line2.push(Span::styled(" · fix ready", Style::default().fg(OK_FG)));
                 }
                 ListItem::new(vec![
                     Line::from(vec![
-                        Span::styled(
-                            format!("● [{}] ", f.severity.as_str().to_uppercase()),
-                            Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(f.display_title(), Style::default().fg(Color::White)),
+                        Span::styled(format!("{lead_icon} [{sev_upper}] "), sev_style),
+                        Span::styled(f.display_title(), Style::default().fg(title_fg)),
                     ]),
                     Line::from(line2),
                 ])
@@ -1449,7 +1565,7 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_sidebar_list(
         frame,
         layout.sidebar,
-        format!("Findings ({filter_label} · {scope_label})"),
+        format!("Review Issues ({filter_label} · {scope_label})"),
         items,
         (!app.findings.is_empty()).then_some(app.selected_finding),
     );
@@ -1470,40 +1586,96 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
             None => format!("{} · {loc}", f.id),
         };
         let mut actions = Vec::new();
-        if f.suggested_patch.is_some() {
-            actions.push(("a", "Apply patch"));
+        if f.status == FindingStatus::Open {
+            if f.suggested_patch.is_some() {
+                actions.push(("a", "Apply fix"));
+            }
+            actions.push(("x", "Mark fixed"));
+            actions.push(("W", "Ignore"));
+            actions.push(("c", "Comment"));
+            actions.push(("l", "Mute similar"));
+        } else {
+            actions.push(("c", "Comment"));
+            actions.push(("f", "Open/All"));
+            actions.push(("L", "Summary"));
         }
-        actions.push(("x", "Resolve"));
-        actions.push(("W", "Skip"));
-        actions.push(("c", "Comment"));
-        actions.push(("l", "Save rule"));
 
         DecisionCard {
-            title: "Review Decision",
-            verdict: format!("{} · {}", f.severity.as_str().to_uppercase(), f.status),
+            title: "Selected Issue",
+            verdict: format!(
+                "{} · {}",
+                f.severity.as_str().to_uppercase(),
+                human_finding_status(f.status)
+            ),
             tone,
             summary: f.display_title(),
             secondary: Some(secondary),
             actions,
         }
     } else {
+        let summary = if app.findings_open_only && total_in_scope > 0 {
+            format!("0 open issues ({total_in_scope} resolved or ignored in history).")
+        } else {
+            "No review issues to handle right now.".to_string()
+        };
         DecisionCard {
-            title: "Review Decision",
-            verdict: "NO OPEN FINDINGS".to_string(),
+            title: "Selected Issue",
+            verdict: "ALL CLEAR".to_string(),
             tone: VerdictTone::Ready,
-            summary: "Nothing left to review under the current filter.".to_string(),
+            summary,
             secondary: None,
-            actions: vec![("f", "Open/all"), ("t", "Task scope"), ("L", "Walkthrough")],
+            actions: vec![("f", "Open/All"), ("t", "Task/All"), ("L", "Summary")],
         }
     };
     render_decision_card(frame, layout.decision, card);
     render_detail_pane(
         frame,
         layout.detail,
-        "Code Context & Discussion",
+        "Issue Details & Fix",
         build_finding_detail_lines(app),
         app.detail_scroll,
     );
+}
+
+fn shorten_location(loc: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if loc.chars().count() <= max_chars {
+        return loc.to_string();
+    }
+    // Keep the trailing file:line segment visible in narrow sidebars.
+    if let Some((_, tail)) = loc.rsplit_once('/') {
+        let candidate = format!("…/{tail}");
+        if candidate.chars().count() <= max_chars {
+            return candidate;
+        }
+    }
+    let keep = max_chars.saturating_sub(1);
+    let skip = loc.chars().count().saturating_sub(keep);
+    let tail: String = loc.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
+fn human_finding_status(status: FindingStatus) -> &'static str {
+    match status {
+        FindingStatus::Open => "Needs action",
+        FindingStatus::Resolved => "Already fixed",
+        FindingStatus::WontFix => "Ignored",
+    }
+}
+
+fn human_finding_category(cat: FindingCategory) -> &'static str {
+    match cat {
+        FindingCategory::Bug => "bug",
+        FindingCategory::Security => "security",
+        FindingCategory::Concurrency => "concurrency",
+        FindingCategory::ErrorHandling => "error handling",
+        FindingCategory::Performance => "performance",
+        FindingCategory::TestGap => "missing test",
+        FindingCategory::Design => "design",
+        FindingCategory::Nitpick => "minor note",
+    }
 }
 
 fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
@@ -1525,7 +1697,7 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
     if let Some(job) = active_job {
         if job.walkthrough_layers.is_empty() {
             layer_items.push(ListItem::new(Line::from(Span::styled(
-                "No layer breakdown recorded for this review.",
+                "No file breakdown recorded for this review.",
                 Style::default().fg(TEXT_MUTED),
             ))));
         } else {
@@ -1547,14 +1719,19 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
         }
     } else {
         layer_items.push(ListItem::new(Line::from(Span::styled(
-            "No review jobs yet. Run `anvil review pack` + `ingest`.",
+            "No code reviews yet. Ask your AI to run /code-review.",
             Style::default().fg(TEXT_MUTED),
         ))));
     }
+    let rev_noun = if scoped_jobs.len() == 1 {
+        "review"
+    } else {
+        "reviews"
+    };
     render_sidebar_list(
         frame,
         layout.sidebar,
-        format!("Walkthrough ({} jobs)", scoped_jobs.len()),
+        format!("Changed Files ({} {rev_noun})", scoped_jobs.len()),
         layer_items,
         None,
     );
@@ -1565,35 +1742,36 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             Some(ReviewVerdict::Fail) => VerdictTone::Blocked,
             _ => VerdictTone::Info,
         };
-        let verdict_label = job
-            .verdict
-            .map(|v| v.as_str().to_string())
-            .unwrap_or_else(|| job.status.as_str().to_string())
-            .to_uppercase();
+        let verdict_label = match job.verdict {
+            Some(ReviewVerdict::Pass) => "PASSED".to_string(),
+            Some(ReviewVerdict::PassWithNitpicks) => "PASSED WITH MINOR NOTES".to_string(),
+            Some(ReviewVerdict::Fail) => "NEEDS FIXES".to_string(),
+            None => job.status.as_str().to_uppercase(),
+        };
         DecisionCard {
-            title: "Review Walkthrough",
+            title: "Review Summary",
             verdict: verdict_label,
             tone,
             summary: job
                 .summary_md
                 .clone()
-                .unwrap_or_else(|| "Review walkthrough generated.".to_string()),
+                .unwrap_or_else(|| "Code review summary generated.".to_string()),
             secondary: Some(format!(
-                "{} · effort {}/5 · risk {}",
+                "{} · review effort {}/5 · risk {}",
                 job.id,
                 job.effort_score.unwrap_or(0),
                 job.risk_level.map(|r| r.as_str()).unwrap_or("-")
             )),
-            actions: vec![("L", "Findings list"), ("C", "Compact stale")],
+            actions: vec![("L", "Back to issues"), ("C", "Clean up fixed")],
         }
     } else {
         DecisionCard {
-            title: "Review Walkthrough",
-            verdict: "NO REVIEWS".to_string(),
+            title: "Review Summary",
+            verdict: "NO REVIEWS YET".to_string(),
             tone: VerdictTone::Info,
-            summary: "No review walkthrough recorded yet.".to_string(),
+            summary: "No code review summary has been recorded yet.".to_string(),
             secondary: None,
-            actions: vec![("L", "Findings list")],
+            actions: vec![("L", "Back to issues")],
         }
     };
     render_decision_card(frame, layout.decision, card);
@@ -1601,7 +1779,7 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
     let mut lines = Vec::new();
     if let Some(job) = active_job {
         if !job.guideline_checks.is_empty() {
-            lines.push(section_heading("Guideline Compliance"));
+            lines.push(section_heading("Project Rules Checked"));
             for gc in &job.guideline_checks {
                 let (badge, color) = match gc.status {
                     GuidelineCheckStatus::Pass => ("✓ PASS", OK_FG),
@@ -1626,7 +1804,7 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             lines.push(Line::from(""));
         }
         if let Some(ref diag) = job.mermaid_diagram {
-            lines.push(section_heading("Architecture / Flow Diagram"));
+            lines.push(section_heading("Flow Diagram"));
             for dline in diag.lines() {
                 lines.push(Line::from(Span::styled(
                     format!("  {dline}"),
@@ -1636,7 +1814,7 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             lines.push(Line::from(""));
         }
         if let Some(ref sc) = job.statechart_mermaid {
-            lines.push(section_heading("User-POV Statechart"));
+            lines.push(section_heading("User Flow"));
             for sline in sc.lines() {
                 lines.push(Line::from(Span::styled(
                     format!("  {sline}"),
@@ -1646,7 +1824,7 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             lines.push(Line::from(""));
         }
         if !job.nitpicks.is_empty() {
-            lines.push(section_heading("Nitpicks & Suppressed"));
+            lines.push(section_heading("Minor Notes"));
             for n in &job.nitpicks {
                 lines.push(Line::from(Span::styled(
                     format!("  • {n}"),
@@ -1657,14 +1835,14 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Press `L` to return to the findings list.",
+            "Press [L] to go back to the review issues list.",
             Style::default().fg(TEXT_MUTED),
         )));
     }
     render_detail_pane(
         frame,
         layout.detail,
-        "Diagram & Notes",
+        "Summary, Rules & Diagram",
         lines,
         app.detail_scroll,
     );
@@ -1673,13 +1851,13 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
 fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
     let Some(f) = app.selected_finding_ref() else {
         return vec![Line::from(Span::styled(
-            "Select a finding on the left to inspect code and apply fixes.",
+            "Select an issue on the left to inspect code and apply a fix.",
             Style::default().fg(TEXT_MUTED),
         ))];
     };
 
     let mut lines = Vec::new();
-    lines.push(section_heading("Finding & Guideline"));
+    lines.push(section_heading("What's Wrong"));
     for mline in f.mechanism.lines() {
         lines.push(Line::from(Span::styled(
             format!("  {mline}"),
@@ -1689,42 +1867,16 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
     if f.mechanism.lines().count() == 0 {
         lines.push(Line::from(""));
     }
-    if let Some(ref guide) = f.guideline_ref {
-        lines.push(kv_line(
-            "Guideline",
-            guide.clone(),
-            Style::default().fg(INFO_FG),
-        ));
-    }
-    lines.push(kv_line(
-        "Category",
-        format!("{} ({} confidence)", f.category, f.confidence),
-        Style::default().fg(TEXT_SOFT),
-    ));
-    if let Some(ref tid) = f.task_id {
-        lines.push(kv_line("Task", tid.clone(), Style::default().fg(TEXT_SOFT)));
-    }
-    if let Some(ref jid) = f.review_job_id {
-        let rev_txt = app
-            .selected_finding_review_job()
-            .and_then(|j| j.summary_md.as_deref())
-            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-            .map(|sum| format!("{jid} — {}", sum.trim()))
-            .unwrap_or_else(|| jid.clone());
-        lines.push(kv_line("Review", rev_txt, Style::default().fg(TEXT_SOFT)));
-    }
-    if let Some(ref cmd) = f.repro_cmd {
-        lines.push(kv_line(
-            "Repro",
-            cmd.clone(),
-            Style::default().fg(TEXT_SOFT),
-        ));
-    }
     lines.push(Line::from(""));
 
     if let Some(ref patch) = f.suggested_patch {
+        let fix_heading = if f.status == FindingStatus::Open {
+            "Suggested Fix (press [a] to apply)"
+        } else {
+            "Suggested Fix"
+        };
         lines.push(Line::from(Span::styled(
-            "Suggested Fix (press a to apply)",
+            fix_heading,
             Style::default().fg(OK_FG).add_modifier(Modifier::BOLD),
         )));
         for dline in build_patch_diff_lines(
@@ -1751,7 +1903,7 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
     }
 
-    lines.push(section_heading("Source Context"));
+    lines.push(section_heading("Code Context"));
     if let Some(ref snip) = app.selected_finding_snippet {
         let hl_start = f.line.unwrap_or(0);
         let hl_end = f.line_end.unwrap_or(hl_start).max(hl_start);
@@ -1770,30 +1922,59 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
         }
     } else {
         lines.push(Line::from(Span::styled(
-            "  Source preview unavailable.",
+            "  Code snippet unavailable.",
             Style::default().fg(TEXT_MUTED),
         )));
     }
 
     lines.push(Line::from(""));
-    lines.push(section_heading("Discussion & Resolution"));
+    lines.push(section_heading("Details & Comments"));
+    if let Some(ref guide) = f.guideline_ref {
+        lines.push(kv_line("Rule", guide.clone(), Style::default().fg(INFO_FG)));
+    }
+    lines.push(kv_line(
+        "Type",
+        format!(
+            "{} ({} confidence)",
+            human_finding_category(f.category),
+            f.confidence
+        ),
+        Style::default().fg(TEXT_SOFT),
+    ));
+    if let Some(ref tid) = f.task_id {
+        lines.push(kv_line("Task", tid.clone(), Style::default().fg(TEXT_SOFT)));
+    }
+    if let Some(ref jid) = f.review_job_id {
+        lines.push(kv_line(
+            "Review",
+            format!("{jid} (press [L] for summary)"),
+            Style::default().fg(TEXT_SOFT),
+        ));
+    }
+    if let Some(ref cmd) = f.repro_cmd {
+        lines.push(kv_line(
+            "How to repro",
+            cmd.clone(),
+            Style::default().fg(TEXT_SOFT),
+        ));
+    }
     if let Some(ref model) = f.reviewer_model {
         lines.push(kv_line(
-            "Reviewer",
+            "Found by",
             model.clone(),
             Style::default().fg(TEXT_SOFT),
         ));
     }
     if let Some(ref sha) = f.resolved_sha {
         lines.push(kv_line(
-            "Resolved SHA",
+            "Fixed commit",
             short_sha(sha),
             Style::default().fg(OK_FG),
         ));
     }
     if let Some(ref note) = f.resolution_note {
         lines.push(kv_line(
-            "Resolution",
+            "Note",
             note.clone(),
             Style::default().fg(TEXT_SOFT),
         ));
@@ -1823,26 +2004,26 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let any_violation = app.worktrees.iter().any(|w| w.lease_violation.is_some());
 
     let hygiene_detail = match &app.doctor_report {
-        Some(d) if d.ok => format!("HEALTHY ({} checks passed)", d.checks_passed),
+        Some(d) if d.ok => format!("ALL {} CHECKS OK", d.checks_passed),
         Some(d) => format!(
             "{} error(s), {} warning(s)",
             d.errors.len(),
             d.warnings.len()
         ),
-        None => "not checked".to_string(),
+        None => "Not checked".to_string(),
     };
     let (verify_detail, verify_state) = match app.verify_report.as_ref().map(|v| v.stamp_status) {
-        Some(StampStatus::Clean) => ("Clean on current HEAD".to_string(), CheckState::Pass),
+        Some(StampStatus::Clean) => ("Passed on latest commit".to_string(), CheckState::Pass),
         Some(StampStatus::Failed) => ("Checks failed".to_string(), CheckState::Fail),
         Some(StampStatus::StaleModified | StampStatus::StaleHeadMoved) => {
-            ("Stale — re-verify".to_string(), CheckState::Stale)
+            ("Outdated — re-run checks".to_string(), CheckState::Stale)
         }
-        _ => ("Not verified yet".to_string(), CheckState::Pending),
+        _ => ("Not checked yet".to_string(), CheckState::Pending),
     };
 
     let mut health_items = vec![
         check_list_item(
-            "Repo hygiene",
+            "Repo setup",
             &hygiene_detail,
             if doctor_ok {
                 CheckState::Pass
@@ -1850,9 +2031,9 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 CheckState::Fail
             },
         ),
-        check_list_item("HEAD verify", &verify_detail, verify_state),
+        check_list_item("Tests & lint", &verify_detail, verify_state),
         check_list_item(
-            "Findings",
+            "Review issues",
             &format!("{open_findings} open"),
             if open_findings == 0 {
                 CheckState::Pass
@@ -1861,11 +2042,11 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
             },
         ),
         check_list_item(
-            "Worktrees",
+            "File scope",
             if any_violation {
-                "Out-of-scope edits"
+                "Edits outside allowed files"
             } else {
-                "Clean scope"
+                "All edits in allowed files"
             },
             if any_violation {
                 CheckState::Fail
@@ -1876,8 +2057,11 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     ];
     if let Some(ref gh) = app.git_health {
         health_items.push(check_list_item(
-            "Git 30d",
-            &format!("{:.1}% revert · {:+} LOC", gh.revert_rate_pct, gh.net_loc),
+            "Last 30 days",
+            &format!(
+                "{:.1}% reverted · {:+} lines",
+                gh.revert_rate_pct, gh.net_loc
+            ),
             if gh.revert_rate_pct <= 5.0 {
                 CheckState::Pass
             } else {
@@ -1908,34 +2092,38 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_sidebar_list(
         frame,
         layout.sidebar,
-        "Readiness & Hygiene",
+        "Pre-Ship Checklist",
         health_items,
         None,
     );
 
     let mut blockers = Vec::new();
     if !doctor_ok {
-        blockers.push("fix repo hygiene errors");
+        blockers.push("fix repo setup errors");
     }
     if !verify_clean {
-        blockers.push("run verification (v)");
+        blockers.push("run checks [v]");
     }
     if open_findings > 0 {
-        blockers.push("resolve open findings");
+        blockers.push("resolve open review issues");
     }
     if any_violation {
-        blockers.push("clear worktree lease violation");
+        blockers.push("fix out-of-scope edits");
     }
 
     let card = if blockers.is_empty() {
         DecisionCard {
-            title: "PR Readiness",
+            title: "Ready to Ship?",
             verdict: "READY TO APPROVE & SHIP".to_string(),
             tone: VerdictTone::Ready,
-            summary: "Hygiene is healthy, HEAD verification passed, and 0 findings remain open."
+            summary: "Repo setup is healthy, all checks passed, and 0 review issues remain."
                 .to_string(),
             secondary: app.selected_task_ref().map(|t| t.id.clone()),
-            actions: vec![("A", "Approve task"), ("v", "Re-verify"), ("r", "Refresh")],
+            actions: vec![
+                ("A", "Approve task"),
+                ("v", "Re-run checks"),
+                ("r", "Refresh"),
+            ],
         }
     } else {
         let tone = if any_violation || !doctor_ok {
@@ -1944,14 +2132,14 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
             VerdictTone::Warn
         };
         DecisionCard {
-            title: "PR Readiness",
-            verdict: "ACTION NEEDED BEFORE PR".to_string(),
+            title: "Ready to Ship?",
+            verdict: "NOT READY YET".to_string(),
             tone,
             summary: format!("Remaining: {}.", blockers.join(" · ")),
             secondary: app.selected_task_ref().map(|t| t.id.clone()),
             actions: vec![
-                ("v", "Run verify"),
-                ("4", "Review findings"),
+                ("v", "Run checks"),
+                ("4", "Review issues"),
                 ("r", "Refresh"),
             ],
         }
@@ -1960,7 +2148,7 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_detail_pane(
         frame,
         layout.detail,
-        "PR Summary Preview",
+        "Pull Request Summary",
         build_pr_preview_lines(app),
         app.detail_scroll,
     );
@@ -2010,7 +2198,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let msg_style = if app.banner_is_error {
         Style::default().fg(ERR_FG)
-    } else if app.banner_message.starts_with("Ready") {
+    } else if app.banner_message.starts_with("Tip:") || app.banner_message.starts_with("Ready") {
         Style::default().fg(TEXT_MUTED)
     } else {
         Style::default().fg(OK_FG)
@@ -2022,38 +2210,43 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let tab_hints: &[(&str, &str)] = match app.tab {
         Tab::Overview if app.needs_init => &[
-            ("I", "Init repo"),
-            ("n", "New"),
-            ("v", "Verify"),
+            ("I", "Set up repo"),
+            ("n", "New task"),
+            ("v", "Run checks"),
             ("r", "Refresh"),
         ],
         Tab::Overview => &[
             ("j/k", "Select"),
             ("A", "Approve"),
             ("R", "Changes"),
-            ("n", "New"),
-            ("w", "Worktree"),
-            ("v", "Verify"),
+            ("n", "New task"),
+            ("w", "Workspace"),
+            ("v", "Checks"),
         ],
         Tab::Worktrees => &[
             ("j/k", "Select"),
-            ("X", "Close worktree"),
-            ("o", "120s override"),
+            ("X", "Remove"),
+            ("o", "Unlock Git (2m)"),
             ("r", "Refresh"),
         ],
-        Tab::Verify => &[("v", "Run verify"), ("j/k", "Scroll"), ("A", "Approve")],
+        Tab::Verify => &[("v", "Run checks"), ("j/k", "Scroll"), ("A", "Approve")],
+        Tab::Findings if app.findings_walkthrough_view => &[
+            ("j/k", "Scroll"),
+            ("C", "Clean up"),
+            ("L", "Back to issues"),
+        ],
         Tab::Findings => &[
             ("j/k", "Select"),
-            ("a", "Patch"),
-            ("x", "Resolve"),
-            ("c", "Comment"),
-            ("t", "Task"),
-            ("L", "Walkthrough"),
+            ("a", "Apply fix"),
+            ("x", "Mark fixed"),
+            ("f", "Open/All"),
+            ("t", "Task/All"),
+            ("L", "Summary"),
         ],
         Tab::DoctorPr => &[
             ("j/k", "Scroll"),
             ("A", "Approve"),
-            ("v", "Verify"),
+            ("v", "Run checks"),
             ("r", "Refresh"),
         ],
     };
@@ -2072,38 +2265,43 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn render_help_modal(frame: &mut Frame<'_>) {
     let lines = vec![
         Line::from(Span::styled(
-            "Navigation & Decisions",
-            Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
+            "Workflow: [n] New task → [w] Open workspace → [v] Run checks → [A] Approve",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  1..5 / Tab       Switch tabs"),
-        Line::from("  j / k / ↑ / ↓    Select item or scroll details (J / K fast scroll)"),
-        Line::from("  A                Approve & close task (requires clean HEAD + 0 findings)"),
-        Line::from("  R                Request changes and hand task back to agent"),
         Line::from(""),
         Line::from(Span::styled(
-            "Tasks, Worktrees & Checks",
+            "Navigation & Approval",
             Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  I                Initialize repo (.agents/, AGENTS.md, hooks, doctor)"),
-        Line::from("  n / s / m        New task / Cycle status / Toggle read-only mode"),
-        Line::from("  w / X            Open or close isolated worktree"),
-        Line::from("  v / o / r        Run HEAD verify / Issue 120s git override / Refresh"),
+        Line::from("  1..5 / Tab       Switch tabs (J / K fast-scroll details)"),
+        Line::from("  j / k / ↑ / ↓    Select item or scroll details"),
+        Line::from("  A / R            Approve & close task / Request changes from AI"),
         Line::from(""),
         Line::from(Span::styled(
-            "Code Review Findings",
+            "Tasks, Workspaces & Checks",
             Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  a / x / W        Apply suggested patch / Resolve / Mark won't-fix"),
-        Line::from("  c / l / C        Comment / Save learning rule / Compact stale findings"),
-        Line::from("  f / t / L        Open filter / Task scope / Walkthrough view"),
+        Line::from("  I                Set up repo for Anvil (rules, hooks, health checks)"),
+        Line::from("  n / s / m        New task / Change status / Toggle read-only"),
+        Line::from("  w / X            Open or remove isolated workspace"),
+        Line::from("  v / o / r        Run checks / Unlock Git safety (2m) / Refresh"),
         Line::from(""),
-        Line::from("  Esc / ? / q      Close modal / Quit"),
+        Line::from(Span::styled(
+            "Code Review (Tab 4)",
+            Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  a / x / W        Apply suggested fix / Mark fixed / Ignore"),
+        Line::from("  c / l / C        Add comment / Mute similar / Clean up fixed"),
+        Line::from("  f / t / L        Open vs All / Task vs All / Review summary"),
+        Line::from("  Esc / ? / q      Close popup / Quit Anvil"),
     ];
     render_modal_box(
         frame,
-        66,
-        68,
-        "Keyboard Shortcuts (`Esc` to close)",
+        74,
+        74,
+        "Shortcuts & Workflow (Esc to close)",
         INFO_FG,
         lines,
     );
@@ -2111,39 +2309,51 @@ fn render_help_modal(frame: &mut Frame<'_>) {
 
 fn render_confirm_close_modal(frame: &mut Frame<'_>, task_id: &str) {
     let lines = vec![
-        Line::from(format!("Close and prune worktree for `{task_id}`?")),
+        Line::from(format!("Remove isolated workspace for `{task_id}`?")),
+        Line::from(Span::styled(
+            "Main repo files stay untouched.",
+            Style::default().fg(TEXT_MUTED),
+        )),
         Line::from(""),
-        action_hints_line(&[("y", "Confirm"), ("n / Esc", "Cancel")]),
+        action_hints_line(&[("y", "Remove"), ("n / Esc", "Cancel")]),
     ];
-    render_modal_box(frame, 54, 24, "Confirm Close Worktree", WARN_FG, lines);
+    render_modal_box(frame, 56, 28, "Remove Workspace?", WARN_FG, lines);
 }
 
 fn render_new_task_modal(frame: &mut Frame<'_>, form: &super::app::NewTaskForm) {
     let marker = |target: FormField| if form.field == target { "▸ " } else { "  " };
     let lines = vec![
         Line::from(Span::styled(
-            "Tab moves fields · Left/Right changes options · Enter submits · Esc cancels",
+            "Tab next field · Left/Right pick option · Enter create · Esc cancel",
             Style::default().fg(TEXT_MUTED),
         )),
         Line::from(""),
-        Line::from(format!("{}Title: {}", marker(FormField::Title), form.title)),
         Line::from(format!(
-            "{}Tier:  <{}>",
+            "{}Title:          {}",
+            marker(FormField::Title),
+            form.title
+        )),
+        Line::from(format!(
+            "{}Size / Risk:    <{}>",
             marker(FormField::Tier),
             form.tier_label()
         )),
         Line::from(format!(
-            "{}Mode:  <{}>",
+            "{}Edit Access:    <{}>",
             marker(FormField::Mode),
             form.mode_label()
         )),
         Line::from(format!(
-            "{}Allowed Paths (comma-sep): {}",
+            "{}Allowed Files:  {}",
             marker(FormField::OwnedPaths),
             form.owned_paths
         )),
+        Line::from(Span::styled(
+            "  Optional comma-separated paths, e.g. src/**, tests/** (blank = any file)",
+            Style::default().fg(TEXT_MUTED),
+        )),
     ];
-    render_modal_box(frame, 64, 42, "Create New Task", INFO_FG, lines);
+    render_modal_box(frame, 70, 46, "Create New Task", INFO_FG, lines);
 }
 
 fn render_text_input_modal(frame: &mut Frame<'_>, title: &str, prompt: &str, value: &str) {

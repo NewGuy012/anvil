@@ -365,7 +365,7 @@ impl App {
                     self.detail_scroll = 0;
                 }
             }
-            Tab::Findings => {
+            Tab::Findings if !self.findings_walkthrough_view => {
                 if step_index(&mut self.selected_finding, self.findings.len()) {
                     self.detail_scroll = 0;
                     if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
@@ -373,7 +373,7 @@ impl App {
                     }
                 }
             }
-            Tab::Verify | Tab::DoctorPr => {
+            Tab::Findings | Tab::Verify | Tab::DoctorPr => {
                 if delta >= 0 {
                     self.detail_scroll = self.detail_scroll.saturating_add(2);
                 } else {
@@ -593,6 +593,7 @@ impl App {
 
     pub fn toggle_findings_filter(&mut self) {
         self.findings_open_only = !self.findings_open_only;
+        self.detail_scroll = 0;
         self.apply_findings_filters();
         if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
             self.refresh_selected_finding_context(&store);
@@ -606,6 +607,7 @@ impl App {
 
     pub fn toggle_findings_task_scope(&mut self) {
         self.findings_task_only = !self.findings_task_only;
+        self.detail_scroll = 0;
         self.apply_findings_filters();
         if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
             self.refresh_selected_finding_context(&store);
@@ -619,6 +621,7 @@ impl App {
 
     pub fn toggle_findings_walkthrough_view(&mut self) {
         self.findings_walkthrough_view = !self.findings_walkthrough_view;
+        self.detail_scroll = 0;
         self.set_info(if self.findings_walkthrough_view {
             "Showing latest Review Walkthrough & Mermaid diagram"
         } else {

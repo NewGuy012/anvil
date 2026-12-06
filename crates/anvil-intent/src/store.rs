@@ -160,12 +160,19 @@ const FINDING_COLS_BASE: &str = "id, task_id, severity, file, line, mechanism, r
 const SCHEMA_VERSION: i64 = 3;
 
 pub(crate) fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    if !matches!(table, "findings" | "review_jobs") {
+        return Err(IntentError::InvalidInput(format!(
+            "unsupported table '{table}' in schema check"
+        )));
+    }
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let found = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(|r| r.ok())
-        .any(|c| c == col);
-    Ok(found)
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for row in rows {
+        if row? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn select_finding_cols(conn: &Connection) -> Result<String> {
@@ -200,10 +207,10 @@ impl IntentStore {
             events_path: anvil_dir.join("events.jsonl"),
             read_only: false,
         };
-        let conn = store.connect()?;
+        let mut conn = store.connect()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA_SQL)?;
-        migrate_schema(&conn)?;
+        migrate_schema(&mut conn)?;
         if !store.events_path.exists() {
             File::create(&store.events_path)?;
         }
@@ -1212,9 +1219,10 @@ impl IntentStore {
     }
 }
 
-fn migrate_schema(conn: &Connection) -> Result<()> {
+fn migrate_schema(conn: &mut Connection) -> Result<()> {
     let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if ver < SCHEMA_VERSION {
+        let tx = IntentStore::begin_immediate(conn)?;
         for (table, col, col_def) in [
             ("review_jobs", "statechart_mermaid", "TEXT"),
             (
@@ -1225,19 +1233,21 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
             ("findings", "title", "TEXT"),
             ("findings", "guideline_ref", "TEXT"),
         ] {
-            if !table_has_column(conn, table, col)? {
-                conn.execute(
+            if !table_has_column(&tx, table, col)? {
+                tx.execute(
                     &format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"),
                     [],
                 )?;
             }
         }
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
     }
     Ok(())
 }
 
-fn clean_opt_text(raw: Option<String>) -> Option<String> {
+/// Trims an optional string and maps blank values to `None`.
+pub fn clean_opt_text(raw: Option<String>) -> Option<String> {
     raw.and_then(|s| {
         let trimmed = s.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())

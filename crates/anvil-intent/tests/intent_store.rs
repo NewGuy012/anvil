@@ -1005,3 +1005,64 @@ fn schema_v3_migrates_v2_findings_and_guideline_checks_safely() {
     assert!(blank_title.display_title().ends_with('…'));
     assert!(blank_title.display_title().chars().count() <= 96);
 }
+
+#[test]
+fn schema_v1_without_statechart_or_v3_columns_reads_and_migrates_safely() {
+    use anvil_intent::{IntentStore, ReviewJobStatus};
+
+    let v1_ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(v1_ws.path().join(".anvil")).unwrap();
+    let db_path = v1_ws.path().join(".anvil/state.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", 1i64).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE tasks (id TEXT PRIMARY KEY);
+             CREATE TABLE findings (
+                id TEXT PRIMARY KEY, task_id TEXT, severity TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'bug', confidence TEXT NOT NULL DEFAULT 'high',
+                file TEXT NOT NULL, line INTEGER, line_end INTEGER, mechanism TEXT NOT NULL,
+                repro_cmd TEXT, reviewer_model TEXT, hunk_hash TEXT, suggested_patch TEXT,
+                commit_sha TEXT, review_job_id TEXT, status TEXT NOT NULL, resolved_sha TEXT,
+                resolution_note TEXT, created_at TEXT NOT NULL, resolved_at TEXT
+             );
+             CREATE TABLE review_jobs (
+                id TEXT PRIMARY KEY, task_id TEXT, commit_sha TEXT, base_ref TEXT,
+                review_type TEXT NOT NULL, panel_models_json TEXT NOT NULL DEFAULT '[]',
+                agent_backend TEXT, status TEXT NOT NULL, verdict TEXT, effort_score INTEGER,
+                risk_level TEXT, summary_md TEXT, walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
+                mermaid_diagram TEXT, nitpicks_json TEXT NOT NULL DEFAULT '[]',
+                prompt_hash TEXT, error_msg TEXT, duration_ms INTEGER, created_at TEXT NOT NULL,
+                finished_at TEXT
+             );
+             INSERT INTO findings (id, severity, file, line, mechanism, status, created_at)
+             VALUES ('F-V1', 'medium', 'src/lib.rs', 3, 'Legacy v1 finding', 'open', '2026-01-01T00:00:00Z');
+             INSERT INTO review_jobs (id, review_type, status, verdict, created_at)
+             VALUES ('REV-V1', 'standard', 'completed', 'pass', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    let ro = IntentStore::open_readonly(v1_ws.path()).unwrap();
+    let f_list = ro.list_findings(None, true).unwrap();
+    assert_eq!(f_list.len(), 1);
+    assert_eq!(f_list[0].id, "F-V1");
+    assert!(f_list[0].title.is_none());
+    let j_list = ro.list_review_jobs(None, None).unwrap();
+    assert_eq!(j_list.len(), 1);
+    assert_eq!(j_list[0].status, ReviewJobStatus::Completed);
+    assert!(j_list[0].statechart_mermaid.is_none());
+    assert!(j_list[0].guideline_checks.is_empty());
+    drop(ro);
+
+    let rw = IntentStore::open(v1_ws.path()).unwrap();
+    let migrated_job = rw.get_review_job("REV-V1").unwrap();
+    assert!(migrated_job.statechart_mermaid.is_none());
+    assert!(migrated_job.guideline_checks.is_empty());
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 3);
+}

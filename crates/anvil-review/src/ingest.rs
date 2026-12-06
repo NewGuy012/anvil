@@ -5,7 +5,7 @@ use anvil_git::{resolve_task_root, try_head_sha};
 use anvil_intent::{
     CompleteReviewJobInput, EnqueueReviewJobInput, Finding, FindingCategory, FindingConfidence,
     FindingSeverity, GlobMatcher, GuidelineCheck, GuidelineCheckStatus, IntentStore, LearningRule,
-    OpenFindingInput, ReviewJob, ReviewVerdict, RiskLevel, WalkthroughFile,
+    OpenFindingInput, ReviewJob, ReviewVerdict, RiskLevel, WalkthroughFile, clean_opt_text,
     validate_rel_path_syntax,
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,36 @@ pub struct RawFindingOutput {
     pub reviewer_model: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct RawGuidelineCheck {
+    guideline: String,
+    status: String,
+    #[serde(default)]
+    note: String,
+}
+
+fn deserialize_guideline_checks<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<GuidelineCheck>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<RawGuidelineCheck>::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|item| {
+            let status = item
+                .status
+                .parse::<GuidelineCheckStatus>()
+                .map_err(serde::de::Error::custom)?;
+            Ok(GuidelineCheck {
+                guideline: item.guideline,
+                status,
+                note: item.note,
+            })
+        })
+        .collect()
+}
+
 /// Structured CodeRabbit-style JSON payload expected from reviewers.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RawReviewOutput {
@@ -52,7 +82,7 @@ pub struct RawReviewOutput {
     pub summary_md: Option<String>,
     #[serde(default)]
     pub walkthrough_layers: Vec<WalkthroughFile>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_guideline_checks")]
     pub guideline_checks: Vec<GuidelineCheck>,
     #[serde(default)]
     pub mermaid_diagram: Option<String>,
@@ -284,8 +314,8 @@ pub fn ingest_review_output(
                 severity,
                 category,
                 confidence,
-                title: clean_opt(rf.title),
-                guideline_ref: clean_opt(rf.guideline_ref),
+                title: clean_opt_text(rf.title),
+                guideline_ref: clean_opt_text(rf.guideline_ref),
                 file: clean_file,
                 line: rf.line,
                 line_end: rf.line_end.or(rf.line),
@@ -563,13 +593,6 @@ fn matching_learning<'a>(
     None
 }
 
-fn clean_opt(raw: Option<String>) -> Option<String> {
-    raw.and_then(|s| {
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
-}
-
 fn check_severity_rank(status: GuidelineCheckStatus) -> u8 {
     match status {
         GuidelineCheckStatus::Fail => 2,
@@ -594,9 +617,7 @@ fn merge_guideline_checks(acc: &mut Vec<GuidelineCheck>, incoming: Vec<Guideline
             let existing_rank = check_severity_rank(existing.status);
             if incoming_rank > existing_rank {
                 existing.status = gc.status;
-                if !note.is_empty() {
-                    existing.note = note;
-                }
+                existing.note = note;
             } else if incoming_rank == existing_rank && existing.note.is_empty() && !note.is_empty()
             {
                 existing.note = note;

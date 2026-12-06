@@ -1406,8 +1406,9 @@ fn guideline_checks_structured_findings_and_human_formatter_roundtrip() {
         "risk_level": "high",
         "summary_md": "Parser panics on invalid input.",
         "guideline_checks": [
-            {"guideline": "REVIEW.md: Robustness & security", "status": "pass", "note": "Looked okay"},
-            {"guideline": "REVIEW.md: Keep tests minimal", "status": "na", "note": "No test files touched"}
+            {"guideline": "REVIEW.md: Robustness & security", "status": "PASS", "note": "Looked okay"},
+            {"guideline": "REVIEW.md: Keep tests minimal", "status": "N/A", "note": "No test files touched"},
+            {"guideline": "REVIEW.md: Lean supply chain", "status": "pass", "note": "Old pass note"}
         ],
         "findings": [{
             "severity": "high",
@@ -1430,8 +1431,9 @@ fn guideline_checks_structured_findings_and_human_formatter_roundtrip() {
         "risk_level": "medium",
         "summary_md": "Second reviewer confirms panic.",
         "guideline_checks": [
-            {"guideline": "REVIEW.md: Robustness & security", "status": "fail", "note": "unwrap() panics on bad port"},
-            {"guideline": "REVIEW.md: Keep tests minimal", "status": "pass", "note": "Existing coverage clean"}
+            {"guideline": "REVIEW.md: Robustness & security", "status": "FAIL", "note": "unwrap() panics on bad port"},
+            {"guideline": "REVIEW.md: Keep tests minimal", "status": "PASS", "note": "Existing coverage clean"},
+            {"guideline": "REVIEW.md: Lean supply chain", "status": "fail", "note": ""}
         ],
         "findings": [
             {
@@ -1471,7 +1473,7 @@ fn guideline_checks_structured_findings_and_human_formatter_roundtrip() {
     )
     .unwrap();
     assert_eq!(ingest.opened_findings.len(), 2);
-    assert_eq!(ingest.job.guideline_checks.len(), 2);
+    assert_eq!(ingest.job.guideline_checks.len(), 3);
     let robust = ingest
         .job
         .guideline_checks
@@ -1487,6 +1489,17 @@ fn guideline_checks_structured_findings_and_human_formatter_roundtrip() {
         .find(|g| g.guideline == "REVIEW.md: Keep tests minimal")
         .expect("tests check present");
     assert_eq!(tests_chk.status, GuidelineCheckStatus::Pass);
+    let lean_chk = ingest
+        .job
+        .guideline_checks
+        .iter()
+        .find(|g| g.guideline == "REVIEW.md: Lean supply chain")
+        .expect("lean check present");
+    assert_eq!(lean_chk.status, GuidelineCheckStatus::Fail);
+    assert_eq!(
+        lean_chk.note, "",
+        "stale pass note must clear when later panel upgrades status to fail with empty note"
+    );
 
     let sorted = filter_and_sort_findings(
         ingest.opened_findings.clone(),
@@ -1530,13 +1543,13 @@ fn guideline_checks_structured_findings_and_human_formatter_roundtrip() {
     assert!(job_txt.contains("[PASS] REVIEW.md: Keep tests minimal"));
 
     let jobs_txt = format_review_jobs_text(std::slice::from_ref(&ingest.job));
-    assert!(jobs_txt.contains("guidelines=1 pass/1 fail"));
+    assert!(jobs_txt.contains("guidelines=1 pass/2 fail"));
 
     let bundle = pr_bundle_with_walkthrough(root, Some(&task.id), None, true).unwrap();
     assert!(
         bundle
             .outcome
-            .contains("Guidelines checked: 1 pass, 1 fail, 0 n/a")
+            .contains("Guidelines checked: 1 pass, 2 fail, 0 n/a")
     );
     assert!(
         bundle

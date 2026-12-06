@@ -559,8 +559,14 @@ fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope(
     assert!(txt.contains("Older low finding"), "{txt}");
 
     // Toggle task scope (`t`) hides TASK-OLD's finding in Tab 4 while keeping global badge count accurate.
+    handle_key_event(&mut app, key(KeyCode::Char('J')));
+    assert!(app.detail_scroll > 0);
     handle_key_event(&mut app, key(KeyCode::Char('t')));
     assert!(app.findings_task_only);
+    assert_eq!(
+        app.detail_scroll, 0,
+        "toggling [t] must reset detail_scroll"
+    );
     assert_eq!(app.findings.len(), 1);
     assert_eq!(app.open_findings_count(), 2);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
@@ -571,11 +577,45 @@ fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope(
     );
     assert!(!scoped_txt.contains("Older low finding"), "{scoped_txt}");
 
-    // Walkthrough view (`L`) renders Guideline Compliance checklist.
+    // Compact 90x24 terminal must keep DecisionCard summary (`display_title()`) visible even with long secondary metadata.
+    let compact_backend = TestBackend::new(90, 24);
+    let mut compact_term = Terminal::new(compact_backend).unwrap();
+    compact_term.draw(|f| ui::render(f, &app)).unwrap();
+    let compact_txt = buffer_text(&compact_term);
+    assert!(
+        compact_txt.contains("Unwrap panics on non-numeric port"),
+        "summary clipped on 90x24: {compact_txt}"
+    );
+
+    // Enqueue a newer Pending review job on TASK-OLD and verify Walkthrough (`L`) stays scoped to TASK-NEW's Completed job.
+    store
+        .enqueue_review_job(anvil_intent::EnqueueReviewJobInput {
+            task_id: Some("TASK-OLD".to_string()),
+            review_type: "standard".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    app.refresh().unwrap();
+
+    // Walkthrough view (`L`) resets scroll and renders Guideline Compliance checklist, then `j` scrolls detail without changing selected_finding.
+    handle_key_event(&mut app, key(KeyCode::Char('J')));
     handle_key_event(&mut app, key(KeyCode::Char('L')));
+    assert_eq!(
+        app.detail_scroll, 0,
+        "toggling [L] must reset detail_scroll"
+    );
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let wt_txt = buffer_text(&terminal);
+    assert!(wt_txt.contains("Walkthrough (1 jobs)"), "{wt_txt}");
     assert!(wt_txt.contains("Guideline Compliance"), "{wt_txt}");
     assert!(wt_txt.contains("✕ FAIL"), "{wt_txt}");
     assert!(wt_txt.contains("✓ PASS"), "{wt_txt}");
+
+    let sel_before = app.selected_finding;
+    handle_key_event(&mut app, key(KeyCode::Char('j')));
+    assert_eq!(app.selected_finding, sel_before);
+    assert!(
+        app.detail_scroll > 0,
+        "j in walkthrough should scroll detail pane"
+    );
 }

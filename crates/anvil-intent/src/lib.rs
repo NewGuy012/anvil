@@ -28,7 +28,7 @@ pub use policy::{
 };
 pub use router::{route_task, route_task_with_policy, suggest_tier};
 pub use store::{
-    IntentStore, lexical_clean, safe_rel_path, validate_rel_path_syntax, validate_task_id,
-    write_atomic,
+    IntentStore, clean_opt_text, lexical_clean, safe_rel_path, validate_rel_path_syntax,
+    validate_task_id, write_atomic,
 };
 pub use time::Timestamp;

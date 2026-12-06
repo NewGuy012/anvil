@@ -289,13 +289,19 @@ pub fn format_findings_markdown(findings: &[Finding]) -> String {
         };
         let _ = writeln!(
             out,
-            "- **{}** `[{} | {}]` **{}** — `{loc}`{guide}{patch}\n  - {}",
+            "- **{}** `[{} | {}]` **{}** — `{loc}`{guide}{patch}",
             f.id,
             f.severity.as_str().to_uppercase(),
             f.status,
-            f.display_title(),
-            f.mechanism.trim()
+            f.display_title()
         );
+        for (idx, mline) in f.mechanism.trim().lines().enumerate() {
+            if idx == 0 {
+                let _ = writeln!(out, "  - {mline}");
+            } else {
+                let _ = writeln!(out, "    {mline}");
+            }
+        }
     }
     out
 }
@@ -327,8 +333,13 @@ pub fn format_finding_detail_text(detail: &FindingDetail) -> String {
         let _ = writeln!(out, "Task:      {tid}");
     }
     if let Some(ref jid) = f.review_job_id {
-        if let Some(ref sum) = detail.review_summary {
-            let _ = writeln!(out, "Review:    {jid} — {}", first_line(sum));
+        if let Some(sum) = detail
+            .review_summary
+            .as_deref()
+            .map(first_line)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(out, "Review:    {jid} — {}", clamp_line(sum, 100));
         } else {
             let _ = writeln!(out, "Review:    {jid}");
         }
@@ -541,9 +552,21 @@ pub fn guideline_counts(checks: &[GuidelineCheck]) -> (usize, usize) {
     (pass, fail)
 }
 
-fn short_sha(sha: &str) -> &str {
+/// Returns up to 7 UTF-8 characters of a commit SHA for compact display.
+pub fn short_sha(sha: &str) -> &str {
     let end = sha.char_indices().nth(7).map_or(sha.len(), |(idx, _)| idx);
     &sha[..end]
+}
+
+fn clamp_line(text: &str, max_chars: usize) -> String {
+    if max_chars <= 1 || text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let cut = text
+        .char_indices()
+        .nth(max_chars - 1)
+        .map_or(text.len(), |(idx, _)| idx);
+    format!("{}…", text[..cut].trim_end())
 }
 
 fn first_line(text: &str) -> &str {

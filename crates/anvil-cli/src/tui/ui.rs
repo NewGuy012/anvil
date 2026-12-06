@@ -1,8 +1,8 @@
 use anvil_intent::{
-    AttentionState, FindingSeverity, FindingStatus, GuidelineCheckStatus, ReviewVerdict, Task,
-    TaskMode, TaskStatus, TaskTier,
+    AttentionState, FindingSeverity, FindingStatus, GuidelineCheckStatus, ReviewJob,
+    ReviewJobStatus, ReviewVerdict, Task, TaskMode, TaskStatus, TaskTier,
 };
-use anvil_review::{DiffLine, build_patch_diff_lines, format_finding_location};
+use anvil_review::{DiffLine, build_patch_diff_lines, format_finding_location, short_sha};
 use anvil_verify::StampStatus;
 use ratatui::{
     Frame,
@@ -165,9 +165,14 @@ fn render_decision_card(frame: &mut Frame<'_>, area: Rect, card: DecisionCard) {
         return;
     }
 
-    let chunks = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
 
-    let mut top_lines = vec![Line::from(vec![
+    let header_line = Line::from(vec![
         Span::styled(
             format!("{} {}", card.tone.icon(), card.verdict),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -176,17 +181,18 @@ fn render_decision_card(frame: &mut Frame<'_>, area: Rect, card: DecisionCard) {
             .as_deref()
             .map(|sec| Span::styled(format!("   {sec}"), Style::default().fg(TEXT_MUTED)))
             .unwrap_or_else(|| Span::raw("")),
-    ])];
-    top_lines.push(Line::from(Span::styled(
+    ]);
+    let summary_line = Line::from(Span::styled(
         card.summary,
         Style::default().fg(Color::White),
-    )));
+    ));
 
+    frame.render_widget(Paragraph::new(header_line), chunks[0]);
     frame.render_widget(
-        Paragraph::new(top_lines).wrap(Wrap { trim: true }),
-        chunks[0],
+        Paragraph::new(summary_line).wrap(Wrap { trim: true }),
+        chunks[1],
     );
-    frame.render_widget(Paragraph::new(action_hints_line(&card.actions)), chunks[1]);
+    frame.render_widget(Paragraph::new(action_hints_line(&card.actions)), chunks[2]);
 }
 
 fn render_sidebar_list(
@@ -297,13 +303,6 @@ fn anvil_logo_lines() -> [Line<'static>; 2] {
             Span::styled("▄  ", Style::default().fg(ACCENT)),
         ]),
     ]
-}
-
-fn short_sha(sha: &str) -> &str {
-    match sha.char_indices().nth(7) {
-        Some((idx, _)) => &sha[..idx],
-        None => sha,
-    }
 }
 
 fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -1508,8 +1507,22 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
+    let active_tid = app.selected_task_ref().map(|t| t.id.as_str());
+    let scoped_jobs: Vec<&ReviewJob> = app
+        .review_jobs
+        .iter()
+        .filter(|j| {
+            !app.findings_task_only || active_tid.is_none() || j.task_id.as_deref() == active_tid
+        })
+        .collect();
+    let active_job = scoped_jobs
+        .iter()
+        .copied()
+        .find(|j| j.status == ReviewJobStatus::Completed)
+        .or_else(|| scoped_jobs.first().copied());
+
     let mut layer_items = Vec::new();
-    if let Some(job) = app.review_jobs.first() {
+    if let Some(job) = active_job {
         if job.walkthrough_layers.is_empty() {
             layer_items.push(ListItem::new(Line::from(Span::styled(
                 "No layer breakdown recorded for this review.",
@@ -1541,12 +1554,12 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
     render_sidebar_list(
         frame,
         layout.sidebar,
-        format!("Walkthrough ({} jobs)", app.review_jobs.len()),
+        format!("Walkthrough ({} jobs)", scoped_jobs.len()),
         layer_items,
         None,
     );
 
-    let card = if let Some(job) = app.review_jobs.first() {
+    let card = if let Some(job) = active_job {
         let tone = match job.verdict {
             Some(ReviewVerdict::Pass) => VerdictTone::Ready,
             Some(ReviewVerdict::Fail) => VerdictTone::Blocked,
@@ -1586,7 +1599,7 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
     render_decision_card(frame, layout.decision, card);
 
     let mut lines = Vec::new();
-    if let Some(job) = app.review_jobs.first() {
+    if let Some(job) = active_job {
         if !job.guideline_checks.is_empty() {
             lines.push(section_heading("Guideline Compliance"));
             for gc in &job.guideline_checks {

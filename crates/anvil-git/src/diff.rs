@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use anvil_intent::write_atomic;
+use anvil_intent::{read_bounded_bytes, read_bounded_file, write_atomic};
 use serde::{Deserialize, Serialize};
+
+const MAX_DIFF_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 use crate::error::{GitError, Result};
 use crate::git_ops::{default_base_ref, git_ls_files, run_git_raw, try_head_sha, validate_git_ref};
@@ -243,10 +244,8 @@ pub fn compute_merge_base_diff(
                 continue;
             };
             let abs = repo.join(&safe_rel);
-            if let Ok(meta) = fs::symlink_metadata(&abs)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-                && let Ok(bytes) = fs::read(&abs)
+            if let Ok(Some(bytes)) =
+                read_bounded_bytes(&abs, MAX_DIFF_FILE_BYTES, "untracked diff file")
                 && let Ok(text) = String::from_utf8(bytes)
             {
                 files.push(synthesize_added_file_diff(&rel, &text));
@@ -369,10 +368,9 @@ pub fn compute_lines_blake3(
     let root = root.as_ref();
     let rel = normalize_rel_path(root, Path::new(rel_path))?;
     let abs = root.join(rel);
-    if !abs.is_file() {
+    let Some(content) = read_bounded_file(&abs, MAX_DIFF_FILE_BYTES, "source file")? else {
         return Ok(None);
-    }
-    let content = fs::read_to_string(&abs)?;
+    };
     let lines: Vec<&str> = content.lines().collect();
     Ok(hash_lines_slice(&lines, start_line, end_line))
 }
@@ -391,10 +389,9 @@ pub fn read_lines_slice(
     let root = root.as_ref();
     let rel = normalize_rel_path(root, Path::new(rel_path))?;
     let abs = root.join(rel);
-    if !abs.is_file() {
+    let Some(content) = read_bounded_file(&abs, MAX_DIFF_FILE_BYTES, "source file")? else {
         return Ok(None);
-    }
-    let content = fs::read_to_string(&abs)?;
+    };
     let all_lines: Vec<&str> = content.lines().collect();
     if all_lines.is_empty() {
         return Ok(None);
@@ -458,13 +455,12 @@ pub fn apply_line_patch(
             root.join(rel)
         }
     };
-    if !abs_target.is_file() {
+    let Some(original) = read_bounded_file(&abs_target, MAX_DIFF_FILE_BYTES, "patch target")?
+    else {
         return Err(GitError::PatchConflict(format!(
             "target file '{rel_path}' does not exist"
         )));
-    }
-
-    let original = fs::read_to_string(&abs_target)?;
+    };
     let end = line_end.unwrap_or(line_start).max(line_start);
     if let Some(expected) = expected_hunk_hash {
         let orig_lines: Vec<&str> = original.lines().collect();

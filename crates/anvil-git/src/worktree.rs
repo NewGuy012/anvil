@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anvil_intent::{
-    AttentionState, GlobMatcher, IntentStore, RepoPolicy, TaskStatus, Timestamp, UpdateTaskInput,
-    lexical_clean, load_repo_policy, safe_rel_path, validate_task_id, write_atomic,
+    AttentionState, CompiledMarkdownGuard, GlobMatcher, IntentStore, RepoPolicy, TaskStatus,
+    Timestamp, UpdateTaskInput, lexical_clean, load_repo_policy, read_bounded_file,
+    reject_if_symlink, safe_rel_path, validate_task_id, write_atomic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +26,8 @@ pub struct WorktreeLease {
     pub created_at: Timestamp,
 }
 
+const MAX_LEASE_BYTES: usize = 64_000;
+
 fn leases_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".anvil").join("leases")
 }
@@ -35,11 +38,6 @@ fn lease_file(workspace_root: &Path, task_id: &str) -> PathBuf {
 
 fn worktrees_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".anvil").join("worktrees")
-}
-
-fn sanitize_worktree_name(task_id: &str) -> Result<String> {
-    validate_task_id(task_id)?;
-    Ok(task_id.to_string())
 }
 
 /// Creates an isolated Git worktree under `.anvil/worktrees/<task_id>` with optional `owned_paths` leases.
@@ -54,17 +52,16 @@ pub fn worktree_open(
     let store = IntentStore::open(workspace_root)?;
     let task = store.get_task(task_id)?;
 
-    let worktree_name = sanitize_worktree_name(task_id)?;
+    validate_task_id(task_id)?;
     let wt_dir = worktrees_dir(workspace_root);
-    reject_symlink_path(
-        &workspace_root.join(".anvil"),
-        ".anvil directory cannot be a symlink",
-    )?;
-    reject_symlink_path(&wt_dir, "worktrees directory cannot be a symlink")?;
+    let l_dir = leases_dir(workspace_root);
+    reject_if_symlink(&workspace_root.join(".anvil"), ".anvil directory")?;
+    reject_if_symlink(&wt_dir, "worktrees directory")?;
+    reject_if_symlink(&l_dir, "leases directory")?;
     fs::create_dir_all(&wt_dir)?;
-    fs::create_dir_all(leases_dir(workspace_root))?;
+    fs::create_dir_all(&l_dir)?;
 
-    let wt_path = wt_dir.join(&worktree_name);
+    let wt_path = wt_dir.join(task_id);
     if fs::symlink_metadata(&wt_path).is_ok() {
         return Err(GitError::WorktreeExists(task_id.to_string()));
     }
@@ -106,10 +103,10 @@ pub fn worktree_open(
         )?;
     }
 
-    let rel_wt = format!(".anvil/worktrees/{worktree_name}");
+    let rel_wt = format!(".anvil/worktrees/{task_id}");
     let stored_lease = WorktreeLease {
         task_id: task_id.to_string(),
-        worktree_name: worktree_name.clone(),
+        worktree_name: task_id.to_string(),
         worktree_path: PathBuf::from(&rel_wt),
         branch: branch.clone(),
         owned_paths: owned_paths.clone(),
@@ -174,7 +171,7 @@ fn cleanup_failed_worktree(
 pub fn worktree_list(workspace_root: impl AsRef<Path>) -> Result<Vec<WorktreeLease>> {
     let root = workspace_root.as_ref();
     let dir = leases_dir(root);
-    if !dir.exists() {
+    if reject_if_symlink(&dir, "leases directory")?.is_none() {
         return Ok(Vec::new());
     }
     let mut leases = Vec::new();
@@ -184,7 +181,9 @@ pub fn worktree_list(workspace_root: impl AsRef<Path>) -> Result<Vec<WorktreeLea
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let content = fs::read_to_string(&path)?;
+        let Some(content) = read_bounded_file(&path, MAX_LEASE_BYTES, "worktree lease")? else {
+            continue;
+        };
         let lease: WorktreeLease = serde_json::from_str(&content)?;
         leases.push(resolve_lease_path(root, lease)?);
     }
@@ -196,35 +195,20 @@ pub fn worktree_list(workspace_root: impl AsRef<Path>) -> Result<Vec<WorktreeLea
 pub fn get_lease(workspace_root: impl AsRef<Path>, task_id: &str) -> Result<WorktreeLease> {
     let root = workspace_root.as_ref();
     validate_task_id(task_id)?;
+    reject_if_symlink(&leases_dir(root), "leases directory")?;
     let lf = lease_file(root, task_id);
-    if !lf.exists() {
+    let Some(content) = read_bounded_file(&lf, MAX_LEASE_BYTES, "worktree lease")? else {
         return Err(GitError::WorktreeNotFound(task_id.to_string()));
-    }
-    let content = fs::read_to_string(lf)?;
+    };
     let lease: WorktreeLease = serde_json::from_str(&content)?;
     resolve_lease_path(root, lease)
-}
-
-fn reject_symlink_path(path: &Path, reason: &str) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(GitError::InvalidPath(
-            path.display().to_string(),
-            reason.to_string(),
-        )),
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
 }
 
 fn resolve_lease_path(workspace_root: &Path, mut lease: WorktreeLease) -> Result<WorktreeLease> {
     validate_task_id(&lease.task_id)?;
     let wt_dir = worktrees_dir(workspace_root);
-    reject_symlink_path(
-        &workspace_root.join(".anvil"),
-        ".anvil directory cannot be a symlink",
-    )?;
-    reject_symlink_path(&wt_dir, "worktrees directory cannot be a symlink")?;
+    reject_if_symlink(&workspace_root.join(".anvil"), ".anvil directory")?;
+    reject_if_symlink(&wt_dir, "worktrees directory")?;
     let resolved = if lease.worktree_path.is_relative() {
         workspace_root.join(&lease.worktree_path)
     } else {
@@ -247,7 +231,7 @@ fn resolve_lease_path(workspace_root: &Path, mut lease: WorktreeLease) -> Result
     let mut cursor = wt_dir;
     for comp in rel_wt.components() {
         cursor.push(comp);
-        if !reject_symlink_path(&cursor, "worktree path cannot traverse symlinks")? {
+        if reject_if_symlink(&cursor, "worktree path")?.is_none() {
             break;
         }
     }
@@ -417,15 +401,6 @@ pub fn audit_worktree_leases(
     Ok(dirty)
 }
 
-fn is_markdown_path(norm: &str) -> bool {
-    let lower = norm.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown")
-}
-
-fn is_literal_lease_entry(pat: &str) -> bool {
-    !pat.contains(['*', '?', '[', '{'])
-}
-
 fn file_exists_in_head(worktree_root: &Path, norm_rel: &str) -> bool {
     let spec = format!("HEAD:{norm_rel}");
     run_git_raw(worktree_root, &["cat-file", "-e", &spec]).is_ok_and(|out| out.status.success())
@@ -446,23 +421,12 @@ pub fn audit_markdown_and_governance(
         .collect();
 
     if policy.markdown_guard.enabled {
-        let allow_matcher = GlobMatcher::compile(&policy.markdown_guard.allow_new_globs)?;
-        let exact_leases: Vec<String> = lease
-            .owned_paths
-            .iter()
-            .filter(|p| is_literal_lease_entry(p))
-            .cloned()
-            .collect();
-        let exact_matcher = GlobMatcher::compile(&exact_leases)?;
-
+        let guard = CompiledMarkdownGuard::compile(&policy.markdown_guard, &lease.owned_paths)?;
         for path in &dirty {
             let norm = path.replace('\\', "/");
-            if !is_markdown_path(&norm) {
-                continue;
-            }
-            let is_new =
-                untracked.contains(&norm) || !file_exists_in_head(&lease.worktree_path, &norm);
-            if is_new && !allow_matcher.is_match(&norm) && !exact_matcher.is_match(&norm) {
+            if guard.is_unsolicited(&norm)
+                && (untracked.contains(&norm) || !file_exists_in_head(&lease.worktree_path, &norm))
+            {
                 return Err(GitError::PolicyViolation {
                     rule: "markdown_guard".to_string(),
                     path: norm,

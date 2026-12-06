@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anvil_intent::write_atomic;
+use anvil_intent::{reject_if_symlink, write_atomic};
 
-use crate::error::{GitError, Result};
+use crate::error::Result;
 use crate::git_ops::run_git_stdout;
 
 const MARKER_START: &str = "# >>> anvil-managed-hook >>>";
@@ -32,6 +32,7 @@ pub fn hooks_install(
 ) -> Result<Vec<String>> {
     let root = workspace_root.as_ref();
     let dir = resolve_hooks_dir(root)?;
+    reject_if_symlink(&dir, "hooks directory")?;
     fs::create_dir_all(&dir)?;
 
     let bin = anvil_bin
@@ -40,12 +41,13 @@ pub fn hooks_install(
 
     let pre_commit = format!(
         "{MARKER_START}\n\
-case \"$PWD\" in\n  \
+_anv_root=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n\
+case \"$_anv_root\" in\n  \
   */.anvil/worktrees/*)\n    \
-    _anv_root=\"${{PWD%%/.anvil/worktrees/*}}\"\n    \
-    _anv_rest=\"${{PWD#*/.anvil/worktrees/}}\"\n    \
-    _anv_task=\"${{_anv_rest%%/*}}\"\n    \
-    {bin} --workspace \"$_anv_root\" worktree audit -- \"$_anv_task\" || exit 1\n    \
+    _anv_task=\"${{_anv_root#*/.anvil/worktrees/}}\"\n    \
+    _anv_task=\"${{_anv_task%%/*}}\"\n    \
+    _anv_base=\"${{_anv_root%%/.anvil/worktrees/*}}\"\n    \
+    {bin} --workspace \"$_anv_base\" worktree audit -- \"$_anv_task\" || exit 1\n    \
     ;;\n\
 esac\n\
 {MARKER_END}"
@@ -105,6 +107,9 @@ fi\n\
 /// Removes `anvil`-managed hook blocks while preserving user hook scripts.
 pub fn hooks_uninstall(workspace_root: impl AsRef<Path>) -> Result<Vec<String>> {
     let dir = resolve_hooks_dir(workspace_root.as_ref())?;
+    if reject_if_symlink(&dir, "hooks directory")?.is_none() {
+        return Ok(Vec::new());
+    }
     let mut removed = Vec::new();
     for name in ["pre-commit", "post-commit", "pre-push"] {
         let path = dir.join(name);
@@ -115,20 +120,8 @@ pub fn hooks_uninstall(workspace_root: impl AsRef<Path>) -> Result<Vec<String>> 
     Ok(removed)
 }
 
-fn ensure_not_symlink(path: &Path) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(GitError::InvalidPath(
-            path.display().to_string(),
-            "hook file cannot be a symlink".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 fn upsert_hook(path: &Path, block: &str) -> Result<()> {
-    ensure_not_symlink(path)?;
+    reject_if_symlink(path, "hook file")?;
     let existing = if path.exists() {
         strip_block(&fs::read_to_string(path)?)
     } else {
@@ -154,7 +147,7 @@ fn upsert_hook(path: &Path, block: &str) -> Result<()> {
 }
 
 fn remove_hook_block(path: &Path) -> Result<bool> {
-    ensure_not_symlink(path)?;
+    reject_if_symlink(path, "hook file")?;
     let raw = fs::read_to_string(path)?;
     if !raw.contains(MARKER_START) {
         return Ok(false);

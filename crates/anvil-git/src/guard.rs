@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anvil_intent::{Timestamp, write_atomic};
+use anvil_intent::{Timestamp, read_bounded_file, reject_if_symlink, write_atomic};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -66,7 +66,10 @@ pub fn issue_override_token(
 ) -> Result<OverrideToken> {
     let workspace_root = workspace_root.as_ref();
     let anvil_dir = workspace_root.join(".anvil");
+    reject_if_symlink(&anvil_dir, "anvil directory")?;
     fs::create_dir_all(&anvil_dir)?;
+    let token_path = override_token_path(workspace_root);
+    reject_if_symlink(&token_path, "override token")?;
 
     let token = format!("anv-ovr-{}", random_hex(24)?);
     let issued_at = Timestamp::now();
@@ -78,7 +81,7 @@ pub fn issue_override_token(
         expires_at,
     };
     let json = serde_json::to_string_pretty(&record)?;
-    write_atomic(&override_token_path(workspace_root), json.as_bytes(), true)?;
+    write_atomic(&token_path, json.as_bytes(), true)?;
     Ok(record)
 }
 
@@ -102,7 +105,9 @@ fn random_hex(bytes_len: usize) -> Result<String> {
 
 /// Returns the currently valid override token for `workspace_root`, if any.
 pub fn active_override_token(workspace_root: impl AsRef<Path>) -> Option<OverrideToken> {
-    let raw = fs::read_to_string(override_token_path(workspace_root.as_ref())).ok()?;
+    let raw =
+        read_bounded_file(&override_token_path(workspace_root.as_ref()), 4096, "override token")
+            .ok()??;
     let record: OverrideToken = serde_json::from_str(&raw).ok()?;
     (Timestamp::now() <= record.expires_at).then_some(record)
 }
@@ -150,7 +155,7 @@ pub fn check_git_command(
                     workspace_root.as_ref()
                 };
                 let Some(reason) = detect_destructive_op(&subcommand, sub_args).or_else(|| {
-                    detect_destructive_alias(status_dir, git_dir.as_deref(), &subcommand, sub_args)
+                    detect_destructive_alias(status_dir, git_dir.as_deref(), &subcommand, sub_args, 0)
                 }) else {
                     return Ok(GuardDecision::Allow);
                 };
@@ -240,6 +245,14 @@ const SANITIZED_GIT_ENV_VARS: &[&str] = &[
     "GIT_CONFIG_COUNT",
     "GIT_EXEC_PATH",
     "GIT_EXTERNAL_DIFF",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
 ];
 
 fn resolve_cd(base: &Path, dir: &str) -> PathBuf {
@@ -433,9 +446,15 @@ fn detect_destructive_alias(
     git_dir: Option<&Path>,
     subcommand: &str,
     sub_args: &[String],
+    depth: u8,
 ) -> Option<String> {
     if is_known_safe_builtin(subcommand) || subcommand.starts_with('-') {
         return None;
+    }
+    if depth >= 4 {
+        return Some(format!(
+            "`git {subcommand}` exceeds maximum alias expansion depth without an override token."
+        ));
     }
     let key = format!("alias.{subcommand}");
     let mut cmd = Command::new("git");
@@ -471,8 +490,29 @@ fn detect_destructive_alias(
     if expanded.is_empty() {
         return None;
     }
-    let target_sub = expanded.remove(0);
     expanded.extend(sub_args.iter().cloned());
-    detect_destructive_op(&target_sub, &expanded)
-        .map(|reason| format!("`git {subcommand}` alias expands to `{val}`: {reason}"))
+    match parse_git_invocation(dir, &expanded) {
+        ParsedGit::None => None,
+        ParsedGit::BlockedGlobal { reason, .. } => Some(format!(
+            "`git {subcommand}` alias expands to `{val}`: {reason}"
+        )),
+        ParsedGit::Subcommand {
+            dir: next_dir,
+            git_dir: next_gd,
+            subcommand: target_sub,
+            sub_args: next_args,
+        } => {
+            let lookup_dir = if next_dir.exists() {
+                next_dir.as_path()
+            } else {
+                dir
+            };
+            let eff_gd = next_gd.as_deref().or(git_dir);
+            detect_destructive_op(&target_sub, next_args)
+                .or_else(|| {
+                    detect_destructive_alias(lookup_dir, eff_gd, &target_sub, next_args, depth + 1)
+                })
+                .map(|reason| format!("`git {subcommand}` alias expands to `{val}`: {reason}"))
+        }
+    }
 }

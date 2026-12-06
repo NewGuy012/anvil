@@ -31,35 +31,31 @@ fn run_anvil_ok(ws: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
+fn run_git(ws: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(ws)
+        .output()
+        .unwrap_or_else(|e| panic!("failed running git {:?}: {e}", args));
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 fn init_git_repo() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     let root = dir.path();
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.name", "Anvil CLI Test"][..],
-        &["config", "user.email", "cli@example.com"][..],
-    ] {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-    }
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "user.name", "Anvil CLI Test"]);
+    run_git(root, &["config", "user.email", "cli@example.com"]);
     fs::write(root.join(".gitignore"), ".anvil/\n/target/\n").unwrap();
     fs::write(root.join("README.md"), "# cli test\n").unwrap();
-    let add = Command::new("git")
-        .args(["add", "."])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(add.status.success());
-    let commit = Command::new("git")
-        .args(["commit", "-m", "init"])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(commit.status.success());
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "init"]);
     dir
 }
 
@@ -236,26 +232,9 @@ fn cli_review_ingest_stdin_and_statusline_roundtrip() {
         "pub fn check_idx(i: usize, len: usize) -> bool {\n    i <= len\n}\n",
     )
     .unwrap();
-    Command::new("git")
-        .args(["add", "."])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "add lib"])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    let sha = String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(root)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_string();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "add lib"]);
+    let sha = run_git(root, &["rev-parse", "HEAD"]);
 
     let default_enq = run_anvil_ok(
         root,
@@ -393,11 +372,7 @@ fn cli_init_installs_hooks_runs_doctor_and_respects_flags() {
 #[test]
 fn cli_git_guard_sanitizes_git_config_env_variables() {
     let dir = init_git_repo();
-    Command::new("git")
-        .args(["config", "alias.wipe", "reset --hard"])
-        .current_dir(dir.path())
-        .status()
-        .unwrap();
+    run_git(dir.path(), &["config", "alias.wipe", "reset --hard"]);
 
     // GIT_CONFIG=/dev/null must not hide `.git/config` destructive aliases.
     let blocked = Command::new(anvil_bin())
@@ -461,16 +436,8 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
         }"#,
     )
     .unwrap();
-    Command::new("git")
-        .args(["add", "."])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "fixture with features"])
-        .current_dir(root)
-        .status()
-        .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "fixture with features"]);
 
     // `anvil ctx pack --feature auth` emits XML containing only `login` + feature_map metadata.
     let ctx_out = run_anvil_ok(root, &["ctx", "pack", "--feature", "auth"]);
@@ -553,16 +520,8 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
         "pub fn port() -> u16 {\n    \"8080\".parse().unwrap()\n}\n",
     )
     .unwrap();
-    Command::new("git")
-        .args(["add", "src/lib.rs"])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "add port"])
-        .current_dir(root)
-        .status()
-        .unwrap();
+    run_git(root, &["add", "src/lib.rs"]);
+    run_git(root, &["commit", "-m", "add port"]);
 
     run_anvil_ok(
         root,

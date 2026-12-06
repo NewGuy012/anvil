@@ -852,14 +852,18 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
+fn styled_line(text: impl Into<String>, fg: Color) -> Line<'static> {
+    Line::from(Span::styled(text.into(), Style::default().fg(fg)))
+}
+
 fn empty_list_item(
     title: impl Into<String>,
     fg: Color,
     hint: &'static str,
 ) -> Vec<ListItem<'static>> {
     vec![ListItem::new(vec![
-        Line::from(Span::styled(title.into(), Style::default().fg(fg))),
-        Line::from(Span::styled(hint, Style::default().fg(TEXT_MUTED))),
+        styled_line(title, fg),
+        styled_line(hint, TEXT_MUTED),
     ])]
 }
 
@@ -871,10 +875,7 @@ fn push_indented_section(
 ) {
     lines.push(section_heading(heading));
     for line in body.lines() {
-        lines.push(Line::from(Span::styled(
-            format!("  {line}"),
-            Style::default().fg(fg),
-        )));
+        lines.push(styled_line(format!("  {line}"), fg));
     }
     if body.lines().count() == 0 {
         lines.push(Line::from(""));
@@ -2022,16 +2023,16 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     {
         let mut issue_lines = vec![Line::from("")];
         for err in &d.errors {
-            issue_lines.push(Line::from(Span::styled(
+            issue_lines.push(styled_line(
                 format!("✕ {}: {}", err.check, err.message),
-                Style::default().fg(ERR_FG),
-            )));
+                ERR_FG,
+            ));
         }
         for warn in &d.warnings {
-            issue_lines.push(Line::from(Span::styled(
+            issue_lines.push(styled_line(
                 format!("▲ {}: {}", warn.check, warn.message),
-                Style::default().fg(WARN_FG),
-            )));
+                WARN_FG,
+            ));
         }
         health_items.push(ListItem::new(issue_lines));
     }
@@ -2103,10 +2104,10 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn build_pr_preview_lines(app: &App) -> Vec<Line<'static>> {
     let Some(ref bundle) = app.pr_preview else {
-        return vec![Line::from(Span::styled(
+        return vec![styled_line(
             "PR summary unavailable (no git commits yet).",
-            Style::default().fg(TEXT_MUTED),
-        ))];
+            TEXT_MUTED,
+        )];
     };
 
     bundle
@@ -2126,15 +2127,9 @@ fn build_pr_preview_lines(app: &App) -> Vec<Line<'static>> {
                         .add_modifier(Modifier::BOLD),
                 ))
             } else if line.starts_with("- ") || line.starts_with("* ") {
-                Line::from(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(TEXT_SOFT),
-                ))
+                styled_line(line, TEXT_SOFT)
             } else {
-                Line::from(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(Color::White),
-                ))
+                styled_line(line, Color::White)
             }
         })
         .collect()
@@ -2270,10 +2265,7 @@ fn render_help_modal(frame: &mut Frame<'_>) {
 fn render_confirm_close_modal(frame: &mut Frame<'_>, task_id: &str) {
     let lines = vec![
         Line::from(format!("Remove isolated workspace for `{task_id}`?")),
-        Line::from(Span::styled(
-            "Main repo files stay untouched.",
-            Style::default().fg(TEXT_MUTED),
-        )),
+        styled_line("Main repo files stay untouched.", TEXT_MUTED),
         Line::from(""),
         action_hints_line(&[("y", "Remove"), ("n / Esc", "Cancel")]),
     ];
@@ -2283,10 +2275,10 @@ fn render_confirm_close_modal(frame: &mut Frame<'_>, task_id: &str) {
 fn render_new_task_modal(frame: &mut Frame<'_>, form: &super::app::NewTaskForm) {
     let marker = |target: FormField| if form.field == target { "▸ " } else { "  " };
     let lines = vec![
-        Line::from(Span::styled(
+        styled_line(
             "Tab next field · Left/Right pick option · Enter create · Esc cancel",
-            Style::default().fg(TEXT_MUTED),
-        )),
+            TEXT_MUTED,
+        ),
         Line::from(""),
         Line::from(format!(
             "{}Title:          {}",
@@ -2308,20 +2300,17 @@ fn render_new_task_modal(frame: &mut Frame<'_>, form: &super::app::NewTaskForm) 
             marker(FormField::OwnedPaths),
             form.owned_paths
         )),
-        Line::from(Span::styled(
+        styled_line(
             "  Optional comma-separated paths, e.g. src/**, tests/** (blank = any file)",
-            Style::default().fg(TEXT_MUTED),
-        )),
+            TEXT_MUTED,
+        ),
     ];
     render_modal_box(frame, 70, 46, "Create New Task", INFO_FG, lines);
 }
 
 fn render_text_input_modal(frame: &mut Frame<'_>, title: &str, prompt: &str, value: &str) {
     let lines = vec![
-        Line::from(Span::styled(
-            prompt.to_string(),
-            Style::default().fg(TEXT_SOFT),
-        )),
+        styled_line(prompt, TEXT_SOFT),
         Line::from(""),
         Line::from(vec![
             Span::styled("▸ ", Style::default().fg(ACCENT)),

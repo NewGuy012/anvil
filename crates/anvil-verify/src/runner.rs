@@ -1470,71 +1470,24 @@ fn first_failed_step<'a>(checks: &'a CheckSummary, kind: &str) -> Option<&'a Ver
     checks.steps.iter().find(|s| s.kind == kind && !s.passed)
 }
 
+#[rustfmt::skip]
 fn step_blocker_meta(
     kind: &str,
     lang: VerifyLanguage,
 ) -> (&'static str, &'static str, &'static str) {
     match (kind, lang) {
-        ("format", VerifyLanguage::Python) => (
-            "python_format_failed",
-            "uv run ruff format exited non-zero",
-            "Fix Python syntax/formatting errors and re-run `anvil verify`.",
-        ),
-        ("format", VerifyLanguage::Typescript) => (
-            "typescript_format_failed",
-            "bun fmt exited non-zero",
-            "Fix TypeScript/JavaScript syntax/formatting errors and re-run `anvil verify`.",
-        ),
-        ("format", VerifyLanguage::Rust) => (
-            "rust_format_failed",
-            "cargo fmt exited non-zero",
-            "Fix Rust formatting errors and re-run `anvil verify`.",
-        ),
-        ("typecheck", VerifyLanguage::Python) => (
-            "python_typecheck_failed",
-            "uv run ty check exited non-zero",
-            "Fix Python type errors reported by `ty` and re-run `anvil verify`.",
-        ),
-        ("typecheck", VerifyLanguage::Typescript) => (
-            "typescript_typecheck_failed",
-            "bun check exited non-zero",
-            "Fix TypeScript type errors reported by `bun check` and re-run `anvil verify`.",
-        ),
-        ("typecheck", VerifyLanguage::Rust) => (
-            "cargo_check_failed",
-            "cargo check exited non-zero",
-            "Fix compilation errors and re-run `anvil verify`.",
-        ),
-        ("lint", VerifyLanguage::Python) => (
-            "python_lint_failed",
-            "uv run ruff check exited non-zero",
-            "Fix Ruff lint errors and re-run `anvil verify`.",
-        ),
-        ("lint", VerifyLanguage::Typescript) => (
-            "typescript_lint_failed",
-            "bun lint exited non-zero",
-            "Fix `bun lint` errors/warnings and re-run `anvil verify`.",
-        ),
-        ("lint", VerifyLanguage::Rust) => (
-            "cargo_clippy_failed",
-            "cargo clippy -- -D warnings exited non-zero",
-            "Resolve all clippy warnings and re-run `anvil verify`.",
-        ),
-        ("test", VerifyLanguage::Python) => (
-            "python_test_failed",
-            "Python tests exited non-zero",
-            "Fix failing implementation or test assertions and re-run `anvil verify`.",
-        ),
-        ("test", VerifyLanguage::Typescript) => (
-            "typescript_test_failed",
-            "bun test exited non-zero",
-            "Fix failing implementation or test assertions and re-run `anvil verify`.",
-        ),
-        _ => (
-            "cargo_test_failed",
-            "cargo test exited non-zero",
-            "Fix failing implementation or test assertions and re-run `anvil verify`.",
-        ),
+        ("format", VerifyLanguage::Python) => ("python_format_failed", "uv run ruff format exited non-zero", "Fix Python syntax/formatting errors and re-run `anvil verify`."),
+        ("format", VerifyLanguage::Typescript) => ("typescript_format_failed", "bun fmt exited non-zero", "Fix TypeScript/JavaScript syntax/formatting errors and re-run `anvil verify`."),
+        ("format", VerifyLanguage::Rust) => ("rust_format_failed", "cargo fmt exited non-zero", "Fix Rust formatting errors and re-run `anvil verify`."),
+        ("typecheck", VerifyLanguage::Python) => ("python_typecheck_failed", "uv run ty check exited non-zero", "Fix Python type errors reported by `ty` and re-run `anvil verify`."),
+        ("typecheck", VerifyLanguage::Typescript) => ("typescript_typecheck_failed", "bun check exited non-zero", "Fix TypeScript type errors reported by `bun check` and re-run `anvil verify`."),
+        ("typecheck", VerifyLanguage::Rust) => ("cargo_check_failed", "cargo check exited non-zero", "Fix compilation errors and re-run `anvil verify`."),
+        ("lint", VerifyLanguage::Python) => ("python_lint_failed", "uv run ruff check exited non-zero", "Fix Ruff lint errors and re-run `anvil verify`."),
+        ("lint", VerifyLanguage::Typescript) => ("typescript_lint_failed", "bun lint exited non-zero", "Fix `bun lint` errors/warnings and re-run `anvil verify`."),
+        ("lint", VerifyLanguage::Rust) => ("cargo_clippy_failed", "cargo clippy -- -D warnings exited non-zero", "Resolve all clippy warnings and re-run `anvil verify`."),
+        ("test", VerifyLanguage::Python) => ("python_test_failed", "Python tests exited non-zero", "Fix failing implementation or test assertions and re-run `anvil verify`."),
+        ("test", VerifyLanguage::Typescript) => ("typescript_test_failed", "bun test exited non-zero", "Fix failing implementation or test assertions and re-run `anvil verify`."),
+        _ => ("cargo_test_failed", "cargo test exited non-zero", "Fix failing implementation or test assertions and re-run `anvil verify`."),
     }
 }
 

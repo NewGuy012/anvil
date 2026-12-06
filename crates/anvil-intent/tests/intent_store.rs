@@ -666,54 +666,6 @@ fn verify_steps_worker_config_and_schema_v2_migration_behave_safely() {
     )
     .unwrap();
     assert!(load_worker_config(ws.path()).is_err());
-
-    let (v1_ws, _db_path) = init_legacy_db(
-        1,
-        "CREATE TABLE tasks (id TEXT PRIMARY KEY);
-         CREATE TABLE review_jobs (
-            id TEXT PRIMARY KEY, task_id TEXT, commit_sha TEXT, base_ref TEXT,
-            review_type TEXT NOT NULL, panel_models_json TEXT NOT NULL DEFAULT '[]',
-            agent_backend TEXT, status TEXT NOT NULL, verdict TEXT, effort_score INTEGER,
-            risk_level TEXT, summary_md TEXT, walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
-            mermaid_diagram TEXT, nitpicks_json TEXT NOT NULL DEFAULT '[]',
-            prompt_hash TEXT, error_msg TEXT, duration_ms INTEGER, created_at TEXT NOT NULL,
-            finished_at TEXT
-         );
-         INSERT INTO review_jobs (id, review_type, status, verdict, created_at)
-         VALUES ('REV-OLD', 'standard', 'completed', 'pass', '2026-01-01T00:00:00Z');",
-    );
-
-    let ro = IntentStore::open_readonly(v1_ws.path()).unwrap();
-    let legacy_jobs = ro.list_review_jobs(None, None).unwrap();
-    assert_eq!(legacy_jobs.len(), 1);
-    assert_eq!(legacy_jobs[0].id, "REV-OLD");
-    assert_eq!(legacy_jobs[0].status, ReviewJobStatus::Completed);
-    assert!(legacy_jobs[0].statechart_mermaid.is_none());
-    drop(ro);
-
-    let rw = IntentStore::open(v1_ws.path()).unwrap();
-    let updated = rw
-        .complete_review_job(CompleteReviewJobInput {
-            id: "REV-OLD".to_string(),
-            verdict: ReviewVerdict::Pass,
-            effort_score: Some(2),
-            risk_level: None,
-            summary_md: Some("Migrated".to_string()),
-            walkthrough_layers: vec![],
-            guideline_checks: vec![],
-            mermaid_diagram: None,
-            statechart_mermaid: Some("stateDiagram-v2\n[*] --> Ready".to_string()),
-            nitpicks: vec![],
-            panel_models: None,
-            agent_backend: None,
-            prompt_hash: None,
-            duration_ms: Some(12),
-        })
-        .unwrap();
-    assert_eq!(
-        updated.statechart_mermaid.as_deref(),
-        Some("stateDiagram-v2\n[*] --> Ready")
-    );
 }
 
 fn init_legacy_db(user_version: i64, sql: &str) -> (TempDir, std::path::PathBuf) {
@@ -1053,7 +1005,7 @@ fn schema_v3_migrates_v2_findings_and_guideline_checks_safely() {
 
 #[test]
 fn schema_v1_to_v3_without_v3_columns_reads_and_migrates_safely() {
-    use anvil_intent::{IntentStore, ReviewJobStatus};
+    use anvil_intent::{CompleteReviewJobInput, IntentStore, ReviewJobStatus, ReviewVerdict};
 
     let (v1_ws, db_path) = init_legacy_db(
         1,
@@ -1098,6 +1050,28 @@ fn schema_v1_to_v3_without_v3_columns_reads_and_migrates_safely() {
     let migrated_job = rw.get_review_job("REV-V1").unwrap();
     assert!(migrated_job.statechart_mermaid.is_none());
     assert!(migrated_job.guideline_checks.is_empty());
+    let updated = rw
+        .complete_review_job(CompleteReviewJobInput {
+            id: "REV-V1".to_string(),
+            verdict: ReviewVerdict::Pass,
+            effort_score: Some(2),
+            risk_level: None,
+            summary_md: Some("Migrated".to_string()),
+            walkthrough_layers: vec![],
+            guideline_checks: vec![],
+            mermaid_diagram: None,
+            statechart_mermaid: Some("stateDiagram-v2\n[*] --> Ready".to_string()),
+            nitpicks: vec![],
+            panel_models: None,
+            agent_backend: None,
+            prompt_hash: None,
+            duration_ms: Some(12),
+        })
+        .unwrap();
+    assert_eq!(
+        updated.statechart_mermaid.as_deref(),
+        Some("stateDiagram-v2\n[*] --> Ready")
+    );
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))

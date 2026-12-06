@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::{IntentError, Result};
+use crate::glob::GlobMatcher;
 use crate::model::{
     CompleteReviewJobInput, CreateLearningInput, EnqueueReviewJobInput, FindingComment,
     GuidelineCheck, LearningRule, ReviewJob, ReviewJobStatus, ReviewVerdict, RiskLevel,
@@ -16,7 +18,15 @@ const REVIEW_JOB_COLS_BASE: &str = "id, task_id, commit_sha, base_ref, review_ty
     summary_md, walkthrough_layers_json, mermaid_diagram, nitpicks_json, prompt_hash, \
     error_msg, duration_ms, created_at, finished_at";
 
-fn select_review_job_cols(conn: &rusqlite::Connection) -> Result<String> {
+fn select_review_job_cols(
+    conn: &rusqlite::Connection,
+    check_legacy: bool,
+) -> Result<Cow<'static, str>> {
+    if !check_legacy {
+        return Ok(Cow::Owned(format!(
+            "{REVIEW_JOB_COLS_BASE}, statechart_mermaid, guideline_checks_json"
+        )));
+    }
     let sc_col = if table_has_column(conn, "review_jobs", "statechart_mermaid")? {
         "statechart_mermaid"
     } else {
@@ -27,7 +37,9 @@ fn select_review_job_cols(conn: &rusqlite::Connection) -> Result<String> {
     } else {
         "'[]'"
     };
-    Ok(format!("{REVIEW_JOB_COLS_BASE}, {sc_col}, {gc_col}"))
+    Ok(Cow::Owned(format!(
+        "{REVIEW_JOB_COLS_BASE}, {sc_col}, {gc_col}"
+    )))
 }
 
 const LEARNING_COLS: &str = "id, path_glob, pattern, rationale, source_finding_id, \
@@ -191,7 +203,7 @@ impl IntentStore {
         agent_backend: Option<&str>,
     ) -> Result<ReviewJob> {
         self.run_tx_with_event("review_started", |tx| {
-            let mut job = get_review_job_with_conn(tx, id)?;
+            let mut job = get_review_job_with_conn(tx, id, false)?;
             job.status = ReviewJobStatus::Running;
             if let Some(backend) = agent_backend {
                 job.agent_backend = Some(backend.to_string());
@@ -207,7 +219,7 @@ impl IntentStore {
     /// Completes a review job with synthesized walkthrough, verdict, and metadata.
     pub fn complete_review_job(&self, input: CompleteReviewJobInput) -> Result<ReviewJob> {
         self.run_tx_with_event("review_completed", |tx| {
-            let mut job = get_review_job_with_conn(tx, &input.id)?;
+            let mut job = get_review_job_with_conn(tx, &input.id, false)?;
             let now = Timestamp::now();
             job.status = ReviewJobStatus::Completed;
             job.verdict = Some(input.verdict);
@@ -270,7 +282,7 @@ impl IntentStore {
         duration_ms: Option<i64>,
     ) -> Result<ReviewJob> {
         self.run_tx_with_event("review_failed", |tx| {
-            let mut job = get_review_job_with_conn(tx, id)?;
+            let mut job = get_review_job_with_conn(tx, id, false)?;
             let now = Timestamp::now();
             job.status = ReviewJobStatus::Failed;
             job.error_msg = Some(error_msg.to_string());
@@ -324,7 +336,7 @@ impl IntentStore {
             return Err(IntentError::ReviewJobNotFound(id.to_string()));
         }
         let conn = self.connect()?;
-        get_review_job_with_conn(&conn, id)
+        get_review_job_with_conn(&conn, id, self.read_only)
     }
 
     /// Lists review jobs ordered newest-first, optionally filtered by `task_id` and `status`.
@@ -337,7 +349,7 @@ impl IntentStore {
             return Ok(Vec::new());
         }
         let conn = self.connect()?;
-        let cols = select_review_job_cols(&conn)?;
+        let cols = select_review_job_cols(&conn, self.read_only)?;
         let sql = format!(
             "SELECT {cols} FROM review_jobs
              WHERE (?1 IS NULL OR task_id = ?1)
@@ -359,7 +371,7 @@ impl IntentStore {
             return Ok(None);
         }
         let conn = self.connect()?;
-        let cols = select_review_job_cols(&conn)?;
+        let cols = select_review_job_cols(&conn, self.read_only)?;
         let sql = format!(
             "SELECT {cols} FROM review_jobs
              WHERE status = 'completed' AND (?1 IS NULL OR task_id = ?1)
@@ -384,6 +396,7 @@ impl IntentStore {
         } else {
             input.path_glob.trim().to_string()
         };
+        GlobMatcher::compile_one(&path_glob)?;
 
         self.run_tx_with_event("learning_added", |tx| {
             if let Some(ref fid) = input.source_finding_id {
@@ -485,8 +498,12 @@ fn row_to_finding_comment(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingCo
     })
 }
 
-fn get_review_job_with_conn(conn: &rusqlite::Connection, id: &str) -> Result<ReviewJob> {
-    let cols = select_review_job_cols(conn)?;
+fn get_review_job_with_conn(
+    conn: &rusqlite::Connection,
+    id: &str,
+    check_legacy: bool,
+) -> Result<ReviewJob> {
+    let cols = select_review_job_cols(conn, check_legacy)?;
     let sql = format!("SELECT {cols} FROM review_jobs WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_review_job)
         .optional()?

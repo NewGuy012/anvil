@@ -34,17 +34,7 @@ pub fn route_task(tier: TaskTier, mode: TaskMode) -> ScaleRoute {
             requires_adversarial_review: true,
             allows_mutations,
             verification_scope: "workspace".to_string(),
-            recommended_skills: if allows_mutations {
-                vec![
-                    "worktree-start".to_string(),
-                    "spec-converge".to_string(),
-                    "code-review".to_string(),
-                    "verify-branch".to_string(),
-                    "pr-distill".to_string(),
-                ]
-            } else {
-                vec!["spec-converge".to_string(), "code-review".to_string()]
-            },
+            recommended_skills: standard_skills(allows_mutations),
             review_lenses: vec!["correctness".to_string(), "tests".to_string()],
             rationale: "Standard tier uses a focused plan, worktree isolation, workspace verification, and adversarial findings convergence.".to_string(),
             trust_zone: None,
@@ -59,17 +49,7 @@ pub fn route_task(tier: TaskTier, mode: TaskMode) -> ScaleRoute {
             requires_adversarial_review: true,
             allows_mutations,
             verification_scope: "workspace".to_string(),
-            recommended_skills: if allows_mutations {
-                vec![
-                    "worktree-start".to_string(),
-                    "spec-converge".to_string(),
-                    "code-review".to_string(),
-                    "verify-branch".to_string(),
-                    "pr-distill".to_string(),
-                ]
-            } else {
-                vec!["spec-converge".to_string(), "code-review".to_string()]
-            },
+            recommended_skills: standard_skills(allows_mutations),
             review_lenses: vec![
                 "correctness".to_string(),
                 "security".to_string(),
@@ -79,6 +59,20 @@ pub fn route_task(tier: TaskTier, mode: TaskMode) -> ScaleRoute {
             trust_zone: None,
             auto_merge_allowed: false,
         },
+    }
+}
+
+fn standard_skills(allows_mutations: bool) -> Vec<String> {
+    if allows_mutations {
+        vec![
+            "worktree-start".to_string(),
+            "spec-converge".to_string(),
+            "code-review".to_string(),
+            "verify-branch".to_string(),
+            "pr-distill".to_string(),
+        ]
+    } else {
+        vec!["spec-converge".to_string(), "code-review".to_string()]
     }
 }
 

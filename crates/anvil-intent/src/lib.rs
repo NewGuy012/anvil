@@ -4,6 +4,7 @@ pub mod error;
 pub mod glob;
 pub mod model;
 pub mod policy;
+pub mod process;
 pub mod review_store;
 pub mod router;
 pub mod store;
@@ -20,12 +21,14 @@ pub use model::{
     TaskStatus, TaskTier, UpdateTaskInput, VerifyRunRecord, WalkthroughFile,
 };
 pub use policy::{
-    AgentBackendSpec, BenchmarkSpec, CommentGuardConfig, CustomVerifyStep, FeatureSpec,
-    MAX_POLICY_BYTES, MAX_WORKER_CONFIG_BYTES, MarkdownGuardConfig, RepoPolicy, StructuralRule,
-    TrustZonesConfig, VerifyCommandSpec, VerifyProfile, WorkerConfig, load_repo_policy,
-    load_worker_config, parse_repo_policy_str, read_bounded_file, reject_if_symlink,
+    AgentBackendSpec, BenchmarkSpec, CommentGuardConfig, CompiledMarkdownGuard, CustomVerifyStep,
+    FeatureSpec, MAX_POLICY_BYTES, MAX_WORKER_CONFIG_BYTES, MarkdownGuardConfig, RepoPolicy,
+    StructuralRule, TrustZonesConfig, VerifyCommandSpec, VerifyProfile, WorkerConfig,
+    is_markdown_path, load_repo_policy, load_worker_config, merge_feature_paths,
+    parse_repo_policy_str, read_bounded_bytes, read_bounded_file, reject_if_symlink,
     resolve_feature, validate_repo_policy,
 };
+pub use process::{DEFAULT_MAX_OUTPUT_BYTES, ProcessOutput, ProcessRequest, run_command_bounded};
 pub use router::{route_task, route_task_with_policy, suggest_tier};
 pub use store::{
     IntentStore, clean_opt_text, lexical_clean, safe_rel_path, validate_rel_path_syntax,

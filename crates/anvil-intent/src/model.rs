@@ -1,9 +1,5 @@
-use std::fmt;
-use std::str::FromStr;
-
 use serde::{Deserialize, Serialize};
 
-use crate::error::IntentError;
 use crate::time::Timestamp;
 
 macro_rules! define_str_enum {
@@ -28,26 +24,26 @@ macro_rules! define_str_enum {
         }
 
         impl $name {
-            pub fn as_str(&self) -> &'static str {
+            pub const fn as_str(&self) -> &'static str {
                 match self {
                     $(Self::$variant => $canon),+
                 }
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 f.write_str(self.as_str())
             }
         }
 
-        impl FromStr for $name {
-            type Err = IntentError;
+        impl ::std::str::FromStr for $name {
+            type Err = $crate::error::IntentError;
 
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
+            fn from_str(s: &str) -> ::std::result::Result<Self, Self::Err> {
                 match s.trim().to_ascii_lowercase().as_str() {
                     $($canon $(| $alias)* => Ok(Self::$variant),)+
-                    other => Err(IntentError::InvalidInput(format!(
+                    other => Err($crate::error::IntentError::InvalidInput(format!(
                         "invalid {} '{other}'",
                         $err_label
                     ))),
@@ -56,6 +52,8 @@ macro_rules! define_str_enum {
         }
     };
 }
+
+pub(crate) use define_str_enum;
 
 define_str_enum! {
     /// Task complexity tier used by the Task-Scale Router.
@@ -99,10 +97,6 @@ define_str_enum! {
     err: "attention state"
 }
 
-fn default_auto_merge_allowed() -> bool {
-    false
-}
-
 /// Routing policy produced by the Task-Scale Router.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaleRoute {
@@ -119,7 +113,7 @@ pub struct ScaleRoute {
     pub rationale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_zone: Option<String>,
-    #[serde(default = "default_auto_merge_allowed")]
+    #[serde(default)]
     pub auto_merge_allowed: bool,
 }
 

@@ -71,12 +71,27 @@ fn normalize_rel_path(raw: &str) -> String {
 }
 
 fn expand_braces(pattern: &str) -> Result<Vec<String>> {
-    if pattern.contains('\0') {
+    let mut call_budget = MAX_BRACE_EXPANSIONS * 4;
+    expand_braces_bounded(pattern, &mut call_budget, pattern)
+}
+
+fn expand_braces_bounded(
+    part: &str,
+    call_budget: &mut usize,
+    root_pattern: &str,
+) -> Result<Vec<String>> {
+    if part.contains('\0') {
         return Err(IntentError::InvalidInput(
             "glob pattern contains NUL byte".to_string(),
         ));
     }
-    let chars: Vec<char> = pattern.chars().collect();
+    *call_budget = call_budget.checked_sub(1).ok_or_else(|| {
+        IntentError::InvalidInput(format!(
+            "glob brace expansion exceeds limit ({MAX_BRACE_EXPANSIONS}): '{root_pattern}'"
+        ))
+    })?;
+
+    let chars: Vec<char> = part.chars().collect();
     let mut open = None;
     let mut depth = 0usize;
     let mut i = 0;
@@ -95,7 +110,7 @@ fn expand_braces(pattern: &str) -> Result<Vec<String>> {
             '}' => {
                 if depth == 0 {
                     return Err(IntentError::InvalidInput(format!(
-                        "unmatched '}}' in glob '{pattern}'"
+                        "unmatched '}}' in glob '{part}'"
                     )));
                 }
                 depth -= 1;
@@ -105,16 +120,25 @@ fn expand_braces(pattern: &str) -> Result<Vec<String>> {
                     let prefix: String = chars[..start].iter().collect();
                     let inner: String = chars[start + 1..i].iter().collect();
                     let suffix: String = chars[i + 1..].iter().collect();
+                    let alts = split_top_level_commas(&inner);
+                    if alts.len() > MAX_BRACE_EXPANSIONS {
+                        return Err(IntentError::InvalidInput(format!(
+                            "glob brace expansion exceeds limit ({MAX_BRACE_EXPANSIONS}): '{root_pattern}'"
+                        )));
+                    }
+                    let tails = expand_braces_bounded(&suffix, call_budget, root_pattern)?;
                     let mut out = Vec::new();
-                    for alt in split_top_level_commas(&inner) {
-                        for tail in expand_braces(&suffix)? {
-                            for body in expand_braces(&alt)? {
+                    for alt in alts {
+                        let bodies = expand_braces_bounded(&alt, call_budget, root_pattern)?;
+                        let added = bodies.len().saturating_mul(tails.len());
+                        if out.len().saturating_add(added) > MAX_BRACE_EXPANSIONS {
+                            return Err(IntentError::InvalidInput(format!(
+                                "glob brace expansion exceeds limit ({MAX_BRACE_EXPANSIONS}): '{root_pattern}'"
+                            )));
+                        }
+                        for tail in &tails {
+                            for body in &bodies {
                                 out.push(format!("{prefix}{body}{tail}"));
-                                if out.len() > MAX_BRACE_EXPANSIONS {
-                                    return Err(IntentError::InvalidInput(format!(
-                                        "glob brace expansion exceeds limit ({MAX_BRACE_EXPANSIONS}): '{pattern}'"
-                                    )));
-                                }
                             }
                         }
                     }
@@ -127,10 +151,10 @@ fn expand_braces(pattern: &str) -> Result<Vec<String>> {
     }
     if depth != 0 {
         return Err(IntentError::InvalidInput(format!(
-            "unclosed '{{' in glob '{pattern}'"
+            "unclosed '{{' in glob '{part}'"
         )));
     }
-    Ok(vec![pattern.to_string()])
+    Ok(vec![part.to_string()])
 }
 
 fn split_top_level_commas(inner: &str) -> Vec<String> {

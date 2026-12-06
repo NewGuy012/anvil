@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -8,12 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{IntentError, Result};
+use crate::glob::GlobMatcher;
 use crate::model::{
     AnvilStats, AttentionState, CreateTaskInput, Finding, FindingCategory, FindingConfidence,
     FindingStatus, IntentEvent, ListTasksFilter, OpenFindingInput, RecordVerifyRunInput, Task,
     TaskCard, TaskMode, TaskStats, TaskStatus, UpdateTaskInput, VerifyRunRecord,
 };
-use crate::policy::load_repo_policy;
+use crate::policy::{load_repo_policy, reject_if_symlink};
 use crate::router::{route_task_with_policy, suggest_tier};
 use crate::time::Timestamp;
 
@@ -175,7 +177,10 @@ pub(crate) fn table_has_column(conn: &Connection, table: &str, col: &str) -> Res
     Ok(false)
 }
 
-fn select_finding_cols(conn: &Connection) -> Result<String> {
+fn select_finding_cols(conn: &Connection, check_legacy: bool) -> Result<Cow<'static, str>> {
+    if !check_legacy {
+        return Ok(Cow::Owned(format!("{FINDING_COLS_BASE}, title, guideline_ref")));
+    }
     let title_col = if table_has_column(conn, "findings", "title")? {
         "title"
     } else {
@@ -186,7 +191,9 @@ fn select_finding_cols(conn: &Connection) -> Result<String> {
     } else {
         "NULL"
     };
-    Ok(format!("{FINDING_COLS_BASE}, {title_col}, {guide_col}"))
+    Ok(Cow::Owned(format!(
+        "{FINDING_COLS_BASE}, {title_col}, {guide_col}"
+    )))
 }
 
 /// Local-first system of record backed by `.anvil/state.db` and `.anvil/events.jsonl`.
@@ -194,19 +201,22 @@ fn select_finding_cols(conn: &Connection) -> Result<String> {
 pub struct IntentStore {
     db_path: PathBuf,
     events_path: PathBuf,
-    read_only: bool,
+    pub(crate) read_only: bool,
 }
 
 impl IntentStore {
     /// Opens or initializes `.anvil/state.db` and `.anvil/events.jsonl` under `workspace_root`.
     pub fn open(workspace_root: impl AsRef<Path>) -> Result<Self> {
         let anvil_dir = workspace_root.as_ref().join(".anvil");
+        reject_if_symlink(&anvil_dir, "anvil directory")?;
         fs::create_dir_all(&anvil_dir)?;
         let store = Self {
             db_path: anvil_dir.join("state.db"),
             events_path: anvil_dir.join("events.jsonl"),
             read_only: false,
         };
+        reject_if_symlink(&store.db_path, "state database")?;
+        reject_if_symlink(&store.events_path, "events log")?;
         let mut conn = store.connect()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA_SQL)?;
@@ -251,6 +261,7 @@ impl IntentStore {
     }
 
     pub(crate) fn connect(&self) -> Result<Connection> {
+        reject_if_symlink(&self.db_path, "state database")?;
         if self.read_only {
             let conn = Connection::open_with_flags(
                 &self.db_path,
@@ -383,6 +394,7 @@ impl IntentStore {
                 "task title cannot be empty".to_string(),
             ));
         }
+        GlobMatcher::compile(&input.owned_paths)?;
 
         self.run_tx_with_event("task_created", |tx| {
             let id = match input.id {
@@ -582,6 +594,7 @@ impl IntentStore {
                 task.branch = branch;
             }
             if let Some(owned) = input.owned_paths {
+                GlobMatcher::compile(&owned)?;
                 task.owned_paths = owned;
             }
             Ok(())
@@ -977,7 +990,7 @@ impl IntentStore {
             return Err(IntentError::FindingNotFound(id.to_string()));
         }
         let conn = self.connect()?;
-        get_finding_with_conn(&conn, id)
+        get_finding_with_conn(&conn, id, self.read_only)
     }
 
     /// Lists findings optionally filtered by task ID and open-only status.
@@ -986,7 +999,7 @@ impl IntentStore {
             return Ok(Vec::new());
         }
         let conn = self.connect()?;
-        let cols = select_finding_cols(&conn)?;
+        let cols = select_finding_cols(&conn, self.read_only)?;
         let sql = format!(
             "SELECT {cols} FROM findings
              WHERE (?1 IS NULL OR task_id = ?1)
@@ -1008,7 +1021,7 @@ impl IntentStore {
         hunk_hash: Option<String>,
     ) -> Result<Finding> {
         self.run_tx_with_event("finding_reanchored", |tx| {
-            let mut finding = get_finding_with_conn(tx, id)?;
+            let mut finding = get_finding_with_conn(tx, id, false)?;
             finding.line = line;
             finding.line_end = line_end;
             finding.hunk_hash = hunk_hash;
@@ -1040,7 +1053,7 @@ impl IntentStore {
         }
 
         self.run_tx_with_event("finding_resolved", |tx| {
-            let mut finding = get_finding_with_conn(tx, id)?;
+            let mut finding = get_finding_with_conn(tx, id, false)?;
             let was_open = finding.status == FindingStatus::Open;
             let now = Timestamp::now();
             finding.status = status;
@@ -1261,8 +1274,8 @@ fn get_task_with_conn(conn: &Connection, id: &str) -> Result<Task> {
         .ok_or_else(|| IntentError::TaskNotFound(id.to_string()))
 }
 
-fn get_finding_with_conn(conn: &Connection, id: &str) -> Result<Finding> {
-    let cols = select_finding_cols(conn)?;
+fn get_finding_with_conn(conn: &Connection, id: &str, check_legacy: bool) -> Result<Finding> {
+    let cols = select_finding_cols(conn, check_legacy)?;
     let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_finding)
         .optional()?

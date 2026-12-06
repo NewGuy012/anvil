@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{IntentError, Result};
 use crate::glob::GlobMatcher;
+use crate::model::define_str_enum;
 use crate::store::{validate_rel_path_syntax, validate_task_id};
 
 pub const MAX_POLICY_BYTES: usize = 64_000;
@@ -27,64 +27,85 @@ pub fn reject_if_symlink(path: &Path, label: &str) -> Result<Option<fs::Metadata
     }
 }
 
-/// Reads a bounded non-symlink regular file, returning `Ok(None)` when absent.
-pub fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Option<String>> {
-    let Some(meta) = reject_if_symlink(path, label)? else {
+/// Reads bounded bytes from a non-symlink regular file, returning `Ok(None)` when absent.
+pub fn read_bounded_bytes(path: &Path, max_bytes: usize, label: &str) -> Result<Option<Vec<u8>>> {
+    let Some(lmeta) = reject_if_symlink(path, label)? else {
         return Ok(None);
     };
-    if !meta.is_file() {
+    if !lmeta.is_file() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(path)?;
-    if raw.len() > max_bytes {
+    if lmeta.len() > max_bytes as u64 {
         return Err(IntentError::InvalidInput(format!(
             "{label} '{}' exceeds {max_bytes} byte limit ({} bytes)",
             path.display(),
-            raw.len()
+            lmeta.len()
         )));
     }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(IntentError::InvalidInput(format!(
+            "{label} '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
+            return Err(IntentError::InvalidInput(format!(
+                "{label} '{}' changed concurrently while opening",
+                path.display()
+            )));
+        }
+    }
+    if fmeta.len() > max_bytes as u64 {
+        return Err(IntentError::InvalidInput(format!(
+            "{label} '{}' exceeds {max_bytes} byte limit ({} bytes)",
+            path.display(),
+            fmeta.len()
+        )));
+    }
+    let cap = (fmeta.len() as usize).min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    let take_limit = (max_bytes as u64).saturating_add(1);
+    file.take(take_limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(IntentError::InvalidInput(format!(
+            "{label} '{}' exceeds {max_bytes} byte limit ({} bytes)",
+            path.display(),
+            buf.len()
+        )));
+    }
+    Ok(Some(buf))
+}
+
+/// Reads a bounded non-symlink UTF-8 regular file, returning `Ok(None)` when absent.
+pub fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Option<String>> {
+    let Some(bytes) = read_bounded_bytes(path, max_bytes, label)? else {
+        return Ok(None);
+    };
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        IntentError::InvalidInput(format!("{label} '{}' is not valid UTF-8: {e}", path.display()))
+    })?;
     Ok(Some(raw))
 }
 
-/// Execution profile controlling which declarative custom verification steps trigger.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VerifyProfile {
-    Quick,
-    #[default]
-    Standard,
-    Release,
-}
-
-impl VerifyProfile {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Quick => "quick",
-            Self::Standard => "standard",
-            Self::Release => "release",
-        }
+define_str_enum! {
+    /// Execution profile controlling which declarative custom verification steps trigger.
+    #[derive(Default, Hash)]
+    pub enum VerifyProfile {
+        Quick => ("quick"),
+        #[default]
+        Standard => ("standard"),
+        Release => ("release"),
     }
-}
-
-impl fmt::Display for VerifyProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for VerifyProfile {
-    type Err = IntentError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "quick" => Ok(Self::Quick),
-            "standard" => Ok(Self::Standard),
-            "release" => Ok(Self::Release),
-            other => Err(IntentError::InvalidInput(format!(
-                "invalid verify profile '{other}' (expected: quick, standard, release)"
-            ))),
-        }
-    }
+    err: "verify profile"
 }
 
 fn default_standard_profiles() -> Vec<VerifyProfile> {
@@ -98,6 +119,51 @@ pub struct MarkdownGuardConfig {
     pub enabled: bool,
     pub allow_new_globs: Vec<String>,
     pub governance_paths: Vec<String>,
+}
+
+/// Returns true when a repo-relative path points to a Markdown document.
+pub fn is_markdown_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+/// Precompiled matcher checking whether newly added Markdown files violate `markdown_guard`.
+#[derive(Debug, Clone)]
+pub struct CompiledMarkdownGuard {
+    enabled: bool,
+    allow_new: GlobMatcher,
+    exact_leases: GlobMatcher,
+}
+
+impl CompiledMarkdownGuard {
+    pub fn compile(cfg: &MarkdownGuardConfig, owned_paths: &[String]) -> Result<Self> {
+        if !cfg.enabled {
+            return Ok(Self {
+                enabled: false,
+                allow_new: GlobMatcher::empty(),
+                exact_leases: GlobMatcher::empty(),
+            });
+        }
+        let allow_new = GlobMatcher::compile(&cfg.allow_new_globs)?;
+        let literal_leases: Vec<String> = owned_paths
+            .iter()
+            .filter(|p| !p.contains(['*', '?', '[', '{']))
+            .cloned()
+            .collect();
+        let exact_leases = GlobMatcher::compile(&literal_leases)?;
+        Ok(Self {
+            enabled: true,
+            allow_new,
+            exact_leases,
+        })
+    }
+
+    pub fn is_unsolicited(&self, path: &str) -> bool {
+        self.enabled
+            && is_markdown_path(path)
+            && !self.allow_new.is_match(path)
+            && !self.exact_leases.is_match(path)
+    }
 }
 
 /// Policy blocking lint/type suppressions, skipped tests, and opt-in inline comment slop.
@@ -278,10 +344,29 @@ fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
     let cfg = serde_json::from_str::<WorkerConfig>(&raw).map_err(|e| {
         IntentError::InvalidInput(format!("invalid worker config '{}': {e}", path.display()))
     })?;
-    for (name, spec) in &cfg.verify_commands {
-        if spec.command.is_empty() || spec.command[0].trim().is_empty() {
+    for (idx, spec) in cfg.panel_agents.iter().enumerate() {
+        if spec.name.trim().is_empty()
+            || spec.command.trim().is_empty()
+            || spec.name.contains('\0')
+            || spec.command.contains('\0')
+            || spec.args.iter().any(|a| a.contains('\0'))
+            || spec.model.as_deref().is_some_and(|m| m.contains('\0'))
+            || spec.timeout_secs == Some(0)
+        {
             return Err(IntentError::InvalidInput(format!(
-                "verify_commands['{name}'] in '{}' must specify a non-empty command argv",
+                "panel_agents[{idx}] in '{}' must have non-empty name/command without NUL bytes and non-zero timeout_secs",
+                path.display()
+            )));
+        }
+    }
+    for (name, spec) in &cfg.verify_commands {
+        if spec.command.is_empty()
+            || spec.command[0].trim().is_empty()
+            || spec.command.iter().any(|a| a.contains('\0'))
+            || spec.timeout_secs == Some(0)
+        {
+            return Err(IntentError::InvalidInput(format!(
+                "verify_commands['{name}'] in '{}' must specify a non-empty command argv without NUL bytes and non-zero timeout_secs",
                 path.display()
             )));
         }
@@ -497,4 +582,21 @@ pub fn resolve_feature(workspace_root: &Path, name: &str) -> Result<FeatureSpec>
             ))
         }
     })
+}
+
+/// Merges a named `anvil.json` feature's `paths` into `owned_paths` without duplicates.
+pub fn merge_feature_paths(
+    workspace_root: &Path,
+    feature: Option<&str>,
+    mut owned_paths: Vec<String>,
+) -> Result<Vec<String>> {
+    if let Some(feat_name) = feature {
+        let feat = resolve_feature(workspace_root, feat_name)?;
+        for path in feat.paths {
+            if !owned_paths.contains(&path) {
+                owned_paths.push(path);
+            }
+        }
+    }
+    Ok(owned_paths)
 }

@@ -98,7 +98,7 @@ Launch `anvil` (or `anvil ui` / `anvil tui`) in a terminal split alongside your 
 
 ### Mechanical Guardrails (Enforced Beyond Prompts)
 
-- **Destructive-Git block & override (`anvil git-guard` / `anvil git-override`):** Blocks `reset`, `stash`, `clean`, `commit --amend`, force/delete `push`, and `-c`/`--config-env`/`--exec-path` overrides unless an operator mints a short-lived `0600` token in `.anvil/override_token.json` (`o` in `anvil ui`, or `anvil git-override --ttl-secs 120`) and exports `ANVIL_GIT_OVERRIDE_TOKEN`.
+- **Destructive-Git block & override (`anvil git-guard` / `anvil git-override`):** Blocks `reset`, `stash`, `clean`, `commit --amend`, force/delete `push`, `-c`/`--config-env`/`--exec-path` overrides, and destructive or flag-bearing Git aliases (recursively resolved while sanitizing `GIT_*` config/dir/SSH/editor env vars) unless an operator mints a short-lived `0600` token in `.anvil/override_token.json` (`o` in `anvil ui`, or `anvil git-override --ttl-secs 120`) and exports `ANVIL_GIT_OVERRIDE_TOKEN`.
 - **Non-destructive Git hooks (`anvil init` / `anvil hooks install`):**
   - `pre-commit`: installed automatically by `anvil init` in Git repos (`--no-hooks` skips); runs `worktree audit` inside `.anvil/worktrees/<task_id>` to catch `owned_paths` violations and enforce `anvil.json` `markdown_guard` / `governance_paths` before committing.
   - `post-commit`: logs commits into `.anvil/events.jsonl`.

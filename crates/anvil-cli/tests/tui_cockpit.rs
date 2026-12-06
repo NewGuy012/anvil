@@ -445,3 +445,137 @@ fn tui_uninitialized_repo_prompts_and_initializes_on_uppercase_i() {
     assert!(!after.contains("REPO NOT INITIALIZED"), "{after}");
     assert!(after.contains("NO TASK SELECTED"), "{after}");
 }
+
+#[test]
+fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    run_git(root, &["init"]);
+    run_git(root, &["config", "user.name", "Anvil Test"]);
+    run_git(root, &["config", "user.email", "anvil@example.com"]);
+    fs::write(root.join(".gitignore"), ".anvil/\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn parse_it(raw: &str) -> u16 {\n    raw.parse().unwrap()\n}\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "init"]);
+
+    let store = IntentStore::open(root).unwrap();
+    store
+        .create_task(CreateTaskInput {
+            id: Some("TASK-OLD".to_string()),
+            title: "Earlier task".to_string(),
+            tier: Some(TaskTier::Quick),
+            mode: Some(TaskMode::Implement),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .create_task(CreateTaskInput {
+            id: Some("TASK-NEW".to_string()),
+            title: "Active parser task".to_string(),
+            tier: Some(TaskTier::Standard),
+            mode: Some(TaskMode::Implement),
+            ..Default::default()
+        })
+        .unwrap();
+
+    store
+        .open_finding(OpenFindingInput {
+            task_id: Some("TASK-OLD".to_string()),
+            severity: FindingSeverity::Low,
+            title: Some("Older low finding".to_string()),
+            guideline_ref: Some("REVIEW.md: Concise comments".to_string()),
+            file: "src/lib.rs".to_string(),
+            line: Some(1),
+            mechanism: "Minor naming detail on older task.".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let long_mech = format!(
+        "Paragraph start describing unwrap crash risk across parser boundaries. {}\nTRAILING_MECHANISM_MARKER",
+        "detail ".repeat(45)
+    );
+    let ingest = anvil_review::ingest_review_output(
+        root,
+        anvil_review::IngestReviewInput {
+            task_id: Some("TASK-NEW".to_string()),
+            panel_outputs: vec![
+                serde_json::json!({
+                    "verdict": "fail",
+                    "effort_score": 2,
+                    "risk_level": "high",
+                    "summary_md": "Parser unwrap needs error handling.",
+                    "guideline_checks": [
+                        {"guideline": "REVIEW.md: Robustness & security", "status": "fail", "note": "unwrap() panics on bad input"},
+                        {"guideline": "REVIEW.md: Lean supply chain", "status": "pass", "note": "No new deps"}
+                    ],
+                    "findings": [{
+                        "severity": "critical",
+                        "category": "error_handling",
+                        "confidence": "high",
+                        "title": "Unwrap panics on non-numeric port",
+                        "guideline_ref": "REVIEW.md: Robustness & security",
+                        "file": "src/lib.rs",
+                        "line_start": 2,
+                        "line_end": 2,
+                        "mechanism": long_mech,
+                        "suggested_patch": "    raw.parse().unwrap_or(0)"
+                    }]
+                })
+                .to_string(),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ingest.opened_findings.len(), 1);
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    // Selected task 0 is TASK-NEW (newest-first).
+    assert_eq!(
+        app.selected_task_ref().map(|t| t.id.as_str()),
+        Some("TASK-NEW")
+    );
+    assert_eq!(app.open_findings_count(), 2);
+
+    let backend = TestBackend::new(130, 42);
+    let mut terminal = Terminal::new(backend).unwrap();
+    handle_key_event(&mut app, key(KeyCode::Char('4')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let txt = buffer_text(&terminal);
+
+    // Decision card shows concise headline & guideline; detail pane renders full mechanism + inline -/+ diff.
+    assert!(txt.contains("Unwrap panics on non-numeric port"), "{txt}");
+    assert!(txt.contains("REVIEW.md: Robustness & security"), "{txt}");
+    assert!(txt.contains("Finding & Guideline"), "{txt}");
+    assert!(txt.contains("TRAILING_MECHANISM_MARKER"), "{txt}");
+    assert!(txt.contains("-     raw.parse().unwrap()"), "{txt}");
+    assert!(txt.contains("+     raw.parse().unwrap_or(0)"), "{txt}");
+    assert!(txt.contains("Older low finding"), "{txt}");
+
+    // Toggle task scope (`t`) hides TASK-OLD's finding in Tab 4 while keeping global badge count accurate.
+    handle_key_event(&mut app, key(KeyCode::Char('t')));
+    assert!(app.findings_task_only);
+    assert_eq!(app.findings.len(), 1);
+    assert_eq!(app.open_findings_count(), 2);
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let scoped_txt = buffer_text(&terminal);
+    assert!(
+        scoped_txt.contains("Findings (all · TASK-NEW)"),
+        "{scoped_txt}"
+    );
+    assert!(!scoped_txt.contains("Older low finding"), "{scoped_txt}");
+
+    // Walkthrough view (`L`) renders Guideline Compliance checklist.
+    handle_key_event(&mut app, key(KeyCode::Char('L')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let wt_txt = buffer_text(&terminal);
+    assert!(wt_txt.contains("Guideline Compliance"), "{wt_txt}");
+    assert!(wt_txt.contains("✕ FAIL"), "{wt_txt}");
+    assert!(wt_txt.contains("✓ PASS"), "{wt_txt}");
+}

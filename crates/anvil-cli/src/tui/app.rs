@@ -15,7 +15,7 @@ use anvil_intent::{
 use anvil_review::{
     DoctorReport, InitOptions, PrBundle, apply_finding_patch, compact_findings, doctor_check,
     finding_comment, finding_resolve, init_workspace_with_options, pr_bundle,
-    promote_wontfix_to_learning, task_close,
+    promote_wontfix_to_learning, sort_findings_actionable, task_close,
 };
 use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
 use anyhow::Result;
@@ -140,9 +140,11 @@ pub struct App {
     pub selected_task: usize,
     pub worktrees: Vec<WorktreeRow>,
     pub selected_worktree: usize,
+    pub all_findings: Vec<Finding>,
     pub findings: Vec<Finding>,
     pub selected_finding: usize,
     pub findings_open_only: bool,
+    pub findings_task_only: bool,
     pub findings_walkthrough_view: bool,
     pub selected_finding_comments: Vec<FindingComment>,
     pub selected_finding_snippet: Option<LineSnippet>,
@@ -182,9 +184,11 @@ impl App {
             selected_task: 0,
             worktrees: Vec::new(),
             selected_worktree: 0,
+            all_findings: Vec::new(),
             findings: Vec::new(),
             selected_finding: 0,
             findings_open_only: false,
+            findings_task_only: false,
             findings_walkthrough_view: false,
             selected_finding_comments: Vec::new(),
             selected_finding_snippet: None,
@@ -224,17 +228,22 @@ impl App {
     }
 
     pub fn open_findings_count(&self) -> usize {
-        self.findings
+        self.all_findings
             .iter()
             .filter(|f| f.status == FindingStatus::Open)
             .count()
     }
 
     pub fn open_findings_for_task(&self, task_id: &str) -> usize {
-        self.findings
+        self.all_findings
             .iter()
             .filter(|f| f.status == FindingStatus::Open && f.task_id.as_deref() == Some(task_id))
             .count()
+    }
+
+    pub fn selected_finding_review_job(&self) -> Option<&ReviewJob> {
+        let jid = self.selected_finding_ref()?.review_job_id.as_deref()?;
+        self.review_jobs.iter().find(|j| j.id == jid)
     }
 
     /// Reloads all state including Doctor and PR preview.
@@ -280,12 +289,9 @@ impl App {
             self.selected_worktree = self.worktrees.len().saturating_sub(1);
         }
 
-        self.findings = store
-            .list_findings(None, self.findings_open_only)
-            .unwrap_or_default();
-        if self.selected_finding >= self.findings.len() {
-            self.selected_finding = self.findings.len().saturating_sub(1);
-        }
+        self.all_findings = store.list_findings(None, false).unwrap_or_default();
+        sort_findings_actionable(&mut self.all_findings);
+        self.apply_findings_filters();
         self.review_jobs = store.list_review_jobs(None, None).unwrap_or_default();
         self.refresh_selected_finding_context(&store);
 
@@ -380,8 +386,32 @@ impl App {
     fn refresh_selected_task_context(&mut self) {
         let tid = self.selected_task_ref().map(|t| t.id.clone());
         self.verify_report = verify_status(&self.workspace_root, tid.as_deref()).ok();
+        if self.findings_task_only {
+            self.apply_findings_filters();
+            if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
+                self.refresh_selected_finding_context(&store);
+            }
+        }
         if self.tab == Tab::DoctorPr {
             self.pr_preview = pr_bundle(&self.workspace_root, tid.as_deref(), None).ok();
+        }
+    }
+
+    fn apply_findings_filters(&mut self) {
+        let active_tid = self.selected_task_ref().map(|t| t.id.as_str());
+        self.findings = self
+            .all_findings
+            .iter()
+            .filter(|f| !self.findings_open_only || f.status == FindingStatus::Open)
+            .filter(|f| {
+                !self.findings_task_only
+                    || active_tid.is_none()
+                    || f.task_id.as_deref() == active_tid
+            })
+            .cloned()
+            .collect();
+        if self.selected_finding >= self.findings.len() {
+            self.selected_finding = self.findings.len().saturating_sub(1);
         }
     }
 
@@ -563,11 +593,27 @@ impl App {
 
     pub fn toggle_findings_filter(&mut self) {
         self.findings_open_only = !self.findings_open_only;
-        let _ = self.refresh();
+        self.apply_findings_filters();
+        if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
+            self.refresh_selected_finding_context(&store);
+        }
         self.set_info(if self.findings_open_only {
             "Findings filter: open only"
         } else {
             "Findings filter: all findings"
+        });
+    }
+
+    pub fn toggle_findings_task_scope(&mut self) {
+        self.findings_task_only = !self.findings_task_only;
+        self.apply_findings_filters();
+        if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
+            self.refresh_selected_finding_context(&store);
+        }
+        self.set_info(match (self.findings_task_only, self.selected_task_ref()) {
+            (true, Some(t)) => format!("Findings scope: task `{}`", t.id),
+            (true, None) => "Findings scope: active task (none selected)".to_string(),
+            (false, _) => "Findings scope: all tasks".to_string(),
         });
     }
 

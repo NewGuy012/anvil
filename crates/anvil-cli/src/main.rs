@@ -17,11 +17,13 @@ use anvil_intent::{
 };
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
-    DoctorOptions, DoctorReport, IngestReviewInput, InitOptions, ReviewPackOptions,
+    DoctorOptions, DoctorReport, FindingFilter, IngestReviewInput, InitOptions, ReviewPackOptions,
     apply_finding_patch, build_review_packet, compact_findings, doctor_check_with_options,
-    enqueue_commit_review, finding_comment, finding_comment_list, finding_list, finding_open,
-    finding_resolve, generate_insights, ingest_review_output, init_workspace_with_options,
-    load_worker_config, pr_bundle_with_walkthrough, refine_task, run_review_job, task_close,
+    enqueue_commit_review, filter_and_sort_findings, finding_comment, finding_comment_list,
+    finding_list, finding_open, finding_resolve, format_finding_detail_text, format_findings_text,
+    format_review_job_text, format_review_jobs_text, generate_insights, ingest_review_output,
+    init_workspace_with_options, load_finding_detail, load_worker_config,
+    pr_bundle_with_walkthrough, refine_task, run_review_job, task_close,
 };
 use anvil_verify::{VerifyOptions, verify_run, verify_status};
 use anyhow::{Context, Result};
@@ -345,6 +347,10 @@ enum FindingCmd {
         #[arg(long)]
         severity: FindingSeverity,
         #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        guideline: Option<String>,
+        #[arg(long)]
         file: String,
         #[arg(long)]
         line: Option<u32>,
@@ -368,6 +374,19 @@ enum FindingCmd {
         task: Option<String>,
         #[arg(long)]
         open_only: bool,
+        #[arg(long)]
+        status: Option<FindingStatus>,
+        #[arg(long)]
+        severity: Option<FindingSeverity>,
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
     },
     Resolve {
         id: String,
@@ -460,9 +479,13 @@ enum ReviewCmd {
         task: Option<String>,
         #[arg(long)]
         status: Option<ReviewJobStatus>,
+        #[arg(long)]
+        json: bool,
     },
     Show {
         id: String,
+        #[arg(long)]
+        json: bool,
     },
     Insights {
         #[arg(long, default_value_t = 1)]
@@ -811,6 +834,8 @@ fn run() -> Result<ExitCode> {
             FindingCmd::Open {
                 task,
                 severity,
+                title,
+                guideline,
                 file,
                 line,
                 line_end,
@@ -826,6 +851,8 @@ fn run() -> Result<ExitCode> {
                     OpenFindingInput {
                         task_id: task,
                         severity,
+                        title,
+                        guideline_ref: guideline,
                         file,
                         line,
                         line_end,
@@ -840,8 +867,46 @@ fn run() -> Result<ExitCode> {
                 )?;
                 print_json(&finding)?;
             }
-            FindingCmd::List { task, open_only } => {
-                print_json(&finding_list(ws, task.as_deref(), open_only)?)?;
+            FindingCmd::List {
+                task,
+                open_only,
+                status,
+                severity,
+                job,
+                json,
+            } => {
+                let findings = filter_and_sort_findings(
+                    finding_list(ws, task.as_deref(), open_only)?,
+                    &FindingFilter {
+                        status,
+                        min_severity: severity,
+                        review_job_id: job,
+                    },
+                );
+                if json {
+                    print_json(&findings)?;
+                } else {
+                    print!("{}", format_findings_text(&findings));
+                }
+            }
+            FindingCmd::Show { id, json } => {
+                let detail = load_finding_detail(ws, &id)?;
+                if json {
+                    #[derive(serde::Serialize)]
+                    struct JsonDetail<'a> {
+                        #[serde(flatten)]
+                        finding: &'a anvil_intent::Finding,
+                        comments: &'a [anvil_intent::FindingComment],
+                        review_summary: Option<&'a str>,
+                    }
+                    print_json(&JsonDetail {
+                        finding: &detail.finding,
+                        comments: &detail.comments,
+                        review_summary: detail.review_summary.as_deref(),
+                    })?;
+                } else {
+                    print!("{}", format_finding_detail_text(&detail));
+                }
             }
             FindingCmd::Resolve {
                 id,
@@ -974,14 +1039,30 @@ fn run() -> Result<ExitCode> {
                 )?;
                 print_json(&res)?;
             }
-            ReviewCmd::Status { task, status } => {
+            ReviewCmd::Status { task, status, json } => {
                 let jobs =
                     IntentStore::open_readonly(ws)?.list_review_jobs(task.as_deref(), status)?;
-                print_json(&jobs)?;
+                if json {
+                    print_json(&jobs)?;
+                } else {
+                    print!("{}", format_review_jobs_text(&jobs));
+                }
             }
-            ReviewCmd::Show { id } => {
-                let job = IntentStore::open_readonly(ws)?.get_review_job(&id)?;
-                print_json(&job)?;
+            ReviewCmd::Show { id, json } => {
+                let store = IntentStore::open_readonly(ws)?;
+                let job = store.get_review_job(&id)?;
+                if json {
+                    print_json(&job)?;
+                } else {
+                    let linked = filter_and_sort_findings(
+                        store.list_findings(job.task_id.as_deref(), false)?,
+                        &FindingFilter {
+                            review_job_id: Some(job.id.clone()),
+                            ..Default::default()
+                        },
+                    );
+                    print!("{}", format_review_job_text(&job, &linked));
+                }
             }
             ReviewCmd::Insights {
                 min_occurrences,

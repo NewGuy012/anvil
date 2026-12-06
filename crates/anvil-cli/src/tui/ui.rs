@@ -1,7 +1,8 @@
 use anvil_intent::{
-    AttentionState, FindingSeverity, FindingStatus, ReviewVerdict, Task, TaskMode, TaskStatus,
-    TaskTier,
+    AttentionState, FindingSeverity, FindingStatus, GuidelineCheckStatus, ReviewVerdict, Task,
+    TaskMode, TaskStatus, TaskTier,
 };
+use anvil_review::{DiffLine, build_patch_diff_lines, format_finding_location};
 use anvil_verify::StampStatus;
 use ratatui::{
     Frame,
@@ -1385,6 +1386,13 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
     } else {
         "all"
     };
+    let scope_label = if app.findings_task_only {
+        app.selected_task_ref()
+            .map(|t| t.id.as_str())
+            .unwrap_or("task")
+    } else {
+        "all tasks"
+    };
     let items: Vec<ListItem<'_>> = if app.findings.is_empty() {
         vec![ListItem::new(vec![
             Line::from(Span::styled(
@@ -1392,7 +1400,7 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(OK_FG),
             )),
             Line::from(Span::styled(
-                "Press `f` to toggle filter or `L` for walkthrough.",
+                "Press `f` (open/all), `t` (task scope), or `L` (walkthrough).",
                 Style::default().fg(TEXT_MUTED),
             )),
         ])]
@@ -1410,12 +1418,18 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     FindingStatus::Resolved => ("RESOLVED", OK_FG),
                     FindingStatus::WontFix => ("SKIPPED", TEXT_MUTED),
                 };
-                let loc = format_finding_loc(f.file.as_str(), f.line, f.line_end);
+                let loc = format_finding_location(f.file.as_str(), f.line, f.line_end);
                 let mut line2 = vec![
                     Span::styled(format!("  {} · ", f.id), Style::default().fg(TEXT_MUTED)),
                     Span::styled(st_label, Style::default().fg(st_color)),
                     Span::styled(format!(" · {loc}"), Style::default().fg(TEXT_MUTED)),
                 ];
+                if let Some(ref guide) = f.guideline_ref {
+                    line2.push(Span::styled(
+                        format!(" · {guide}"),
+                        Style::default().fg(INFO_FG),
+                    ));
+                }
                 if f.suggested_patch.is_some() {
                     line2.push(Span::styled(" · patch ready", Style::default().fg(OK_FG)));
                 }
@@ -1425,7 +1439,7 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
                             format!("● [{}] ", f.severity.as_str().to_uppercase()),
                             Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(f.mechanism.clone(), Style::default().fg(Color::White)),
+                        Span::styled(f.display_title(), Style::default().fg(Color::White)),
                     ]),
                     Line::from(line2),
                 ])
@@ -1436,7 +1450,7 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_sidebar_list(
         frame,
         layout.sidebar,
-        format!("Findings ({filter_label})"),
+        format!("Findings ({filter_label} · {scope_label})"),
         items,
         (!app.findings.is_empty()).then_some(app.selected_finding),
     );
@@ -1451,7 +1465,11 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 }
             },
         };
-        let loc = format_finding_loc(f.file.as_str(), f.line, f.line_end);
+        let loc = format_finding_location(f.file.as_str(), f.line, f.line_end);
+        let secondary = match f.guideline_ref.as_deref() {
+            Some(guide) => format!("{} · {loc} · {guide}", f.id),
+            None => format!("{} · {loc}", f.id),
+        };
         let mut actions = Vec::new();
         if f.suggested_patch.is_some() {
             actions.push(("a", "Apply patch"));
@@ -1465,8 +1483,8 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
             title: "Review Decision",
             verdict: format!("{} · {}", f.severity.as_str().to_uppercase(), f.status),
             tone,
-            summary: f.mechanism.clone(),
-            secondary: Some(format!("{} · {loc}", f.id)),
+            summary: f.display_title(),
+            secondary: Some(secondary),
             actions,
         }
     } else {
@@ -1476,7 +1494,7 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
             tone: VerdictTone::Ready,
             summary: "Nothing left to review under the current filter.".to_string(),
             secondary: None,
-            actions: vec![("f", "Toggle filter"), ("L", "Walkthrough")],
+            actions: vec![("f", "Open/all"), ("t", "Task scope"), ("L", "Walkthrough")],
         }
     };
     render_decision_card(frame, layout.decision, card);
@@ -1569,6 +1587,31 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
 
     let mut lines = Vec::new();
     if let Some(job) = app.review_jobs.first() {
+        if !job.guideline_checks.is_empty() {
+            lines.push(section_heading("Guideline Compliance"));
+            for gc in &job.guideline_checks {
+                let (badge, color) = match gc.status {
+                    GuidelineCheckStatus::Pass => ("✓ PASS", OK_FG),
+                    GuidelineCheckStatus::Fail => ("✕ FAIL", ERR_FG),
+                    GuidelineCheckStatus::Na => ("– N/A ", TEXT_MUTED),
+                };
+                let mut spans = vec![
+                    Span::styled(
+                        format!("  {badge} "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(gc.guideline.clone(), Style::default().fg(Color::White)),
+                ];
+                if !gc.note.trim().is_empty() {
+                    spans.push(Span::styled(
+                        format!(" — {}", gc.note.trim()),
+                        Style::default().fg(TEXT_SOFT),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::from(""));
+        }
         if let Some(ref diag) = job.mermaid_diagram {
             lines.push(section_heading("Architecture / Flow Diagram"));
             for dline in diag.lines() {
@@ -1623,16 +1666,74 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
     };
 
     let mut lines = Vec::new();
+    lines.push(section_heading("Finding & Guideline"));
+    for mline in f.mechanism.lines() {
+        lines.push(Line::from(Span::styled(
+            format!("  {mline}"),
+            Style::default().fg(Color::White),
+        )));
+    }
+    if f.mechanism.lines().count() == 0 {
+        lines.push(Line::from(""));
+    }
+    if let Some(ref guide) = f.guideline_ref {
+        lines.push(kv_line(
+            "Guideline",
+            guide.clone(),
+            Style::default().fg(INFO_FG),
+        ));
+    }
+    lines.push(kv_line(
+        "Category",
+        format!("{} ({} confidence)", f.category, f.confidence),
+        Style::default().fg(TEXT_SOFT),
+    ));
+    if let Some(ref tid) = f.task_id {
+        lines.push(kv_line("Task", tid.clone(), Style::default().fg(TEXT_SOFT)));
+    }
+    if let Some(ref jid) = f.review_job_id {
+        let rev_txt = app
+            .selected_finding_review_job()
+            .and_then(|j| j.summary_md.as_deref())
+            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+            .map(|sum| format!("{jid} — {}", sum.trim()))
+            .unwrap_or_else(|| jid.clone());
+        lines.push(kv_line("Review", rev_txt, Style::default().fg(TEXT_SOFT)));
+    }
+    if let Some(ref cmd) = f.repro_cmd {
+        lines.push(kv_line(
+            "Repro",
+            cmd.clone(),
+            Style::default().fg(TEXT_SOFT),
+        ));
+    }
+    lines.push(Line::from(""));
+
     if let Some(ref patch) = f.suggested_patch {
         lines.push(Line::from(Span::styled(
             "Suggested Fix (press a to apply)",
             Style::default().fg(OK_FG).add_modifier(Modifier::BOLD),
         )));
-        for pline in patch.lines() {
-            lines.push(Line::from(Span::styled(
-                format!("+ {pline}"),
-                Style::default().fg(OK_FG),
-            )));
+        for dline in build_patch_diff_lines(
+            app.selected_finding_snippet.as_ref(),
+            f.line,
+            f.line_end,
+            patch,
+        ) {
+            match dline {
+                DiffLine::Removed { text, .. } => {
+                    lines.push(Line::from(Span::styled(
+                        format!("- {text}"),
+                        Style::default().fg(ERR_FG),
+                    )));
+                }
+                DiffLine::Added { text } => {
+                    lines.push(Line::from(Span::styled(
+                        format!("+ {text}"),
+                        Style::default().fg(OK_FG),
+                    )));
+                }
+            }
         }
         lines.push(Line::from(""));
     }
@@ -1662,23 +1763,11 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
     }
 
     lines.push(Line::from(""));
-    lines.push(section_heading("Metadata & Discussion"));
-    lines.push(kv_line(
-        "Category",
-        format!("{} ({} confidence)", f.category, f.confidence),
-        Style::default().fg(TEXT_SOFT),
-    ));
+    lines.push(section_heading("Discussion & Resolution"));
     if let Some(ref model) = f.reviewer_model {
         lines.push(kv_line(
             "Reviewer",
             model.clone(),
-            Style::default().fg(TEXT_SOFT),
-        ));
-    }
-    if let Some(ref cmd) = f.repro_cmd {
-        lines.push(kv_line(
-            "Repro",
-            cmd.clone(),
             Style::default().fg(TEXT_SOFT),
         ));
     }
@@ -1707,14 +1796,6 @@ fn build_finding_detail_lines(app: &App) -> Vec<Line<'static>> {
     }
 
     lines
-}
-
-fn format_finding_loc(file: &str, line: Option<u32>, line_end: Option<u32>) -> String {
-    match (line, line_end) {
-        (Some(s), Some(e)) if e > s => format!("{file}:{s}-{e}"),
-        (Some(s), _) => format!("{file}:{s}"),
-        _ => file.to_string(),
-    }
 }
 
 fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -1952,8 +2033,8 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("j/k", "Select"),
             ("a", "Patch"),
             ("x", "Resolve"),
-            ("W", "Skip"),
             ("c", "Comment"),
+            ("t", "Task"),
             ("L", "Walkthrough"),
         ],
         Tab::DoctorPr => &[
@@ -2001,7 +2082,7 @@ fn render_help_modal(frame: &mut Frame<'_>) {
         )),
         Line::from("  a / x / W        Apply suggested patch / Resolve / Mark won't-fix"),
         Line::from("  c / l / C        Comment / Save learning rule / Compact stale findings"),
-        Line::from("  f / L            Toggle open-only filter / Toggle walkthrough view"),
+        Line::from("  f / t / L        Open filter / Task scope / Walkthrough view"),
         Line::from(""),
         Line::from("  Esc / ? / q      Close modal / Quit"),
     ];

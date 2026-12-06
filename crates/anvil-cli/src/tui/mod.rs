@@ -185,6 +185,7 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
         KeyCode::Char('X') => app.prompt_close_selected_worktree(),
         KeyCode::Char('v') => app.trigger_verify_async(),
         KeyCode::Char('f') => app.toggle_findings_filter(),
+        KeyCode::Char('t') => app.toggle_findings_task_scope(),
         KeyCode::Char('L') => app.toggle_findings_walkthrough_view(),
         KeyCode::Char('a') => app.apply_selected_finding_patch(),
         KeyCode::Char('c') => app.open_comment_modal(),

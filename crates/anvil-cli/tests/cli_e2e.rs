@@ -653,3 +653,237 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
     assert_eq!(created_json["scale_route"]["trust_zone"], "critical");
     assert_eq!(created_json["scale_route"]["auto_merge_allowed"], false);
 }
+
+#[test]
+fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in() {
+    let repo = init_git_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn port() -> u16 {\n    \"8080\".parse().unwrap()\n}\n",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", "src/lib.rs"])
+        .current_dir(root)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "add port"])
+        .current_dir(root)
+        .status()
+        .unwrap();
+
+    Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "intent",
+            "create",
+            "--id",
+            "HF-1",
+            "--title",
+            "Harden port parsing",
+            "--tier",
+            "standard",
+        ])
+        .status()
+        .unwrap();
+
+    let open_low = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "finding",
+            "open",
+            "--task",
+            "HF-1",
+            "--severity",
+            "low",
+            "--title",
+            "Minor naming nit",
+            "--guideline",
+            "REVIEW.md: Concise comments",
+            "--file",
+            "src/lib.rs",
+            "--line",
+            "1",
+            "--mechanism",
+            "Function name could be clearer.",
+        ])
+        .output()
+        .unwrap();
+    assert!(open_low.status.success());
+
+    let rev_json = serde_json::json!({
+        "verdict": "fail",
+        "effort_score": 2,
+        "risk_level": "high",
+        "summary_md": "Unwrap risks panic on malformed port.",
+        "guideline_checks": [
+            {"guideline": "REVIEW.md: Robustness & security", "status": "fail", "note": "unwrap() panics"},
+            {"guideline": "REVIEW.md: Keep tests minimal", "status": "pass", "note": "No bloat"}
+        ],
+        "findings": [{
+            "severity": "critical",
+            "category": "error_handling",
+            "confidence": "high",
+            "title": "Unwrap panics on malformed input",
+            "guideline_ref": "REVIEW.md: Robustness & security",
+            "file": "src/lib.rs",
+            "line_start": 2,
+            "line_end": 2,
+            "mechanism": "Calling parse().unwrap() aborts the process on bad input instead of propagating a typed error.",
+            "suggested_patch": "    \"8080\".parse().unwrap_or(8080)"
+        }]
+    })
+    .to_string();
+
+    let mut ing = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "review",
+            "ingest",
+            "--task",
+            "HF-1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ing.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(rev_json.as_bytes())
+        .unwrap();
+    let ing_out = ing.wait_with_output().unwrap();
+    assert!(ing_out.status.success());
+    let ing_val: Value = serde_json::from_slice(&ing_out.stdout).unwrap();
+    let rev_id = ing_val["job"]["id"].as_str().unwrap().to_string();
+    let crit_id = ing_val["opened_findings"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Default `anvil finding list` prints human-readable report sorted by severity.
+    let list_text_out = Command::new(anvil_bin())
+        .args(["--workspace", root.to_str().unwrap(), "finding", "list"])
+        .output()
+        .unwrap();
+    assert!(list_text_out.status.success());
+    let list_txt = String::from_utf8_lossy(&list_text_out.stdout);
+    assert!(list_txt.contains("OPEN (2)"), "{list_txt}");
+    assert!(
+        list_txt.contains("Unwrap panics on malformed input"),
+        "{list_txt}"
+    );
+    assert!(
+        list_txt.contains("Guideline: REVIEW.md: Robustness & security"),
+        "{list_txt}"
+    );
+    let crit_pos = list_txt.find("Unwrap panics on malformed input").unwrap();
+    let low_pos = list_txt.find("Minor naming nit").unwrap();
+    assert!(crit_pos < low_pos, "critical should render before low");
+
+    // `--json` + `--severity` filter returns JSON array.
+    let list_json_out = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "finding",
+            "list",
+            "--severity",
+            "high",
+            "--status",
+            "open",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(list_json_out.status.success());
+    let filtered: Vec<Value> = serde_json::from_slice(&list_json_out.stdout).unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["id"], crit_id);
+
+    // `anvil finding show <ID>` displays full context, -/+ patch diff, and guideline.
+    let show_out = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "finding",
+            "show",
+            &crit_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let show_txt = String::from_utf8_lossy(&show_out.stdout);
+    assert!(
+        show_txt.contains("-   2 │     \"8080\".parse().unwrap()"),
+        "{show_txt}"
+    );
+    assert!(
+        show_txt.contains("+     │     \"8080\".parse().unwrap_or(8080)"),
+        "{show_txt}"
+    );
+    assert!(
+        show_txt.contains("Guideline: REVIEW.md: Robustness & security"),
+        "{show_txt}"
+    );
+
+    // `anvil review status` and `anvil review show` default to human-readable output + `--json` opt-in.
+    let rev_status = Command::new(anvil_bin())
+        .args(["--workspace", root.to_str().unwrap(), "review", "status"])
+        .output()
+        .unwrap();
+    assert!(rev_status.status.success());
+    let rev_status_txt = String::from_utf8_lossy(&rev_status.stdout);
+    assert!(
+        rev_status_txt.contains("guidelines=1 pass/1 fail"),
+        "{rev_status_txt}"
+    );
+
+    let rev_show = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "review",
+            "show",
+            &rev_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(rev_show.status.success());
+    let rev_show_txt = String::from_utf8_lossy(&rev_show.stdout);
+    assert!(
+        rev_show_txt.contains("Guideline Compliance:"),
+        "{rev_show_txt}"
+    );
+    assert!(
+        rev_show_txt.contains("[FAIL] REVIEW.md: Robustness & security"),
+        "{rev_show_txt}"
+    );
+    assert!(
+        rev_show_txt.contains("[PASS] REVIEW.md: Keep tests minimal"),
+        "{rev_show_txt}"
+    );
+
+    let rev_show_json = Command::new(anvil_bin())
+        .args([
+            "--workspace",
+            root.to_str().unwrap(),
+            "review",
+            "show",
+            &rev_id,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rev_show_json.status.success());
+    let parsed_job: Value = serde_json::from_slice(&rev_show_json.stdout).unwrap();
+    assert_eq!(parsed_job["id"], rev_id);
+    assert_eq!(parsed_job["guideline_checks"].as_array().unwrap().len(), 2);
+}

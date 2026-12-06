@@ -786,15 +786,8 @@ fn verify_catches_python_and_typescript_zero_assertion_tests() {
         }"#,
     )
     .unwrap();
-    let script_viols = anvil_verify::lint_policy_in_diff(
-        py_root,
-        py_root,
-        &lint_pol,
-        None,
-        None,
-        false,
-    )
-    .unwrap();
+    let script_viols =
+        anvil_verify::lint_policy_in_diff(py_root, py_root, &lint_pol, None, None, false).unwrap();
     assert!(
         script_viols
             .iter()

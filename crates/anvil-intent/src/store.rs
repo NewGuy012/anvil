@@ -179,7 +179,9 @@ pub(crate) fn table_has_column(conn: &Connection, table: &str, col: &str) -> Res
 
 fn select_finding_cols(conn: &Connection, check_legacy: bool) -> Result<Cow<'static, str>> {
     if !check_legacy {
-        return Ok(Cow::Owned(format!("{FINDING_COLS_BASE}, title, guideline_ref")));
+        return Ok(Cow::Owned(format!(
+            "{FINDING_COLS_BASE}, title, guideline_ref"
+        )));
     }
     let title_col = if table_has_column(conn, "findings", "title")? {
         "title"

@@ -852,7 +852,11 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn empty_list_item(title: impl Into<String>, fg: Color, hint: &'static str) -> Vec<ListItem<'static>> {
+fn empty_list_item(
+    title: impl Into<String>,
+    fg: Color,
+    hint: &'static str,
+) -> Vec<ListItem<'static>> {
     vec![ListItem::new(vec![
         Line::from(Span::styled(title.into(), Style::default().fg(fg))),
         Line::from(Span::styled(hint, Style::default().fg(TEXT_MUTED))),

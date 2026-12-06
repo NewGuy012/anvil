@@ -62,21 +62,20 @@ pub fn run_command_bounded(req: ProcessRequest<'_>) -> Result<ProcessOutput> {
     }
 
     let mut child = cmd.spawn()?;
-    let in_handle: Option<JoinHandle<std::io::Result<()>>> =
-        match (req.stdin, child.stdin.take()) {
-            (Some(bytes), Some(mut pipe)) => {
-                let payload = bytes.to_vec();
-                Some(std::thread::spawn(move || {
-                    let res = pipe.write_all(&payload);
-                    drop(pipe);
-                    match res {
-                        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-                        other => other,
-                    }
-                }))
-            }
-            _ => None,
-        };
+    let in_handle: Option<JoinHandle<std::io::Result<()>>> = match (req.stdin, child.stdin.take()) {
+        (Some(bytes), Some(mut pipe)) => {
+            let payload = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                let res = pipe.write_all(&payload);
+                drop(pipe);
+                match res {
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+                    other => other,
+                }
+            }))
+        }
+        _ => None,
+    };
 
     let limit = req.max_output_bytes;
     let out_pipe = child.stdout.take();
@@ -119,9 +118,7 @@ pub fn run_command_bounded(req: ProcessRequest<'_>) -> Result<ProcessOutput> {
     if let Some(err) = wait_err {
         return Err(IntentError::Io(err));
     }
-    if !timed_out
-        && let Some(Err(err)) = in_res
-    {
+    if !timed_out && let Some(Err(err)) = in_res {
         return Err(IntentError::Io(err));
     }
 

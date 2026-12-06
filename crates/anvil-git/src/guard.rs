@@ -105,9 +105,12 @@ fn random_hex(bytes_len: usize) -> Result<String> {
 
 /// Returns the currently valid override token for `workspace_root`, if any.
 pub fn active_override_token(workspace_root: impl AsRef<Path>) -> Option<OverrideToken> {
-    let raw =
-        read_bounded_file(&override_token_path(workspace_root.as_ref()), 4096, "override token")
-            .ok()??;
+    let raw = read_bounded_file(
+        &override_token_path(workspace_root.as_ref()),
+        4096,
+        "override token",
+    )
+    .ok()??;
     let record: OverrideToken = serde_json::from_str(&raw).ok()?;
     (Timestamp::now() <= record.expires_at).then_some(record)
 }
@@ -155,7 +158,13 @@ pub fn check_git_command(
                     workspace_root.as_ref()
                 };
                 let Some(reason) = detect_destructive_op(&subcommand, sub_args).or_else(|| {
-                    detect_destructive_alias(status_dir, git_dir.as_deref(), &subcommand, sub_args, 0)
+                    detect_destructive_alias(
+                        status_dir,
+                        git_dir.as_deref(),
+                        &subcommand,
+                        sub_args,
+                        0,
+                    )
                 }) else {
                     return Ok(GuardDecision::Allow);
                 };

@@ -91,7 +91,10 @@ pub fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<O
         return Ok(None);
     };
     let raw = String::from_utf8(bytes).map_err(|e| {
-        IntentError::InvalidInput(format!("{label} '{}' is not valid UTF-8: {e}", path.display()))
+        IntentError::InvalidInput(format!(
+            "{label} '{}' is not valid UTF-8: {e}",
+            path.display()
+        ))
     })?;
     Ok(Some(raw))
 }

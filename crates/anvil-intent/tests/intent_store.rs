@@ -721,7 +721,8 @@ fn init_legacy_db(user_version: i64, sql: &str) -> (TempDir, std::path::PathBuf)
     std::fs::create_dir_all(ws.path().join(".anvil")).unwrap();
     let db_path = ws.path().join(".anvil/state.db");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
-    conn.pragma_update(None, "user_version", user_version).unwrap();
+    conn.pragma_update(None, "user_version", user_version)
+        .unwrap();
     conn.execute_batch(sql).unwrap();
     (ws, db_path)
 }

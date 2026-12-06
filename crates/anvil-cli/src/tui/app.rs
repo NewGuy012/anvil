@@ -488,7 +488,11 @@ impl App {
             })
         });
         self.run_action(res, "Failed updating edit access", |_| {
-            format!("Task `{}` edit access -> {}", task.id, task_mode_label(next))
+            format!(
+                "Task `{}` edit access -> {}",
+                task.id,
+                task_mode_label(next)
+            )
         });
     }
 

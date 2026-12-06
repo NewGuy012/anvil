@@ -42,7 +42,14 @@ pub fn lint_policy_in_diff(
     scan_all: bool,
 ) -> Result<Vec<PolicyViolation>> {
     let scope = collect_diff_scope(target_root, base_ref, scan_all)?;
-    lint_policy_in_scope(workspace_root, target_root, policy, task_id, &scope, scan_all)
+    lint_policy_in_scope(
+        workspace_root,
+        target_root,
+        policy,
+        task_id,
+        &scope,
+        scan_all,
+    )
 }
 
 pub(crate) fn lint_policy_in_scope(

@@ -12,8 +12,8 @@ use anvil_git::{current_head_sha, get_lease, git_ls_files, resolve_task_root};
 use anvil_intent::{
     CustomVerifyStep, DEFAULT_MAX_OUTPUT_BYTES, GlobMatcher, IntentError, IntentStore,
     ProcessRequest, RecordVerifyRunInput, RepoPolicy, Timestamp, VerifyCommandSpec, VerifyProfile,
-    load_repo_policy, load_worker_config, read_bounded_bytes, read_bounded_file,
-    reject_if_symlink, run_command_bounded, safe_rel_path, validate_task_id, write_atomic,
+    load_repo_policy, load_worker_config, read_bounded_bytes, read_bounded_file, reject_if_symlink,
+    run_command_bounded, safe_rel_path, validate_task_id, write_atomic,
 };
 
 use crate::anti_tautology::lint_tests_in_scope;

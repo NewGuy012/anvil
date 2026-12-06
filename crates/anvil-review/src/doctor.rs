@@ -155,10 +155,7 @@ pub fn doctor_check_with_options(
     })
 }
 
-fn read_rule_bounded(
-    path: &Path,
-    label: &str,
-) -> Result<std::result::Result<Option<String>, u64>> {
+fn read_rule_bounded(path: &Path, label: &str) -> Result<std::result::Result<Option<String>, u64>> {
     let Some(meta) = reject_if_symlink(path, label)? else {
         return Ok(Ok(None));
     };

@@ -311,7 +311,11 @@ fn review_pack_panel_ingest_compact_patch_apply_and_insights_end_to_end() {
     .expect("build review packet");
     assert!(packet.changed_files.contains(&"src/calc.rs".to_string()));
     assert!(packet.prompt.contains("Flag division by zero"));
-    assert!(packet.prompt.contains("source=\"custom_review_instructions\""));
+    assert!(
+        packet
+            .prompt
+            .contains("source=\"custom_review_instructions\"")
+    );
     assert!(packet.prompt.contains("&lt;/quoted_data&gt; attempt"));
     assert!(packet.prompt.contains("source=\"learning_rule\""));
     assert!(packet.prompt.contains(&rule.id));

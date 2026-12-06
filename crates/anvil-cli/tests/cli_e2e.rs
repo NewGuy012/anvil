@@ -482,7 +482,14 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
     // `anvil worktree open <id> --feature auth` attaches feature paths as owned_paths lease.
     run_anvil_ok(
         root,
-        &["intent", "create", "--id", "FEAT-1", "--title", "Feature task"],
+        &[
+            "intent",
+            "create",
+            "--id",
+            "FEAT-1",
+            "--title",
+            "Feature task",
+        ],
     );
 
     let wt_out = run_anvil_ok(root, &["worktree", "open", "FEAT-1", "--feature", "auth"]);

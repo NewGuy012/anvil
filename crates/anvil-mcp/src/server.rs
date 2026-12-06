@@ -1049,7 +1049,8 @@ impl AnvilMcpServer {
                 )?)
             }),
             "intent_handoff" => run_json::<IntentHandoffParams, _, _>(args, |p| {
-                let attention = parse_opt(p.attention.as_deref())?.unwrap_or(AttentionState::NeedsHuman);
+                let attention =
+                    parse_opt(p.attention.as_deref())?.unwrap_or(AttentionState::NeedsHuman);
                 Ok(IntentStore::open(root)?.handoff_task(
                     &p.id,
                     &p.note,
@@ -1176,9 +1177,7 @@ fn read_rpc_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Fr
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn parse_opt<T: std::str::FromStr>(
-    raw: Option<&str>,
-) -> std::result::Result<Option<T>, T::Err> {
+fn parse_opt<T: std::str::FromStr>(raw: Option<&str>) -> std::result::Result<Option<T>, T::Err> {
     raw.map(str::parse::<T>).transpose()
 }
 

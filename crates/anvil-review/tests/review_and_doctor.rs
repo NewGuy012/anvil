@@ -1349,3 +1349,198 @@ fn review_pack_critical_trust_zone_escalates_lenses_and_breaker_respects_progres
         "unexpected breaker: {report:?}"
     );
 }
+
+#[test]
+fn guideline_checks_structured_findings_and_human_formatter_roundtrip() {
+    use anvil_intent::{GuidelineCheckStatus, TaskMode, TaskTier};
+    use anvil_review::{
+        DiffLine, FindingFilter, IngestReviewInput, ReviewPackOptions, build_review_packet,
+        filter_and_sort_findings, format_finding_detail_text, format_findings_markdown,
+        format_findings_text, format_review_job_text, format_review_jobs_text,
+        ingest_review_output, load_finding_detail, pr_bundle_with_walkthrough,
+    };
+
+    let dir = setup_healthy_repo();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fmt_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn parse_port(raw: &str) -> u16 {\n    raw.parse().unwrap()\n}\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "Cargo.toml", "src/lib.rs"]);
+    run_git(root, &["commit", "-m", "add parse_port"]);
+
+    let store = IntentStore::open(root).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("FMT-1".to_string()),
+            title: "Harden parser error handling".to_string(),
+            tier: Some(TaskTier::Standard),
+            mode: Some(TaskMode::Implement),
+            owned_paths: vec!["src/**".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let packet = build_review_packet(
+        root,
+        ReviewPackOptions {
+            task_id: Some(task.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(packet.prompt.contains("\"guideline_checks\""));
+    assert!(packet.prompt.contains("\"guideline_ref\""));
+    assert!(packet.prompt.contains("\"title\""));
+
+    let panel_a = serde_json::json!({
+        "verdict": "fail",
+        "effort_score": 2,
+        "risk_level": "high",
+        "summary_md": "Parser panics on invalid input.",
+        "guideline_checks": [
+            {"guideline": "REVIEW.md: Robustness & security", "status": "pass", "note": "Looked okay"},
+            {"guideline": "REVIEW.md: Keep tests minimal", "status": "na", "note": "No test files touched"}
+        ],
+        "findings": [{
+            "severity": "high",
+            "category": "error_handling",
+            "confidence": "high",
+            "title": "Unwrap panics on malformed port string",
+            "guideline_ref": "REVIEW.md: Robustness & security",
+            "file": "src/lib.rs",
+            "line_start": 2,
+            "line_end": 2,
+            "mechanism": "Calling raw.parse().unwrap() crashes the process instead of returning Result when user input is non-numeric.",
+            "suggested_patch": "    raw.parse().unwrap_or(0)"
+        }]
+    })
+    .to_string();
+
+    let panel_b = serde_json::json!({
+        "verdict": "fail",
+        "effort_score": 2,
+        "risk_level": "medium",
+        "summary_md": "Second reviewer confirms panic.",
+        "guideline_checks": [
+            {"guideline": "REVIEW.md: Robustness & security", "status": "fail", "note": "unwrap() panics on bad port"},
+            {"guideline": "REVIEW.md: Keep tests minimal", "status": "pass", "note": "Existing coverage clean"}
+        ],
+        "findings": [
+            {
+                "severity": "high",
+                "category": "error_handling",
+                "confidence": "high",
+                "title": "parse_port panics via unwrap",
+                "guideline_ref": "REVIEW.md: Robustness & security",
+                "file": "src/lib.rs",
+                "line_start": 2,
+                "line_end": 2,
+                "mechanism": "Unwrap panics on invalid port.",
+                "repro_cmd": "cargo test"
+            },
+            {
+                "severity": "low",
+                "category": "design",
+                "confidence": "high",
+                "title": "Return Option instead of sentinel",
+                "guideline_ref": "lens:design",
+                "file": "src/lib.rs",
+                "line_start": 1,
+                "line_end": 1,
+                "mechanism": "Returning u16 hides parse errors from callers."
+            }
+        ]
+    })
+    .to_string();
+
+    let ingest = ingest_review_output(
+        root,
+        IngestReviewInput {
+            task_id: Some(task.id.clone()),
+            panel_outputs: vec![panel_a, panel_b],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ingest.opened_findings.len(), 2);
+    assert_eq!(ingest.job.guideline_checks.len(), 2);
+    let robust = ingest
+        .job
+        .guideline_checks
+        .iter()
+        .find(|g| g.guideline == "REVIEW.md: Robustness & security")
+        .expect("robustness check present");
+    assert_eq!(robust.status, GuidelineCheckStatus::Fail);
+    assert_eq!(robust.note, "unwrap() panics on bad port");
+    let tests_chk = ingest
+        .job
+        .guideline_checks
+        .iter()
+        .find(|g| g.guideline == "REVIEW.md: Keep tests minimal")
+        .expect("tests check present");
+    assert_eq!(tests_chk.status, GuidelineCheckStatus::Pass);
+
+    let sorted = filter_and_sort_findings(
+        ingest.opened_findings.clone(),
+        &FindingFilter {
+            min_severity: Some(FindingSeverity::Medium),
+            ..Default::default()
+        },
+    );
+    assert_eq!(sorted.len(), 1);
+    assert_eq!(sorted[0].severity, FindingSeverity::High);
+    assert_eq!(sorted[0].display_title(), "parse_port panics via unwrap");
+
+    let list_txt = format_findings_text(&ingest.opened_findings);
+    assert!(list_txt.contains("OPEN (2)"));
+    assert!(list_txt.contains("Guideline: REVIEW.md: Robustness & security"));
+    assert!(list_txt.contains("[patch ready]"));
+    assert!(list_txt.contains("`anvil finding apply"));
+
+    let md = format_findings_markdown(&ingest.opened_findings);
+    assert!(md.contains("### Anvil Findings"));
+    assert!(md.contains("Guideline: `REVIEW.md: Robustness & security`"));
+
+    let detail = load_finding_detail(root, &sorted[0].id).unwrap();
+    assert!(detail.patch_diff.iter().any(|l| matches!(
+        l,
+        DiffLine::Removed { line: Some(2), text } if text.contains("raw.parse().unwrap()")
+    )));
+    assert!(detail.patch_diff.iter().any(|l| matches!(
+        l,
+        DiffLine::Added { text } if text.contains("unwrap_or(0)")
+    )));
+
+    let detail_txt = format_finding_detail_text(&detail);
+    assert!(detail_txt.contains("-   2 │     raw.parse().unwrap()"));
+    assert!(detail_txt.contains("+     │     raw.parse().unwrap_or(0)"));
+    assert!(detail_txt.contains("Guideline: REVIEW.md: Robustness & security"));
+
+    let job_txt = format_review_job_text(&ingest.job, &ingest.opened_findings);
+    assert!(job_txt.contains("Guideline Compliance:"));
+    assert!(job_txt.contains("[FAIL] REVIEW.md: Robustness & security"));
+    assert!(job_txt.contains("[PASS] REVIEW.md: Keep tests minimal"));
+
+    let jobs_txt = format_review_jobs_text(std::slice::from_ref(&ingest.job));
+    assert!(jobs_txt.contains("guidelines=1 pass/1 fail"));
+
+    let bundle = pr_bundle_with_walkthrough(root, Some(&task.id), None, true).unwrap();
+    assert!(
+        bundle
+            .outcome
+            .contains("Guidelines checked: 1 pass, 1 fail, 0 n/a")
+    );
+    assert!(
+        bundle
+            .outcome
+            .contains("[FAIL] REVIEW.md: Robustness & security")
+    );
+}

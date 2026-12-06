@@ -214,6 +214,7 @@ Return ONLY valid JSON matching this schema (no narrative outside JSON):\n\
   \"effort_score\": 1,\n\
   \"risk_level\": \"minimal | low | medium | high | critical\",\n\
   \"summary_md\": \"Concise walkthrough overview (no chat filler)\",\n\
+  \"guideline_checks\": [{\"guideline\": \"REVIEW.md rule, anvil.json rule, or AC\", \"status\": \"pass | fail | na\", \"note\": \"1-line verification evidence\"}],\n\
   \"walkthrough_layers\": [{\"path\": \"...\", \"layer\": \"Data/Model | Core | API/MCP | CLI/TUI | Tests\", \"summary\": \"...\"}],\n\
   \"mermaid_diagram\": \"Optional Mermaid sequenceDiagram or flowchart LR when cross-module flow changed, else null\",\n\
   \"statechart_mermaid\": \"Optional Mermaid stateDiagram-v2 showing user-facing states/transitions when state changed, else null\",\n\
@@ -221,6 +222,8 @@ Return ONLY valid JSON matching this schema (no narrative outside JSON):\n\
     \"severity\": \"critical | high | medium | low | info\",\n\
     \"category\": \"bug | security | concurrency | error_handling | performance | test_gap | design\",\n\
     \"confidence\": \"high | medium | low\",\n\
+    \"title\": \"Short plain-English headline (<= 80 chars)\",\n\
+    \"guideline_ref\": \"Exact REVIEW.md bullet, anvil.json rule, AC, or lens enforced\",\n\
     \"file\": \"relative/path.rs\",\n\
     \"line_start\": 1,\n\
     \"line_end\": 1,\n\
@@ -286,8 +289,16 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
         let fenced_guides = ctx_fence("review_md_guidelines", None, guides);
         let _ = writeln!(
             out,
-            "\n## Project Review Guidelines (REVIEW.md)\n{}",
+            "\n## Project Review Guidelines (REVIEW.md)\n\
+            Evaluate every active guideline (and task acceptance criterion, if any) in `guideline_checks` (`pass | fail | na`). \
+            For every finding, set a concise `title` (<= 80 chars) and `guideline_ref` naming the violated rule or lens.\n{}",
             fenced_guides.xml
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\n## Guideline & Finding Clarity\n\
+            Record checked acceptance criteria or active lenses in `guideline_checks`, and give every finding a concise `title` (<= 80 chars) and `guideline_ref`."
         );
     }
 
@@ -305,15 +316,21 @@ fn assemble_prompt(s: PromptSections<'_>) -> String {
     if !s.open_findings.is_empty() {
         let _ = writeln!(out, "\n## Existing Open Findings (Do Not Duplicate)");
         for f in s.open_findings {
+            let guide = f
+                .guideline_ref
+                .as_deref()
+                .map(|g| format!(" [{g}]"))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "- [{}] {} {}:{} ({}) — {}",
+                "- [{}] {} {}:{} ({}){} — {}",
                 f.id,
                 f.severity,
                 f.file,
                 f.line.unwrap_or(0),
                 f.category,
-                f.mechanism
+                guide,
+                f.display_title()
             );
             if let Some(comments) = s.open_comments.get(&f.id) {
                 for c in comments {

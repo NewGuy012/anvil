@@ -4,8 +4,9 @@ use std::path::Path;
 use anvil_git::{resolve_task_root, try_head_sha};
 use anvil_intent::{
     CompleteReviewJobInput, EnqueueReviewJobInput, Finding, FindingCategory, FindingConfidence,
-    FindingSeverity, GlobMatcher, IntentStore, LearningRule, OpenFindingInput, ReviewJob,
-    ReviewVerdict, RiskLevel, WalkthroughFile, validate_rel_path_syntax,
+    FindingSeverity, GlobMatcher, GuidelineCheck, GuidelineCheckStatus, IntentStore, LearningRule,
+    OpenFindingInput, ReviewJob, ReviewVerdict, RiskLevel, WalkthroughFile,
+    validate_rel_path_syntax,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,10 @@ pub struct RawFindingOutput {
     pub category: Option<String>,
     #[serde(default)]
     pub confidence: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub guideline_ref: Option<String>,
     pub file: String,
     #[serde(alias = "line_start")]
     pub line: Option<u32>,
@@ -47,6 +52,8 @@ pub struct RawReviewOutput {
     pub summary_md: Option<String>,
     #[serde(default)]
     pub walkthrough_layers: Vec<WalkthroughFile>,
+    #[serde(default)]
+    pub guideline_checks: Vec<GuidelineCheck>,
     #[serde(default)]
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
@@ -88,6 +95,8 @@ struct NormalizedCandidate {
     severity: FindingSeverity,
     category: FindingCategory,
     confidence: FindingConfidence,
+    title: Option<String>,
+    guideline_ref: Option<String>,
     file: String,
     line: Option<u32>,
     line_end: Option<u32>,
@@ -192,6 +201,7 @@ pub fn ingest_review_output(
     let mut statechart_mermaid: Option<String> = None;
     let mut seen_layers = BTreeSet::new();
     let mut walkthrough_layers = Vec::new();
+    let mut guideline_checks: Vec<GuidelineCheck> = Vec::new();
     let mut nitpicks = Vec::new();
     let mut panel_models = BTreeSet::new();
     let mut raw_candidates = Vec::new();
@@ -234,6 +244,7 @@ pub fn ingest_review_output(
                 walkthrough_layers.push(layer);
             }
         }
+        merge_guideline_checks(&mut guideline_checks, panel.guideline_checks);
         nitpicks.extend(panel.nitpicks);
 
         for rf in panel.findings {
@@ -273,6 +284,8 @@ pub fn ingest_review_output(
                 severity,
                 category,
                 confidence,
+                title: clean_opt(rf.title),
+                guideline_ref: clean_opt(rf.guideline_ref),
                 file: clean_file,
                 line: rf.line,
                 line_end: rf.line_end.or(rf.line),
@@ -380,8 +393,8 @@ pub fn ingest_review_output(
             OpenFindingInput {
                 task_id: task_id.clone(),
                 severity: cand.severity,
-                title: None,
-                guideline_ref: None,
+                title: cand.title,
+                guideline_ref: cand.guideline_ref,
                 file: cand.file,
                 line: cand.line,
                 line_end: cand.line_end,
@@ -426,7 +439,7 @@ pub fn ingest_review_output(
         risk_level,
         summary_md,
         walkthrough_layers,
-        guideline_checks: Vec::new(),
+        guideline_checks,
         mermaid_diagram,
         statechart_mermaid,
         nitpicks,
@@ -471,6 +484,16 @@ fn cluster_panel_findings(candidates: Vec<NormalizedCandidate>) -> Vec<Normalize
             }
             if existing.repro_cmd.is_none() {
                 existing.repro_cmd = cand.repro_cmd;
+            }
+            match (&existing.title, &cand.title) {
+                (None, Some(t)) => existing.title = Some(t.clone()),
+                (Some(cur), Some(new_t)) if new_t.len() < cur.len() => {
+                    existing.title = Some(new_t.clone());
+                }
+                _ => {}
+            }
+            if existing.guideline_ref.is_none() {
+                existing.guideline_ref = cand.guideline_ref;
             }
             if cand.mechanism.len() > existing.mechanism.len() {
                 existing.mechanism = cand.mechanism;
@@ -538,4 +561,52 @@ fn matching_learning<'a>(
         }
     }
     None
+}
+
+fn clean_opt(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn check_severity_rank(status: GuidelineCheckStatus) -> u8 {
+    match status {
+        GuidelineCheckStatus::Fail => 2,
+        GuidelineCheckStatus::Pass => 1,
+        GuidelineCheckStatus::Na => 0,
+    }
+}
+
+fn merge_guideline_checks(acc: &mut Vec<GuidelineCheck>, incoming: Vec<GuidelineCheck>) {
+    for gc in incoming {
+        let guideline = gc.guideline.trim().to_string();
+        if guideline.is_empty() {
+            continue;
+        }
+        let note = gc.note.trim().to_string();
+        let key = guideline.to_ascii_lowercase();
+        if let Some(existing) = acc
+            .iter_mut()
+            .find(|e| e.guideline.to_ascii_lowercase() == key)
+        {
+            let incoming_rank = check_severity_rank(gc.status);
+            let existing_rank = check_severity_rank(existing.status);
+            if incoming_rank > existing_rank {
+                existing.status = gc.status;
+                if !note.is_empty() {
+                    existing.note = note;
+                }
+            } else if incoming_rank == existing_rank && existing.note.is_empty() && !note.is_empty()
+            {
+                existing.note = note;
+            }
+        } else {
+            acc.push(GuidelineCheck {
+                guideline,
+                status: gc.status,
+                note,
+            });
+        }
+    }
 }

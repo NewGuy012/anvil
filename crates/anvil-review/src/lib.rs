@@ -5,6 +5,7 @@ pub mod config;
 pub mod doctor;
 pub mod error;
 pub mod findings;
+pub mod format;
 pub mod ingest;
 pub mod init;
 pub mod insights;
@@ -26,6 +27,12 @@ pub use doctor::{
 };
 pub use error::{Result, ReviewError};
 pub use findings::{finding_list, finding_open, finding_resolve, task_close};
+pub use format::{
+    DiffLine, FindingDetail, FindingFilter, build_patch_diff_lines, filter_and_sort_findings,
+    format_finding_detail_text, format_finding_location, format_findings_markdown,
+    format_findings_text, format_review_job_text, format_review_jobs_text, guideline_counts,
+    load_finding_detail, sort_findings_actionable,
+};
 pub use ingest::{
     IngestReviewInput, RawFindingOutput, RawReviewOutput, ReviewIngestReport, extract_json_payload,
     ingest_review_output,

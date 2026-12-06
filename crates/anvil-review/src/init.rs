@@ -78,7 +78,7 @@ description: Run AST-aware code review with walkthroughs, Mermaid diagrams, and 
 
 1. Call `anvil.review_pack` for the active task or branch to collect enclosing AST, blast radius, verify status, and learnings.
 2. Skip compiler, typecheck, linter, formatting, or AST-lint issues already checked by `anvil.verify_run`.
-3. Emit structured JSON with layer-ordered walkthrough, Mermaid diagram (when multi-module control flow changed), and line-anchored findings via `anvil.review_ingest` or `anvil.finding_open`.
+3. Emit structured JSON with layer-ordered walkthrough, `guideline_checks` (pass/fail/na per rule), Mermaid diagram (when multi-module control flow changed), and line-anchored findings (`title`, `guideline_ref`, `mechanism`, `suggested_patch`) via `anvil.review_ingest` or `anvil.finding_open`.
 ";
 
 const STARTER_NO_COMMENTS_SKILL_MD: &str = "\

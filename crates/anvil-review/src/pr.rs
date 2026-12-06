@@ -1,7 +1,10 @@
 use std::path::Path;
 
 use anvil_git::{compute_diff, default_base_ref, resolve_task_root};
-use anvil_intent::{FindingStatus, IntentStore, ReviewJob, Task, WalkthroughFile};
+use anvil_intent::{
+    FindingStatus, GuidelineCheck, GuidelineCheckStatus, IntentStore, ReviewJob, Task,
+    WalkthroughFile,
+};
 use anvil_verify::{StampStatus, verify_status};
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +19,8 @@ pub struct ReviewWalkthroughSummary {
     pub risk_level: Option<String>,
     pub summary_md: Option<String>,
     pub walkthrough_layers: Vec<WalkthroughFile>,
+    #[serde(default)]
+    pub guideline_checks: Vec<GuidelineCheck>,
     pub mermaid_diagram: Option<String>,
     pub statechart_mermaid: Option<String>,
 }
@@ -124,6 +129,7 @@ fn walkthrough_from_job(job: ReviewJob) -> ReviewWalkthroughSummary {
         risk_level: job.risk_level.map(|r| r.to_string()),
         summary_md: job.summary_md,
         walkthrough_layers: job.walkthrough_layers,
+        guideline_checks: job.guideline_checks,
         mermaid_diagram: job.mermaid_diagram,
         statechart_mermaid: job.statechart_mermaid,
     }
@@ -172,6 +178,29 @@ fn build_outcome(
         ));
         if let Some(ref sum) = wt.summary_md {
             lines.push(format!("- Walkthrough: {sum}"));
+        }
+        if !wt.guideline_checks.is_empty() {
+            let (pass_n, fail_n) = crate::format::guideline_counts(&wt.guideline_checks);
+            let na_n = wt
+                .guideline_checks
+                .iter()
+                .filter(|c| c.status == GuidelineCheckStatus::Na)
+                .count();
+            lines.push(format!(
+                "- Guidelines checked: {pass_n} pass, {fail_n} fail, {na_n} n/a"
+            ));
+            for gc in &wt.guideline_checks {
+                let tag = match gc.status {
+                    GuidelineCheckStatus::Pass => "PASS",
+                    GuidelineCheckStatus::Fail => "FAIL",
+                    GuidelineCheckStatus::Na => "N/A",
+                };
+                if gc.note.trim().is_empty() {
+                    lines.push(format!("  - [{tag}] {}", gc.guideline));
+                } else {
+                    lines.push(format!("  - [{tag}] {}: {}", gc.guideline, gc.note.trim()));
+                }
+            }
         }
         for wf in &wt.walkthrough_layers {
             lines.push(format!("  - [{}] `{}`: {}", wf.layer, wf.path, wf.summary));

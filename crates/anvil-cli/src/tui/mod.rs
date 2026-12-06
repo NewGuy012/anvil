@@ -63,7 +63,7 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
                 KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_close_worktree(&tid),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     app.modal = ModalState::None;
-                    app.set_info("Cancelled worktree close.");
+                    app.set_info("Cancelled workspace removal.");
                 }
                 _ => {}
             }

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use anvil_git::{
-    GitHealthMetrics, GitStatusSnapshot, LineSnippet, OverrideToken, WorktreeLease,
+    GitError, GitHealthMetrics, GitStatusSnapshot, LineSnippet, OverrideToken, WorktreeLease,
     active_override_token, audit_snapshot_against_lease, git_health_metrics, git_status_snapshot,
     issue_override_token, read_lines_slice, resolve_task_root, worktree_close, worktree_list,
     worktree_open,
@@ -41,11 +41,11 @@ impl Tab {
 
     pub fn title(self) -> &'static str {
         match self {
-            Tab::Overview => "1 Overview",
-            Tab::Worktrees => "2 Worktrees",
-            Tab::Verify => "3 Verify",
-            Tab::Findings => "4 Findings",
-            Tab::DoctorPr => "5 Summary & PR",
+            Tab::Overview => "1 Tasks",
+            Tab::Worktrees => "2 Workspaces",
+            Tab::Verify => "3 Checks",
+            Tab::Findings => "4 Review",
+            Tab::DoctorPr => "5 Ship & PR",
         }
     }
 
@@ -104,18 +104,18 @@ impl Default for NewTaskForm {
 impl NewTaskForm {
     pub fn tier_label(&self) -> &'static str {
         match self.tier_idx {
-            0 => "auto",
-            1 => "quick",
-            2 => "standard",
-            _ => "arch",
+            0 => "Auto (recommended)",
+            1 => "Quick (small edit)",
+            2 => "Standard (normal feature)",
+            _ => "Architecture (high risk)",
         }
     }
 
     pub fn mode_label(&self) -> &'static str {
         if self.mode_idx == 0 {
-            "implement"
+            "AI can edit files"
         } else {
-            "read_only"
+            "Read-only (no edits)"
         }
     }
 }
@@ -187,7 +187,7 @@ impl App {
             all_findings: Vec::new(),
             findings: Vec::new(),
             selected_finding: 0,
-            findings_open_only: false,
+            findings_open_only: true,
             findings_task_only: false,
             findings_walkthrough_view: false,
             selected_finding_comments: Vec::new(),
@@ -203,8 +203,7 @@ impl App {
             anvil_stats: None,
             recent_events: Vec::new(),
             detail_scroll: 0,
-            banner_message: "Ready · 1-5 switch views · A approve · R request changes · ? help"
-                .to_string(),
+            banner_message: "Tip: 1-5 switch tabs · j/k move · A approve · ? shortcuts".to_string(),
             banner_is_error: false,
             tick_count: 0,
             verifying: false,
@@ -277,7 +276,7 @@ impl App {
             let lease_violation = status
                 .as_ref()
                 .and_then(|snap| audit_snapshot_against_lease(&lease, snap).err())
-                .map(|e| e.to_string());
+                .map(format_lease_violation);
             rows.push(WorktreeRow {
                 lease,
                 status,
@@ -323,7 +322,7 @@ impl App {
                 Ok(report) => {
                     if report.clean_stamp {
                         self.set_info(format!(
-                            "Clean HEAD stamp emitted for {}",
+                            "All checks passed on commit {}",
                             report.head_sha.chars().take(7).collect::<String>()
                         ));
                     } else {
@@ -331,13 +330,13 @@ impl App {
                             .blocker
                             .as_ref()
                             .map(|b| format!("{}: {}", b.condition, b.evidence))
-                            .unwrap_or_else(|| "verification failed".to_string());
-                        self.set_error(format!("Verify failed — {reason}"));
+                            .unwrap_or_else(|| "checks failed".to_string());
+                        self.set_error(format!("Checks failed — {reason}"));
                     }
                     let _ = self.refresh();
                 }
                 Err(err) => {
-                    self.set_error(format!("Verify error: {err}"));
+                    self.set_error(format!("Check error: {err}"));
                 }
             }
         }
@@ -436,7 +435,7 @@ impl App {
 
     pub fn trigger_verify_async(&mut self) {
         if self.verifying {
-            self.set_info("Verification is already running...");
+            self.set_info("Checks are already running...");
             return;
         }
         let ws = self.workspace_root.clone();
@@ -444,8 +443,8 @@ impl App {
         let tx = self.verify_tx.clone();
         self.verifying = true;
         self.set_info(match task_id.as_deref() {
-            Some(id) => format!("Running HEAD-stamped verification for `{id}`..."),
-            None => "Running workspace HEAD-stamped verification...".to_string(),
+            Some(id) => format!("Running checks for `{id}`..."),
+            None => "Running checks on workspace...".to_string(),
         });
 
         std::thread::spawn(move || {
@@ -480,7 +479,15 @@ impl App {
             })
         });
         self.run_action(res, "Failed updating task status", |_| {
-            format!("Task `{}` status -> {next}", task.id)
+            let label = match next {
+                TaskStatus::Open => "open",
+                TaskStatus::InProgress => "in progress",
+                TaskStatus::InReview => "in review",
+                TaskStatus::Done => "approved",
+                TaskStatus::Blocked => "blocked",
+                TaskStatus::Cancelled => "cancelled",
+            };
+            format!("Task `{}` marked {label}", task.id)
         });
     }
 
@@ -500,14 +507,18 @@ impl App {
                 ..Default::default()
             })
         });
-        self.run_action(res, "Failed toggling task mode", |_| {
-            format!("Task `{}` mode -> {next}", task.id)
+        self.run_action(res, "Failed updating edit access", |_| {
+            let label = match next {
+                TaskMode::Implement => "AI can edit files",
+                TaskMode::ReadOnly => "Read-only (no edits)",
+            };
+            format!("Task `{}` edit access -> {label}", task.id)
         });
     }
 
     pub fn open_worktree_for_selected_task(&mut self) {
         let Some(task) = self.selected_task_ref().cloned() else {
-            self.set_error("Select a task in Overview first.");
+            self.set_error("Select a task in Tab 1 (Tasks) first.");
             return;
         };
         let res = worktree_open(
@@ -517,9 +528,9 @@ impl App {
             task.owned_paths.clone(),
             None,
         );
-        self.run_action(res, "Cannot open worktree", |lease| {
+        self.run_action(res, "Cannot open workspace", |lease| {
             format!(
-                "Opened worktree `{}` on branch `{}`",
+                "Opened isolated workspace `{}` on branch `{}`",
                 lease.worktree_path.display(),
                 lease.branch
             )
@@ -539,21 +550,23 @@ impl App {
         if let Some(tid) = task_id {
             self.modal = ModalState::ConfirmCloseWorktree { task_id: tid };
         } else {
-            self.set_error("No active worktree selected to close.");
+            self.set_error("No active workspace selected to remove.");
         }
     }
 
     pub fn confirm_close_worktree(&mut self, task_id: &str) {
         let res = worktree_close(&self.workspace_root, task_id, false);
         self.modal = ModalState::None;
-        self.run_action(res, &format!("Failed closing worktree `{task_id}`"), |()| {
-            format!("Closed worktree for `{task_id}`")
-        });
+        self.run_action(
+            res,
+            &format!("Failed removing workspace `{task_id}`"),
+            |()| format!("Removed workspace for `{task_id}`"),
+        );
     }
 
     pub fn resolve_selected_finding(&mut self, status: FindingStatus) {
         let Some(finding) = self.selected_finding_ref().cloned() else {
-            self.set_error("No finding selected.");
+            self.set_error("No review issue selected.");
             return;
         };
         let res = finding_resolve(
@@ -563,15 +576,20 @@ impl App {
             None,
             Some("Resolved via anvil ui command center".to_string()),
         );
-        self.run_action(res, "Failed resolving finding", |updated| {
+        self.run_action(res, "Failed updating review issue", |updated| {
             let sha = updated
                 .resolved_sha
                 .as_deref()
                 .map(|s| s.chars().take(7).collect::<String>())
                 .unwrap_or_else(|| "none".to_string());
+            let status_label = match updated.status {
+                FindingStatus::Open => "open",
+                FindingStatus::Resolved => "fixed",
+                FindingStatus::WontFix => "ignored",
+            };
             format!(
-                "Finding `{}` marked {} (sha: {sha})",
-                updated.id, updated.status
+                "Issue `{}` marked {status_label} (commit: {sha})",
+                updated.id
             )
         });
     }
@@ -599,9 +617,9 @@ impl App {
             self.refresh_selected_finding_context(&store);
         }
         self.set_info(if self.findings_open_only {
-            "Findings filter: open only"
+            "Showing open issues only"
         } else {
-            "Findings filter: all findings"
+            "Showing all issues (including history)"
         });
     }
 
@@ -613,9 +631,9 @@ impl App {
             self.refresh_selected_finding_context(&store);
         }
         self.set_info(match (self.findings_task_only, self.selected_task_ref()) {
-            (true, Some(t)) => format!("Findings scope: task `{}`", t.id),
-            (true, None) => "Findings scope: active task (none selected)".to_string(),
-            (false, _) => "Findings scope: all tasks".to_string(),
+            (true, Some(t)) => format!("Showing issues for `{}` only", t.id),
+            (true, None) => "Showing issues for active task (none selected)".to_string(),
+            (false, _) => "Showing issues across all tasks".to_string(),
         });
     }
 
@@ -623,21 +641,21 @@ impl App {
         self.findings_walkthrough_view = !self.findings_walkthrough_view;
         self.detail_scroll = 0;
         self.set_info(if self.findings_walkthrough_view {
-            "Showing latest Review Walkthrough & Mermaid diagram"
+            "Showing Review Summary & Flow Diagram"
         } else {
-            "Showing Findings list"
+            "Showing Review Issues"
         });
     }
 
     pub fn apply_selected_finding_patch(&mut self) {
         let Some(finding) = self.selected_finding_ref().cloned() else {
-            self.set_error("No finding selected.");
+            self.set_error("No review issue selected.");
             return;
         };
         let res = apply_finding_patch(&self.workspace_root, &finding.id, true);
-        self.run_action(res, "Failed applying patch", |updated| {
+        self.run_action(res, "Failed applying fix", |updated| {
             format!(
-                "Applied suggested_patch & resolved `{}` at `{}`",
+                "Applied fix and marked `{}` as fixed (`{}`)",
                 updated.id, updated.file
             )
         });
@@ -645,7 +663,7 @@ impl App {
 
     pub fn open_comment_modal(&mut self) {
         let Some(finding) = self.selected_finding_ref() else {
-            self.set_error("No finding selected.");
+            self.set_error("No review issue selected.");
             return;
         };
         self.modal = ModalState::FindingComment {
@@ -674,13 +692,13 @@ impl App {
 
     pub fn promote_selected_finding_to_learning(&mut self) {
         let Some(finding) = self.selected_finding_ref().cloned() else {
-            self.set_error("No finding selected.");
+            self.set_error("No review issue selected.");
             return;
         };
         let res = promote_wontfix_to_learning(&self.workspace_root, &finding.id, None, None);
-        self.run_action(res, "Failed promoting learning", |rule| {
+        self.run_action(res, "Failed saving mute rule", |rule| {
             format!(
-                "Marked `{}` wont_fix & saved learning `{}`",
+                "Ignored `{}` and saved mute rule `{}` so future reviews skip this pattern",
                 finding.id, rule.id
             )
         });
@@ -689,19 +707,19 @@ impl App {
     pub fn compact_open_findings(&mut self) {
         let tid = self.selected_task_ref().map(|t| t.id.clone());
         let res = compact_findings(&self.workspace_root, tid.as_deref(), false);
-        self.run_action(res, "Compact failed", |rep| {
+        self.run_action(res, "Cleanup failed", |rep| {
             format!(
-                "Compact: checked={}, resolved={}, reanchored={}, stale={}",
-                rep.checked, rep.resolved, rep.reanchored, rep.stale_flagged
+                "Cleaned up issues: {} auto-resolved, {} updated ({} checked)",
+                rep.resolved, rep.reanchored, rep.checked
             )
         });
     }
 
     pub fn issue_git_override(&mut self) {
         let res = issue_override_token(&self.workspace_root, 120);
-        self.run_action(res, "Failed issuing override token", |tok| {
+        self.run_action(res, "Failed unlocking Git safety", |tok| {
             format!(
-                "120s override token issued: export ANVIL_GIT_OVERRIDE_TOKEN={}",
+                "Git safety unlocked for 2m — run: export ANVIL_GIT_OVERRIDE_TOKEN={}",
                 tok.token
             )
         });
@@ -751,10 +769,16 @@ impl App {
             self.selected_task = 0;
         }
         self.run_action(res, "Failed creating task", |created| {
-            format!(
-                "Created task `{}` ({}, {})",
-                created.id, created.tier, created.mode
-            )
+            let tier_txt = match created.tier {
+                TaskTier::Quick => "Quick",
+                TaskTier::Standard => "Standard",
+                TaskTier::Arch => "Architecture",
+            };
+            let mode_txt = match created.mode {
+                TaskMode::Implement => "AI can edit",
+                TaskMode::ReadOnly => "Read-only",
+            };
+            format!("Created task `{}` ({tier_txt}, {mode_txt})", created.id)
         });
     }
 
@@ -814,7 +838,7 @@ impl App {
             store.handoff_task(&tid, &text, AttentionState::NeedsAgent, Some(text.clone()))
         });
         if self.run_action(res, "Failed requesting changes", |_| {
-            format!("Requested changes on `{tid}` (handed back to agent).")
+            format!("Sent change request on `{tid}` back to the AI.")
         }) {
             self.modal = ModalState::None;
         }
@@ -848,24 +872,24 @@ impl App {
                 let hooks_msg = if report.hooks_installed.is_empty() {
                     "no Git repo".to_string()
                 } else {
-                    format!("hooks: {}", report.hooks_installed.join(", "))
+                    format!("Git hooks active ({})", report.hooks_installed.join(", "))
                 };
                 if doc_ok {
                     self.set_info(format!(
-                        "Initialized repo ({} created, {}; doctor ok).",
+                        "Repo set up ({} files added, {}; health checks passed).",
                         report.created.len(),
                         hooks_msg
                     ));
                 } else {
                     self.set_error(format!(
-                        "Initialized repo ({} created, {}; doctor found issues — check Tab 5).",
+                        "Repo set up ({} files added, {}; setup issues found — check Tab 5).",
                         report.created.len(),
                         hooks_msg
                     ));
                 }
                 let _ = self.refresh();
             }
-            Err(e) => self.set_error(format!("Initialize repo failed: {e}")),
+            Err(e) => self.set_error(format!("Repo setup failed: {e}")),
         }
     }
 
@@ -877,5 +901,27 @@ impl App {
     pub fn set_error(&mut self, msg: impl Into<String>) {
         self.banner_message = msg.into();
         self.banner_is_error = true;
+    }
+}
+
+/// Converts low-level `GitError` scope/policy failures into plain-English UI alerts.
+fn format_lease_violation(err: GitError) -> String {
+    match err {
+        GitError::PathLeaseViolation {
+            path, owned_paths, ..
+        } => {
+            if owned_paths.is_empty() {
+                format!("Edited `{path}`, which is outside allowed files.")
+            } else {
+                format!(
+                    "Edited `{path}`, which is outside allowed files ({}).",
+                    owned_paths.join(", ")
+                )
+            }
+        }
+        GitError::PolicyViolation { rule, path, detail } => {
+            format!("Blocked by rule ({rule}) on `{path}`: {detail}")
+        }
+        other => other.to_string(),
     }
 }

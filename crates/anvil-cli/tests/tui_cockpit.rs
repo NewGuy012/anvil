@@ -15,7 +15,7 @@ use anvil_intent::{
     RecordVerifyRunInput, TaskMode, TaskStatus, TaskTier,
 };
 use anvil_verify::{CheckSummary, StampStatus, VerifyLanguage, VerifyReport, VerifyStep};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use tempfile::TempDir;
 

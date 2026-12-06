@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anvil_intent::FindingStatus;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use self::app::{App, FormField, ModalState, NewTaskForm, Tab};
 

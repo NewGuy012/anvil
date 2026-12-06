@@ -5,32 +5,29 @@ use rusqlite::{OptionalExtension, params};
 use crate::error::{IntentError, Result};
 use crate::model::{
     CompleteReviewJobInput, CreateLearningInput, EnqueueReviewJobInput, FindingComment,
-    LearningRule, ReviewJob, ReviewJobStatus, ReviewVerdict, RiskLevel, WalkthroughFile,
+    GuidelineCheck, LearningRule, ReviewJob, ReviewJobStatus, ReviewVerdict, RiskLevel,
+    WalkthroughFile,
 };
-use crate::store::{IntentStore, parse_enum, parse_json_col, parse_rfc3339};
+use crate::store::{IntentStore, parse_enum, parse_json_col, parse_rfc3339, table_has_column};
 use crate::time::Timestamp;
 
-const REVIEW_JOB_COLS: &str = "id, task_id, commit_sha, base_ref, review_type, \
+const REVIEW_JOB_COLS_BASE: &str = "id, task_id, commit_sha, base_ref, review_type, \
     panel_models_json, agent_backend, status, verdict, effort_score, risk_level, \
     summary_md, walkthrough_layers_json, mermaid_diagram, nitpicks_json, prompt_hash, \
-    error_msg, duration_ms, created_at, finished_at, statechart_mermaid";
+    error_msg, duration_ms, created_at, finished_at";
 
-const LEGACY_REVIEW_JOB_COLS: &str = "id, task_id, commit_sha, base_ref, review_type, \
-    panel_models_json, agent_backend, status, verdict, effort_score, risk_level, \
-    summary_md, walkthrough_layers_json, mermaid_diagram, nitpicks_json, prompt_hash, \
-    error_msg, duration_ms, created_at, finished_at, NULL";
-
-fn select_review_job_cols(conn: &rusqlite::Connection) -> Result<&'static str> {
-    let mut stmt = conn.prepare("PRAGMA table_info(review_jobs)")?;
-    let has_statechart = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(|r| r.ok())
-        .any(|c| c == "statechart_mermaid");
-    Ok(if has_statechart {
-        REVIEW_JOB_COLS
+fn select_review_job_cols(conn: &rusqlite::Connection) -> Result<String> {
+    let sc_col = if table_has_column(conn, "review_jobs", "statechart_mermaid")? {
+        "statechart_mermaid"
     } else {
-        LEGACY_REVIEW_JOB_COLS
-    })
+        "NULL"
+    };
+    let gc_col = if table_has_column(conn, "review_jobs", "guideline_checks_json")? {
+        "guideline_checks_json"
+    } else {
+        "'[]'"
+    };
+    Ok(format!("{REVIEW_JOB_COLS_BASE}, {sc_col}, {gc_col}"))
 }
 
 const LEARNING_COLS: &str = "id, path_glob, pattern, rationale, source_finding_id, \
@@ -173,6 +170,7 @@ impl IntentStore {
                 risk_level: None,
                 summary_md: None,
                 walkthrough_layers: Vec::new(),
+                guideline_checks: Vec::new(),
                 mermaid_diagram: None,
                 statechart_mermaid: None,
                 nitpicks: Vec::new(),
@@ -217,6 +215,7 @@ impl IntentStore {
             job.risk_level = input.risk_level;
             job.summary_md = input.summary_md;
             job.walkthrough_layers = input.walkthrough_layers;
+            job.guideline_checks = input.guideline_checks;
             job.mermaid_diagram = input.mermaid_diagram;
             job.statechart_mermaid = input.statechart_mermaid;
             job.nitpicks = input.nitpicks;
@@ -239,7 +238,7 @@ impl IntentStore {
                     summary_md = ?5, walkthrough_layers_json = ?6, mermaid_diagram = ?7,
                     nitpicks_json = ?8, panel_models_json = ?9, agent_backend = ?10,
                     prompt_hash = ?11, error_msg = NULL, duration_ms = ?12, finished_at = ?13,
-                    statechart_mermaid = ?14
+                    statechart_mermaid = ?14, guideline_checks_json = ?15
                  WHERE id = ?1",
                 params![
                     &job.id,
@@ -256,6 +255,7 @@ impl IntentStore {
                     job.duration_ms,
                     now.to_rfc3339(),
                     &job.statechart_mermaid,
+                    serde_json::to_string(&job.guideline_checks)?,
                 ],
             )?;
             Ok((job.task_id.clone(), job))
@@ -504,10 +504,12 @@ fn row_to_review_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewJob> {
     let created_str: String = row.get(18)?;
     let finished_str: Option<String> = row.get(19)?;
     let statechart_mermaid: Option<String> = row.get(20)?;
+    let gc_json: String = row.get(21)?;
 
     let panel_models: Vec<String> = parse_json_col(5, &panel_json)?;
     let walkthrough_layers: Vec<WalkthroughFile> = parse_json_col(12, &layers_json)?;
     let nitpicks: Vec<String> = parse_json_col(14, &nitpicks_json)?;
+    let guideline_checks: Vec<GuidelineCheck> = parse_json_col(21, &gc_json)?;
 
     Ok(ReviewJob {
         id: row.get(0)?,
@@ -529,6 +531,7 @@ fn row_to_review_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewJob> {
             .transpose()?,
         summary_md: row.get(11)?,
         walkthrough_layers,
+        guideline_checks,
         mermaid_diagram: row.get(13)?,
         statechart_mermaid,
         nitpicks,

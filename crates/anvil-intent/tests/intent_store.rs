@@ -229,7 +229,7 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
         FindingConfidence, ReviewJobStatus, ReviewVerdict, RiskLevel, WalkthroughFile,
     };
 
-    // 1. Fresh DB initializes WAL mode and stamps PRAGMA user_version = 2.
+    // 1. Fresh DB initializes WAL mode and stamps PRAGMA user_version = 3.
     let dir = TempDir::new().expect("tempdir");
     let store = IntentStore::open(dir.path()).expect("open store");
     store.quick_check().expect("quick_check clean");
@@ -238,7 +238,7 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
     }
 
     // 2. Full review_jobs, extended findings, comments, and learnings roundtrip.
@@ -305,6 +305,7 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
                 layer: "Data/Store".to_string(),
                 summary: "Adds review_jobs table".to_string(),
             }],
+            guideline_checks: vec![],
             mermaid_diagram: Some("sequenceDiagram\nA->>B: review".to_string()),
             statechart_mermaid: Some("stateDiagram-v2\n[*] --> Active".to_string()),
             nitpicks: vec!["Consider helper rename".to_string()],
@@ -332,6 +333,8 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
         .open_finding(OpenFindingInput {
             task_id: Some(task.id.clone()),
             severity: FindingSeverity::High,
+            title: Some("Non-atomic read-then-write".to_string()),
+            guideline_ref: Some("REVIEW.md: Robustness & security".to_string()),
             file: "crates/anvil-intent/src/store.rs".to_string(),
             line: Some(120),
             line_end: Some(125),
@@ -348,6 +351,11 @@ fn review_jobs_comments_learnings_and_schema_version_work_end_to_end() {
         .expect("open rich finding");
     assert_eq!(f.category, FindingCategory::Concurrency);
     assert_eq!(f.line_end, Some(125));
+    assert_eq!(f.title.as_deref(), Some("Non-atomic read-then-write"));
+    assert_eq!(
+        f.guideline_ref.as_deref(),
+        Some("REVIEW.md: Robustness & security")
+    );
 
     let reanchored = store
         .reanchor_finding(&f.id, Some(124), Some(129), Some("blake3def".to_string()))
@@ -658,6 +666,7 @@ fn verify_steps_worker_config_and_schema_v2_migration_behave_safely() {
             risk_level: None,
             summary_md: Some("Migrated".to_string()),
             walkthrough_layers: vec![],
+            guideline_checks: vec![],
             mermaid_diagram: None,
             statechart_mermaid: Some("stateDiagram-v2\n[*] --> Ready".to_string()),
             nitpicks: vec![],
@@ -853,4 +862,146 @@ fn trust_zones_elevate_critical_quick_tasks_and_gate_auto_merge() {
     // get_card must fail closed when anvil.json is malformed rather than silently dropping trust_zones.
     std::fs::write(dir.path().join("anvil.json"), r#"{"command": ["sh"]}"#).unwrap();
     assert!(store.get_card("CRIT-1").is_err());
+}
+
+#[test]
+fn schema_v3_migrates_v2_findings_and_guideline_checks_safely() {
+    use anvil_intent::{
+        CompleteReviewJobInput, FindingSeverity, GuidelineCheck, GuidelineCheckStatus, IntentStore,
+        OpenFindingInput, ReviewJobStatus, ReviewVerdict,
+    };
+
+    let legacy_ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(legacy_ws.path().join(".anvil")).unwrap();
+    let db_path = legacy_ws.path().join(".anvil/state.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", 2i64).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE tasks (id TEXT PRIMARY KEY);
+             CREATE TABLE findings (
+                id TEXT PRIMARY KEY, task_id TEXT, severity TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'bug', confidence TEXT NOT NULL DEFAULT 'high',
+                file TEXT NOT NULL, line INTEGER, line_end INTEGER, mechanism TEXT NOT NULL,
+                repro_cmd TEXT, reviewer_model TEXT, hunk_hash TEXT, suggested_patch TEXT,
+                commit_sha TEXT, review_job_id TEXT, status TEXT NOT NULL, resolved_sha TEXT,
+                resolution_note TEXT, created_at TEXT NOT NULL, resolved_at TEXT
+             );
+             CREATE TABLE review_jobs (
+                id TEXT PRIMARY KEY, task_id TEXT, commit_sha TEXT, base_ref TEXT,
+                review_type TEXT NOT NULL, panel_models_json TEXT NOT NULL DEFAULT '[]',
+                agent_backend TEXT, status TEXT NOT NULL, verdict TEXT, effort_score INTEGER,
+                risk_level TEXT, summary_md TEXT, walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
+                mermaid_diagram TEXT, statechart_mermaid TEXT, nitpicks_json TEXT NOT NULL DEFAULT '[]',
+                prompt_hash TEXT, error_msg TEXT, duration_ms INTEGER, created_at TEXT NOT NULL,
+                finished_at TEXT
+             );
+             INSERT INTO findings (id, severity, file, line, mechanism, status, created_at)
+             VALUES (
+                'F-LEGACY',
+                'high',
+                'src/lib.rs',
+                12,
+                'Unbounded loop skips e.g. trailing bytes. Secondary details follow here.',
+                'open',
+                '2026-01-01T00:00:00Z'
+             );
+             INSERT INTO review_jobs (id, review_type, status, verdict, created_at)
+             VALUES ('REV-LEGACY', 'standard', 'completed', 'pass', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    // Read-only access on unmigrated v2 DB succeeds without upgrading schema.
+    let ro = IntentStore::open_readonly(legacy_ws.path()).unwrap();
+    let legacy_findings = ro.list_findings(None, true).unwrap();
+    assert_eq!(legacy_findings.len(), 1);
+    assert!(legacy_findings[0].title.is_none());
+    assert!(legacy_findings[0].guideline_ref.is_none());
+    assert_eq!(
+        legacy_findings[0].display_title(),
+        "Unbounded loop skips e.g. trailing bytes"
+    );
+    let legacy_jobs = ro.list_review_jobs(None, None).unwrap();
+    assert_eq!(legacy_jobs.len(), 1);
+    assert_eq!(legacy_jobs[0].status, ReviewJobStatus::Completed);
+    assert!(legacy_jobs[0].guideline_checks.is_empty());
+    drop(ro);
+
+    // Writable open migrates to v3 and persists title, guideline_ref, and guideline_checks.
+    let rw = IntentStore::open(legacy_ws.path()).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 3);
+    drop(conn);
+
+    let updated_job = rw
+        .complete_review_job(CompleteReviewJobInput {
+            id: "REV-LEGACY".to_string(),
+            verdict: ReviewVerdict::Pass,
+            effort_score: Some(2),
+            risk_level: None,
+            summary_md: Some("Migrated v3".to_string()),
+            walkthrough_layers: vec![],
+            guideline_checks: vec![GuidelineCheck {
+                guideline: "REVIEW.md: Robustness & security".to_string(),
+                status: GuidelineCheckStatus::Pass,
+                note: "Verified error handling".to_string(),
+            }],
+            mermaid_diagram: None,
+            statechart_mermaid: None,
+            nitpicks: vec![],
+            panel_models: None,
+            agent_backend: None,
+            prompt_hash: None,
+            duration_ms: Some(15),
+        })
+        .unwrap();
+    assert_eq!(updated_job.guideline_checks.len(), 1);
+    assert_eq!(
+        updated_job.guideline_checks[0].status,
+        GuidelineCheckStatus::Pass
+    );
+
+    let opened = rw
+        .open_finding(OpenFindingInput {
+            severity: FindingSeverity::Medium,
+            title: Some("  Check UTF-8 title clamping — café ☕  ".to_string()),
+            guideline_ref: Some("REVIEW.md: Keep tests minimal".to_string()),
+            file: "src/lib.rs".to_string(),
+            line: Some(4),
+            mechanism: "Full explanation".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        opened.title.as_deref(),
+        Some("Check UTF-8 title clamping — café ☕")
+    );
+    assert_eq!(
+        opened.guideline_ref.as_deref(),
+        Some("REVIEW.md: Keep tests minimal")
+    );
+    assert_eq!(
+        opened.display_title(),
+        "Check UTF-8 title clamping — café ☕"
+    );
+
+    let blank_title = rw
+        .open_finding(OpenFindingInput {
+            severity: FindingSeverity::Low,
+            title: Some("   ".to_string()),
+            guideline_ref: Some(" ".to_string()),
+            file: "src/lib.rs".to_string(),
+            mechanism: "Single headline spanning café ☕ ".repeat(6),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(blank_title.title.is_none());
+    assert!(blank_title.guideline_ref.is_none());
+    assert!(blank_title.display_title().ends_with('…'));
+    assert!(blank_title.display_title().chars().count() <= 96);
 }

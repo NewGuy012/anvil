@@ -380,6 +380,8 @@ pub fn ingest_review_output(
             OpenFindingInput {
                 task_id: task_id.clone(),
                 severity: cand.severity,
+                title: None,
+                guideline_ref: None,
                 file: cand.file,
                 line: cand.line,
                 line_end: cand.line_end,
@@ -424,6 +426,7 @@ pub fn ingest_review_output(
         risk_level,
         summary_md,
         walkthrough_layers,
+        guideline_checks: Vec::new(),
         mermaid_diagram,
         statechart_mermaid,
         nitpicks,

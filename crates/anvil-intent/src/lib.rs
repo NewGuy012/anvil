@@ -14,10 +14,10 @@ pub use glob::GlobMatcher;
 pub use model::{
     AnvilStats, AttentionState, CompleteReviewJobInput, CreateLearningInput, CreateTaskInput,
     EnqueueReviewJobInput, Finding, FindingCategory, FindingComment, FindingConfidence,
-    FindingSeverity, FindingStatus, IntentEvent, LearningRule, ListTasksFilter, OpenFindingInput,
-    RecordVerifyRunInput, ReviewJob, ReviewJobStatus, ReviewVerdict, RiskLevel, ScaleRoute, Task,
-    TaskCard, TaskMode, TaskStats, TaskStatus, TaskTier, UpdateTaskInput, VerifyRunRecord,
-    WalkthroughFile,
+    FindingSeverity, FindingStatus, GuidelineCheck, GuidelineCheckStatus, IntentEvent,
+    LearningRule, ListTasksFilter, OpenFindingInput, RecordVerifyRunInput, ReviewJob,
+    ReviewJobStatus, ReviewVerdict, RiskLevel, ScaleRoute, Task, TaskCard, TaskMode, TaskStats,
+    TaskStatus, TaskTier, UpdateTaskInput, VerifyRunRecord, WalkthroughFile,
 };
 pub use policy::{
     AgentBackendSpec, BenchmarkSpec, CommentGuardConfig, CustomVerifyStep, FeatureSpec,

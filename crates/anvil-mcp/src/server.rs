@@ -921,6 +921,8 @@ impl AnvilMcpServer {
                     OpenFindingInput {
                         task_id: p.task_id,
                         severity,
+                        title: None,
+                        guideline_ref: None,
                         file: p.file,
                         line: p.line,
                         line_end: p.line_end,

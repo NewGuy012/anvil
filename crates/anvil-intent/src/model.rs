@@ -450,6 +450,10 @@ pub struct Finding {
     pub severity: FindingSeverity,
     pub category: FindingCategory,
     pub confidence: FindingConfidence,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub guideline_ref: Option<String>,
     pub file: String,
     pub line: Option<u32>,
     pub line_end: Option<u32>,
@@ -467,11 +471,68 @@ pub struct Finding {
     pub resolved_at: Option<Timestamp>,
 }
 
+impl Finding {
+    /// Returns a concise 1-line human headline, falling back to the first sentence/line of `mechanism`.
+    pub fn display_title(&self) -> String {
+        if let Some(ref title) = self.title {
+            let norm = normalize_headline(title);
+            if !norm.is_empty() {
+                return clamp_headline(&norm, 96);
+            }
+        }
+        let norm = normalize_headline(&self.mechanism);
+        if let Some(pos) = first_sentence_break(&norm)
+            && norm[..pos].chars().count() >= 16
+            && norm[..pos].chars().count() <= 96
+        {
+            return norm[..pos].trim().to_string();
+        }
+        clamp_headline(&norm, 96)
+    }
+}
+
+fn normalize_headline(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn first_sentence_break(s: &str) -> Option<usize> {
+    for (idx, _) in s.match_indices(". ") {
+        let prefix = &s[..idx];
+        let lower = prefix.to_ascii_lowercase();
+        if ["e.g", "i.e", "etc", "vs"]
+            .iter()
+            .any(|abbr| lower.ends_with(abbr))
+        {
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+fn clamp_headline(s: &str, max_chars: usize) -> String {
+    if max_chars <= 1 || s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let cut_byte = s
+        .char_indices()
+        .nth(max_chars - 1)
+        .map_or(s.len(), |(idx, _)| idx);
+    let slice = &s[..cut_byte];
+    let snapped = slice
+        .rfind(' ')
+        .filter(|&pos| slice[..pos].chars().count() >= max_chars / 2)
+        .map_or(slice, |pos| &slice[..pos]);
+    format!("{}…", snapped.trim_end())
+}
+
 /// Input to open a new adversarial finding.
 #[derive(Debug, Clone, Default)]
 pub struct OpenFindingInput {
     pub task_id: Option<String>,
     pub severity: FindingSeverity,
+    pub title: Option<String>,
+    pub guideline_ref: Option<String>,
     pub file: String,
     pub line: Option<u32>,
     pub mechanism: String,
@@ -539,6 +600,25 @@ pub struct WalkthroughFile {
     pub summary: String,
 }
 
+define_str_enum! {
+    /// Compliance status for a single project guideline or acceptance criterion.
+    pub enum GuidelineCheckStatus {
+        Pass => ("pass"),
+        Fail => ("fail"),
+        Na => ("na", "n/a", "n_a"),
+    }
+    err: "guideline check status"
+}
+
+/// Compliance check entry emitted by a code review against `REVIEW.md` or acceptance criteria.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidelineCheck {
+    pub guideline: String,
+    pub status: GuidelineCheckStatus,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// Queued or completed review job persisted in `.anvil/state.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewJob {
@@ -555,6 +635,8 @@ pub struct ReviewJob {
     pub risk_level: Option<RiskLevel>,
     pub summary_md: Option<String>,
     pub walkthrough_layers: Vec<WalkthroughFile>,
+    #[serde(default)]
+    pub guideline_checks: Vec<GuidelineCheck>,
     pub mermaid_diagram: Option<String>,
     #[serde(default)]
     pub statechart_mermaid: Option<String>,
@@ -587,6 +669,7 @@ pub struct CompleteReviewJobInput {
     pub risk_level: Option<RiskLevel>,
     pub summary_md: Option<String>,
     pub walkthrough_layers: Vec<WalkthroughFile>,
+    pub guideline_checks: Vec<GuidelineCheck>,
     pub mermaid_diagram: Option<String>,
     pub statechart_mermaid: Option<String>,
     pub nitpicks: Vec<String>,

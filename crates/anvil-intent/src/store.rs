@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS findings (
     severity TEXT NOT NULL,
     category TEXT NOT NULL DEFAULT 'bug',
     confidence TEXT NOT NULL DEFAULT 'high',
+    title TEXT,
+    guideline_ref TEXT,
     file TEXT NOT NULL,
     line INTEGER,
     line_end INTEGER,
@@ -116,6 +118,7 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
     mermaid_diagram TEXT,
     statechart_mermaid TEXT,
+    guideline_checks_json TEXT NOT NULL DEFAULT '[]',
     nitpicks_json TEXT NOT NULL DEFAULT '[]',
     prompt_hash TEXT,
     error_msg TEXT,
@@ -150,11 +153,34 @@ const TASK_COLS: &str = "id, title, description, tier, mode, status, \
     revision, claimed_by, claim_expires_at, attention, attention_msg, handoff_note, closed_sha, close_evidence, \
     created_at, updated_at";
 
-pub(crate) const FINDING_COLS: &str = "id, task_id, severity, file, line, mechanism, repro_cmd, \
+const FINDING_COLS_BASE: &str = "id, task_id, severity, file, line, mechanism, repro_cmd, \
     reviewer_model, status, resolved_sha, resolution_note, created_at, resolved_at, \
     line_end, category, confidence, hunk_hash, suggested_patch, commit_sha, review_job_id";
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+pub(crate) fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let found = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|c| c == col);
+    Ok(found)
+}
+
+fn select_finding_cols(conn: &Connection) -> Result<String> {
+    let title_col = if table_has_column(conn, "findings", "title")? {
+        "title"
+    } else {
+        "NULL"
+    };
+    let guide_col = if table_has_column(conn, "findings", "guideline_ref")? {
+        "guideline_ref"
+    } else {
+        "NULL"
+    };
+    Ok(format!("{FINDING_COLS_BASE}, {title_col}, {guide_col}"))
+}
 
 /// Local-first system of record backed by `.anvil/state.db` and `.anvil/events.jsonl`.
 #[derive(Debug, Clone)]
@@ -870,19 +896,24 @@ impl IntentStore {
             let now = Timestamp::now();
             let category = input.category.unwrap_or_default();
             let confidence = input.confidence.unwrap_or_default();
+            let title = clean_opt_text(input.title);
+            let guideline_ref = clean_opt_text(input.guideline_ref);
 
             tx.execute(
                 "INSERT INTO findings (
-                    id, task_id, severity, category, confidence, file, line, line_end, mechanism,
-                    repro_cmd, reviewer_model, hunk_hash, suggested_patch, commit_sha, review_job_id,
-                    status, resolved_sha, resolution_note, created_at, resolved_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'open', NULL, NULL, ?16, NULL)",
+                    id, task_id, severity, category, confidence, title, guideline_ref,
+                    file, line, line_end, mechanism, repro_cmd, reviewer_model, hunk_hash,
+                    suggested_patch, commit_sha, review_job_id, status, resolved_sha,
+                    resolution_note, created_at, resolved_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'open', NULL, NULL, ?18, NULL)",
                 params![
                     &id,
                     &input.task_id,
                     input.severity.as_str(),
                     category.as_str(),
                     confidence.as_str(),
+                    &title,
+                    &guideline_ref,
                     &clean_file,
                     input.line.map(i64::from),
                     input.line_end.map(i64::from),
@@ -911,6 +942,8 @@ impl IntentStore {
                 severity: input.severity,
                 category,
                 confidence,
+                title,
+                guideline_ref,
                 file: clean_file,
                 line: input.line,
                 line_end: input.line_end,
@@ -946,8 +979,9 @@ impl IntentStore {
             return Ok(Vec::new());
         }
         let conn = self.connect()?;
+        let cols = select_finding_cols(&conn)?;
         let sql = format!(
-            "SELECT {FINDING_COLS} FROM findings
+            "SELECT {cols} FROM findings
              WHERE (?1 IS NULL OR task_id = ?1)
                AND (?2 = 0 OR status = 'open')
              ORDER BY created_at ASC, id ASC"
@@ -1181,21 +1215,33 @@ impl IntentStore {
 fn migrate_schema(conn: &Connection) -> Result<()> {
     let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if ver < SCHEMA_VERSION {
-        let mut stmt = conn.prepare("PRAGMA table_info(review_jobs)")?;
-        let has_statechart = stmt
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .any(|c| c == "statechart_mermaid");
-        drop(stmt);
-        if !has_statechart {
-            conn.execute(
-                "ALTER TABLE review_jobs ADD COLUMN statechart_mermaid TEXT",
-                [],
-            )?;
+        for (table, col, col_def) in [
+            ("review_jobs", "statechart_mermaid", "TEXT"),
+            (
+                "review_jobs",
+                "guideline_checks_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            ("findings", "title", "TEXT"),
+            ("findings", "guideline_ref", "TEXT"),
+        ] {
+            if !table_has_column(conn, table, col)? {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"),
+                    [],
+                )?;
+            }
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())
+}
+
+fn clean_opt_text(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
 }
 
 fn get_task_with_conn(conn: &Connection, id: &str) -> Result<Task> {
@@ -1206,7 +1252,8 @@ fn get_task_with_conn(conn: &Connection, id: &str) -> Result<Task> {
 }
 
 fn get_finding_with_conn(conn: &Connection, id: &str) -> Result<Finding> {
-    let sql = format!("SELECT {FINDING_COLS} FROM findings WHERE id = ?1");
+    let cols = select_finding_cols(conn)?;
+    let sql = format!("SELECT {cols} FROM findings WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_finding)
         .optional()?
         .ok_or_else(|| IntentError::FindingNotFound(id.to_string()))
@@ -1457,6 +1504,8 @@ fn row_to_finding(row: &rusqlite::Row<'_>) -> rusqlite::Result<Finding> {
         severity: parse_enum(&sev_str)?,
         category: parse_enum::<FindingCategory>(&category_str)?,
         confidence: parse_enum::<FindingConfidence>(&confidence_str)?,
+        title: row.get(20)?,
+        guideline_ref: row.get(21)?,
         file: row.get(3)?,
         line: line_i64.and_then(|v| u32::try_from(v).ok()),
         line_end: line_end_i64.and_then(|v| u32::try_from(v).ok()),

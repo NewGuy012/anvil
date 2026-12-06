@@ -2230,10 +2230,23 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("C", "Clean up"),
             ("L", "Back to issues"),
         ],
+        Tab::Findings
+            if app
+                .selected_finding_ref()
+                .is_some_and(|f| f.status == FindingStatus::Open) =>
+        {
+            &[
+                ("j/k", "Select"),
+                ("a", "Apply fix"),
+                ("x", "Mark fixed"),
+                ("f", "Open/All"),
+                ("t", "Task/All"),
+                ("L", "Summary"),
+            ]
+        }
         Tab::Findings => &[
             ("j/k", "Select"),
-            ("a", "Apply fix"),
-            ("x", "Mark fixed"),
+            ("c", "Comment"),
             ("f", "Open/All"),
             ("t", "Task/All"),
             ("L", "Summary"),

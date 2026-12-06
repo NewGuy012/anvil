@@ -167,15 +167,16 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     let backend = TestBackend::new(140, 40);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
 
-    // 1. Overview tab renders tasks, approval decision card, and live events.
+    // 1. Tasks tab renders tasks, next-step decision card, and plain-English activity.
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let overview_txt = buffer_text(&terminal);
     assert!(overview_txt.contains("anvil"));
-    assert!(overview_txt.contains("Approval Decision"));
-    assert!(overview_txt.contains("BLOCKED — OUT OF SCOPE"));
+    assert!(overview_txt.contains("Next Step"));
+    assert!(overview_txt.contains("BLOCKED — OUTSIDE ALLOWED FILES"));
     assert!(overview_txt.contains("SUP-1"));
     assert!(overview_txt.contains("Supervise worktree and findings"));
-    assert!(overview_txt.contains("task_created"));
+    assert!(overview_txt.contains("Task created"));
+    assert!(!overview_txt.contains("task_created"));
 
     // 2. Toggle mode (RO/RW) and cycle status directly via keybindings.
     handle_key_event(&mut app, key(KeyCode::Char('m')));
@@ -186,36 +187,42 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
         TaskStatus::InReview
     );
 
-    // 3. Switch to Worktrees tab and verify lease violation alert + override token.
+    // 3. Switch to Workspaces tab and verify human-readable scope alert + git safety unlock.
     handle_key_event(&mut app, key(KeyCode::Char('2')));
     assert_eq!(app.tab, Tab::Worktrees);
     handle_key_event(&mut app, key(KeyCode::Char('o')));
     assert!(app.active_override.is_some());
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let wt_txt = buffer_text(&terminal);
-    assert!(wt_txt.contains("Scope & Git Guard"));
-    assert!(wt_txt.contains("LEASE VIOLATION"));
-    assert!(wt_txt.contains("Active Git Override Token"));
+    assert!(wt_txt.contains("Workspace & Git Safety"));
+    assert!(wt_txt.contains("OUTSIDE ALLOWED FILES"));
+    assert!(wt_txt.contains("outside allowed files (src/owned.rs)"));
+    assert!(!wt_txt.contains("[\"src/owned.rs\"]"));
+    assert!(wt_txt.contains("Temporarily unlocked"));
+    assert!(wt_txt.contains("export ANVIL_GIT_OVERRIDE_TOKEN="));
 
-    // 4. Switch to Verify tab.
+    // 4. Switch to Checks tab.
     handle_key_event(&mut app, key(KeyCode::Char('3')));
     assert_eq!(app.tab, Tab::Verify);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let verify_txt = buffer_text(&terminal);
-    assert!(verify_txt.contains("Verification Verdict"));
+    assert!(verify_txt.contains("Check Results"));
     assert!(verify_txt.contains("Compile"));
-    assert!(verify_txt.contains("Verified Facts"));
+    assert!(verify_txt.contains("What Passed"));
 
-    // 5. Switch to Findings tab: check code hunk + patch preview, comment (`c`), walkthrough toggle (`L`), and resolve (`x`).
+    // 5. Switch to Review tab (defaults to open issues): check code hunk + patch preview, comment (`c`), summary (`L`), resolve (`x`), and history toggle (`f`).
     handle_key_event(&mut app, key(KeyCode::Char('4')));
     assert_eq!(app.tab, Tab::Findings);
+    assert!(app.findings_open_only);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let findings_txt = buffer_text(&terminal);
     assert!(findings_txt.contains(&finding.id));
-    assert!(findings_txt.contains("Review Decision"));
+    assert!(findings_txt.contains("Review Issues (open · all tasks)"));
+    assert!(findings_txt.contains("Selected Issue"));
     assert!(findings_txt.contains("Missing bounds check"));
-    assert!(findings_txt.contains("Code Context & Discussion"));
+    assert!(findings_txt.contains("Issue Details & Fix"));
     assert!(findings_txt.contains("+ pub fn ok() { let _checked = true; }"));
+    assert!(findings_txt.contains("[l] Mute rule"));
 
     // Add comment via `c` modal.
     handle_key_event(&mut app, key(KeyCode::Char('c')));
@@ -225,7 +232,7 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     handle_key_event(&mut app, key(KeyCode::Enter));
     assert_eq!(store.list_finding_comments(&finding.id).unwrap().len(), 1);
 
-    // Toggle walkthrough view via `L` and verify diagram + layer walkthrough render.
+    // Toggle summary view via `L` and verify diagram + layer summary render.
     handle_key_event(&mut app, key(KeyCode::Char('L')));
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let wt_view = buffer_text(&terminal);
@@ -239,13 +246,26 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     let all_f = store.list_findings(Some("SUP-1"), false).unwrap();
     assert_eq!(all_f[0].status, FindingStatus::Resolved);
 
-    // 6. Switch to Summary & PR tab.
+    // Default open-only filter shows calm all-clear state; pressing `f` shows resolved item calmly.
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let clear_txt = buffer_text(&terminal);
+    assert!(clear_txt.contains("All clear — 0 open issues (1 in history)."));
+    assert!(clear_txt.contains("ALL CLEAR"));
+
+    handle_key_event(&mut app, key(KeyCode::Char('f')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let history_txt = buffer_text(&terminal);
+    assert!(history_txt.contains("✓ [HIGH]"));
+    assert!(history_txt.contains("FIXED"));
+    assert!(!history_txt.contains("[a] Apply fix"));
+
+    // 6. Switch to Ship & PR tab.
     handle_key_event(&mut app, key(KeyCode::Char('5')));
     assert_eq!(app.tab, Tab::DoctorPr);
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let doc_txt = buffer_text(&terminal);
-    assert!(doc_txt.contains("HEALTHY"));
-    assert!(doc_txt.contains("PR Readiness"));
+    assert!(doc_txt.contains("ALL"));
+    assert!(doc_txt.contains("Ready to Ship?"));
     assert!(doc_txt.contains("## Outcome"));
 
     // 7. Create a new task through the interactive New Task modal (`n`).
@@ -268,7 +288,7 @@ fn tui_command_center_renders_all_tabs_and_executes_supervision_actions() {
     // 8. Help overlay and quit (`?`, `Esc`, `q`).
     handle_key_event(&mut app, key(KeyCode::Char('?')));
     terminal.draw(|f| ui::render(f, &app)).unwrap();
-    assert!(buffer_text(&terminal).contains("Keyboard Shortcuts"));
+    assert!(buffer_text(&terminal).contains("Shortcuts & Workflow"));
     handle_key_event(&mut app, key(KeyCode::Esc));
     handle_key_event(&mut app, key(KeyCode::Char('q')));
     assert!(app.should_quit);
@@ -424,8 +444,9 @@ fn tui_uninitialized_repo_prompts_and_initializes_on_uppercase_i() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let before = buffer_text(&terminal);
-    assert!(before.contains("REPO NOT INITIALIZED"), "{before}");
-    assert!(before.contains("Initialize repo"), "{before}");
+    assert!(before.contains("SETUP NEEDED"), "{before}");
+    assert!(before.contains("Set up repo"), "{before}");
+    assert!(before.contains("How Anvil Works"), "{before}");
 
     handle_key_event(&mut app, key(KeyCode::Char('I')));
     assert!(
@@ -442,7 +463,7 @@ fn tui_uninitialized_repo_prompts_and_initializes_on_uppercase_i() {
 
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let after = buffer_text(&terminal);
-    assert!(!after.contains("REPO NOT INITIALIZED"), "{after}");
+    assert!(!after.contains("SETUP NEEDED"), "{after}");
     assert!(after.contains("NO TASK SELECTED"), "{after}");
 }
 
@@ -549,14 +570,24 @@ fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope(
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let txt = buffer_text(&terminal);
 
-    // Decision card shows concise headline & guideline; detail pane renders full mechanism + inline -/+ diff.
+    // Decision card shows concise headline & guideline; detail pane puts What's Wrong, Suggested Fix, and Code Context before compact Details & Comments.
     assert!(txt.contains("Unwrap panics on non-numeric port"), "{txt}");
     assert!(txt.contains("REVIEW.md: Robustness & security"), "{txt}");
-    assert!(txt.contains("Finding & Guideline"), "{txt}");
+    assert!(txt.contains("What's Wrong"), "{txt}");
     assert!(txt.contains("TRAILING_MECHANISM_MARKER"), "{txt}");
     assert!(txt.contains("-     raw.parse().unwrap()"), "{txt}");
     assert!(txt.contains("+     raw.parse().unwrap_or(0)"), "{txt}");
     assert!(txt.contains("Older low finding"), "{txt}");
+    assert!(
+        !txt.contains("Parser unwrap needs error handling."),
+        "single-issue view should not dump full parent review summary: {txt}"
+    );
+    let fix_pos = txt.find("Suggested Fix").expect("Suggested Fix heading");
+    let ctx_pos = txt.find("Code Context").expect("Code Context heading");
+    let meta_pos = txt
+        .find("Details & Comments")
+        .expect("Details & Comments heading");
+    assert!(fix_pos < ctx_pos && ctx_pos < meta_pos, "{txt}");
 
     // Toggle task scope (`t`) hides TASK-OLD's finding in Tab 4 while keeping global badge count accurate.
     handle_key_event(&mut app, key(KeyCode::Char('J')));
@@ -572,7 +603,7 @@ fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope(
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let scoped_txt = buffer_text(&terminal);
     assert!(
-        scoped_txt.contains("Findings (all · TASK-NEW)"),
+        scoped_txt.contains("Review Issues (open · TASK-NEW)"),
         "{scoped_txt}"
     );
     assert!(!scoped_txt.contains("Older low finding"), "{scoped_txt}");
@@ -587,7 +618,7 @@ fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope(
         "summary clipped on 90x24: {compact_txt}"
     );
 
-    // Enqueue a newer Pending review job on TASK-OLD and verify Walkthrough (`L`) stays scoped to TASK-NEW's Completed job.
+    // Enqueue a newer Pending review job on TASK-OLD and verify Summary (`L`) stays scoped to TASK-NEW's Completed job.
     store
         .enqueue_review_job(anvil_intent::EnqueueReviewJobInput {
             task_id: Some("TASK-OLD".to_string()),
@@ -597,7 +628,7 @@ fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope(
         .unwrap();
     app.refresh().unwrap();
 
-    // Walkthrough view (`L`) resets scroll and renders Guideline Compliance checklist, then `j` scrolls detail without changing selected_finding.
+    // Summary view (`L`) resets scroll and renders Project Rules Checked checklist, then `j` scrolls detail without changing selected_finding.
     handle_key_event(&mut app, key(KeyCode::Char('J')));
     handle_key_event(&mut app, key(KeyCode::Char('L')));
     assert_eq!(
@@ -606,8 +637,12 @@ fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope(
     );
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let wt_txt = buffer_text(&terminal);
-    assert!(wt_txt.contains("Walkthrough (1 jobs)"), "{wt_txt}");
-    assert!(wt_txt.contains("Guideline Compliance"), "{wt_txt}");
+    assert!(wt_txt.contains("Changed Files (1 review)"), "{wt_txt}");
+    assert!(wt_txt.contains("Project Rules Checked"), "{wt_txt}");
+    assert!(
+        wt_txt.contains("Parser unwrap needs error handling."),
+        "{wt_txt}"
+    );
     assert!(wt_txt.contains("✕ FAIL"), "{wt_txt}");
     assert!(wt_txt.contains("✓ PASS"), "{wt_txt}");
 
@@ -616,6 +651,35 @@ fn tui_findings_tab_renders_full_mechanism_inline_diff_guideline_and_task_scope(
     assert_eq!(app.selected_finding, sel_before);
     assert!(
         app.detail_scroll > 0,
-        "j in walkthrough should scroll detail pane"
+        "j in summary view should scroll detail pane"
+    );
+}
+
+#[test]
+fn tui_long_finding_path_preserves_filename_in_narrow_sidebar() {
+    let repo = init_supervised_repo();
+    let root = repo.path();
+    let store = IntentStore::open(root).expect("open store");
+    store
+        .open_finding(OpenFindingInput {
+            severity: FindingSeverity::High,
+            title: Some("Slice panic on shrink".to_string()),
+            file: "crates/anvil-review/src/compact.rs".to_string(),
+            line: Some(298),
+            line_end: Some(307),
+            mechanism: "Slice start exceeds end.".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    handle_key_event(&mut app, key(KeyCode::Char('4')));
+    let backend = TestBackend::new(110, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let txt = buffer_text(&terminal);
+    assert!(
+        txt.contains("…/compact.rs:298-307"),
+        "filename and line range should stay visible in narrow sidebar: {txt}"
     );
 }

@@ -463,6 +463,55 @@ fn timestamp_rfc3339_and_glob_matcher_behave_accurately() {
     assert!(!gm.is_match("d1.toml"));
     assert!(GlobMatcher::compile_one("crates/[unclosed").is_err());
     assert!(GlobMatcher::compile_one("crates/{a,b").is_err());
+    assert!(GlobMatcher::compile_one("{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}").is_err());
+
+    let bounded_dir = TempDir::new().unwrap();
+    let bounded_file = bounded_dir.path().join("big.txt");
+    std::fs::write(&bounded_file, "abcdef").unwrap();
+    assert!(anvil_intent::read_bounded_file(&bounded_file, 4, "big").is_err());
+    #[cfg(unix)]
+    {
+        let sym = bounded_dir.path().join("sym.txt");
+        std::os::unix::fs::symlink(&bounded_file, &sym).unwrap();
+        assert!(anvil_intent::read_bounded_file(&sym, 64, "sym").is_err());
+    }
+
+    let glob_store = anvil_intent::IntentStore::open(bounded_dir.path()).unwrap();
+    assert!(
+        glob_store
+            .create_task(anvil_intent::CreateTaskInput {
+                title: "Bad glob".to_string(),
+                owned_paths: vec!["src/[bad".to_string()],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    let ok_task = glob_store
+        .create_task(anvil_intent::CreateTaskInput {
+            title: "Good glob".to_string(),
+            owned_paths: vec!["src/**".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        glob_store
+            .update_task(anvil_intent::UpdateTaskInput {
+                id: ok_task.id,
+                owned_paths: Some(vec!["src/{unclosed".to_string()]),
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(
+        glob_store
+            .add_learning(anvil_intent::CreateLearningInput {
+                path_glob: "crates/[bad".to_string(),
+                pattern: "x".to_string(),
+                rationale: "y".to_string(),
+                source_finding_id: None,
+            })
+            .is_err()
+    );
 }
 
 #[test]
@@ -611,43 +660,28 @@ fn verify_steps_worker_config_and_schema_v2_migration_behave_safely() {
     )
     .unwrap();
     assert!(load_worker_config(ws.path()).is_err());
+    std::fs::write(
+        ws.path().join(".anvil/worker.json"),
+        r#"{"panel_agents":[{"name":"bad","command":"","timeout_secs":0}]}"#,
+    )
+    .unwrap();
+    assert!(load_worker_config(ws.path()).is_err());
 
-    // Pre-migration v1 DB opens safely in read-only mode, then migrates to v2 with statechart_mermaid.
-    let v1_ws = TempDir::new().unwrap();
-    std::fs::create_dir_all(v1_ws.path().join(".anvil")).unwrap();
-    let db_path = v1_ws.path().join(".anvil/state.db");
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "PRAGMA user_version = 1;
-            CREATE TABLE tasks (id TEXT PRIMARY KEY);
-            CREATE TABLE review_jobs (
-                id TEXT PRIMARY KEY,
-                task_id TEXT,
-                commit_sha TEXT,
-                base_ref TEXT,
-                review_type TEXT NOT NULL,
-                panel_models_json TEXT NOT NULL DEFAULT '[]',
-                agent_backend TEXT,
-                status TEXT NOT NULL,
-                verdict TEXT,
-                effort_score INTEGER,
-                risk_level TEXT,
-                summary_md TEXT,
-                walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
-                mermaid_diagram TEXT,
-                nitpicks_json TEXT NOT NULL DEFAULT '[]',
-                prompt_hash TEXT,
-                error_msg TEXT,
-                duration_ms INTEGER,
-                created_at TEXT NOT NULL,
-                finished_at TEXT
-            );
-            INSERT INTO review_jobs (id, review_type, status, verdict, created_at)
-            VALUES ('REV-OLD', 'standard', 'completed', 'pass', '2026-01-01T00:00:00Z');",
-        )
-        .unwrap();
-    }
+    let (v1_ws, _db_path) = init_legacy_db(
+        1,
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY);
+         CREATE TABLE review_jobs (
+            id TEXT PRIMARY KEY, task_id TEXT, commit_sha TEXT, base_ref TEXT,
+            review_type TEXT NOT NULL, panel_models_json TEXT NOT NULL DEFAULT '[]',
+            agent_backend TEXT, status TEXT NOT NULL, verdict TEXT, effort_score INTEGER,
+            risk_level TEXT, summary_md TEXT, walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
+            mermaid_diagram TEXT, nitpicks_json TEXT NOT NULL DEFAULT '[]',
+            prompt_hash TEXT, error_msg TEXT, duration_ms INTEGER, created_at TEXT NOT NULL,
+            finished_at TEXT
+         );
+         INSERT INTO review_jobs (id, review_type, status, verdict, created_at)
+         VALUES ('REV-OLD', 'standard', 'completed', 'pass', '2026-01-01T00:00:00Z');",
+    );
 
     let ro = IntentStore::open_readonly(v1_ws.path()).unwrap();
     let legacy_jobs = ro.list_review_jobs(None, None).unwrap();
@@ -680,6 +714,16 @@ fn verify_steps_worker_config_and_schema_v2_migration_behave_safely() {
         updated.statechart_mermaid.as_deref(),
         Some("stateDiagram-v2\n[*] --> Ready")
     );
+}
+
+fn init_legacy_db(user_version: i64, sql: &str) -> (TempDir, std::path::PathBuf) {
+    let ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(ws.path().join(".anvil")).unwrap();
+    let db_path = ws.path().join(".anvil/state.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "user_version", user_version).unwrap();
+    conn.execute_batch(sql).unwrap();
+    (ws, db_path)
 }
 
 #[test]
@@ -1007,42 +1051,35 @@ fn schema_v3_migrates_v2_findings_and_guideline_checks_safely() {
 }
 
 #[test]
-fn schema_v1_without_statechart_or_v3_columns_reads_and_migrates_safely() {
+fn schema_v1_to_v3_without_v3_columns_reads_and_migrates_safely() {
     use anvil_intent::{IntentStore, ReviewJobStatus};
 
-    let v1_ws = TempDir::new().unwrap();
-    std::fs::create_dir_all(v1_ws.path().join(".anvil")).unwrap();
-    let db_path = v1_ws.path().join(".anvil/state.db");
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.pragma_update(None, "user_version", 1i64).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-             CREATE TABLE tasks (id TEXT PRIMARY KEY);
-             CREATE TABLE findings (
-                id TEXT PRIMARY KEY, task_id TEXT, severity TEXT NOT NULL,
-                category TEXT NOT NULL DEFAULT 'bug', confidence TEXT NOT NULL DEFAULT 'high',
-                file TEXT NOT NULL, line INTEGER, line_end INTEGER, mechanism TEXT NOT NULL,
-                repro_cmd TEXT, reviewer_model TEXT, hunk_hash TEXT, suggested_patch TEXT,
-                commit_sha TEXT, review_job_id TEXT, status TEXT NOT NULL, resolved_sha TEXT,
-                resolution_note TEXT, created_at TEXT NOT NULL, resolved_at TEXT
-             );
-             CREATE TABLE review_jobs (
-                id TEXT PRIMARY KEY, task_id TEXT, commit_sha TEXT, base_ref TEXT,
-                review_type TEXT NOT NULL, panel_models_json TEXT NOT NULL DEFAULT '[]',
-                agent_backend TEXT, status TEXT NOT NULL, verdict TEXT, effort_score INTEGER,
-                risk_level TEXT, summary_md TEXT, walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
-                mermaid_diagram TEXT, nitpicks_json TEXT NOT NULL DEFAULT '[]',
-                prompt_hash TEXT, error_msg TEXT, duration_ms INTEGER, created_at TEXT NOT NULL,
-                finished_at TEXT
-             );
-             INSERT INTO findings (id, severity, file, line, mechanism, status, created_at)
-             VALUES ('F-V1', 'medium', 'src/lib.rs', 3, 'Legacy v1 finding', 'open', '2026-01-01T00:00:00Z');
-             INSERT INTO review_jobs (id, review_type, status, verdict, created_at)
-             VALUES ('REV-V1', 'standard', 'completed', 'pass', '2026-01-01T00:00:00Z');",
-        )
-        .unwrap();
-    }
+    let (v1_ws, db_path) = init_legacy_db(
+        1,
+        "CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+         CREATE TABLE tasks (id TEXT PRIMARY KEY);
+         CREATE TABLE findings (
+            id TEXT PRIMARY KEY, task_id TEXT, severity TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'bug', confidence TEXT NOT NULL DEFAULT 'high',
+            file TEXT NOT NULL, line INTEGER, line_end INTEGER, mechanism TEXT NOT NULL,
+            repro_cmd TEXT, reviewer_model TEXT, hunk_hash TEXT, suggested_patch TEXT,
+            commit_sha TEXT, review_job_id TEXT, status TEXT NOT NULL, resolved_sha TEXT,
+            resolution_note TEXT, created_at TEXT NOT NULL, resolved_at TEXT
+         );
+         CREATE TABLE review_jobs (
+            id TEXT PRIMARY KEY, task_id TEXT, commit_sha TEXT, base_ref TEXT,
+            review_type TEXT NOT NULL, panel_models_json TEXT NOT NULL DEFAULT '[]',
+            agent_backend TEXT, status TEXT NOT NULL, verdict TEXT, effort_score INTEGER,
+            risk_level TEXT, summary_md TEXT, walkthrough_layers_json TEXT NOT NULL DEFAULT '[]',
+            mermaid_diagram TEXT, nitpicks_json TEXT NOT NULL DEFAULT '[]',
+            prompt_hash TEXT, error_msg TEXT, duration_ms INTEGER, created_at TEXT NOT NULL,
+            finished_at TEXT
+         );
+         INSERT INTO findings (id, severity, file, line, mechanism, status, created_at)
+         VALUES ('F-V1', 'medium', 'src/lib.rs', 3, 'Legacy v1 finding', 'open', '2026-01-01T00:00:00Z');
+         INSERT INTO review_jobs (id, review_type, status, verdict, created_at)
+         VALUES ('REV-V1', 'standard', 'completed', 'pass', '2026-01-01T00:00:00Z');",
+    );
 
     let ro = IntentStore::open_readonly(v1_ws.path()).unwrap();
     let f_list = ro.list_findings(None, true).unwrap();

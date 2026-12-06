@@ -10,6 +10,27 @@ fn anvil_bin() -> &'static str {
     env!("CARGO_BIN_EXE_anvil")
 }
 
+fn run_anvil(ws: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(anvil_bin())
+        .arg("--workspace")
+        .arg(ws)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("failed running anvil {:?}: {e}", args))
+}
+
+fn run_anvil_ok(ws: &Path, args: &[&str]) -> Vec<u8> {
+    let out = run_anvil(ws, args);
+    assert!(
+        out.status.success(),
+        "anvil {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
 fn init_git_repo() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     let root = dir.path();
@@ -47,11 +68,10 @@ fn cli_intent_git_guard_statusline_and_stats_end_to_end() {
     let repo = init_git_repo();
     let root = repo.path();
 
-    // 1. intent create
-    let create = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
+    // intent create
+    run_anvil_ok(
+        root,
+        &[
             "intent",
             "create",
             "--id",
@@ -60,27 +80,12 @@ fn cli_intent_git_guard_statusline_and_stats_end_to_end() {
             "Verify CLI workflow",
             "--tier",
             "standard",
-        ])
-        .output()
-        .expect("run anvil intent create");
-    assert!(
-        create.status.success(),
-        "{}",
-        String::from_utf8_lossy(&create.stderr)
+        ],
     );
 
-    // 2. git-guard blocks destructive reset and returns structured JSON
+    // git-guard blocks destructive reset and returns structured JSON
     fs::write(root.join("README.md"), "# modified\n").unwrap();
-    let guard = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
-            "git-guard",
-            "reset",
-            "--hard",
-        ])
-        .output()
-        .expect("run anvil git-guard");
+    let guard = run_anvil(root, &["git-guard", "reset", "--hard"]);
     assert!(!guard.status.success());
     let guard_json: Value =
         serde_json::from_slice(&guard.stdout).expect("stdout must be structured JSON");
@@ -208,52 +213,16 @@ fn cli_mcp_stdio_binary_handles_initialize_and_tools_list() {
 fn cli_doctor_passes_against_actual_workspace_root() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let out = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            workspace_root.to_str().unwrap(),
-            "doctor",
-            "--json",
-        ])
-        .output()
-        .expect("run anvil doctor");
-    assert!(
-        out.status.success(),
-        "anvil doctor failed on workspace: {}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let out = run_anvil_ok(workspace_root, &["doctor", "--json"]);
+    let report: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(report["ok"], true);
     assert_eq!(report["errors"].as_array().unwrap().len(), 0);
     assert_eq!(report["warnings"].as_array().unwrap().len(), 0);
 
     // `anvil init` on a fresh dir satisfies `anvil doctor` out of the box.
     let fresh = TempDir::new().unwrap();
-    let init = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            fresh.path().to_str().unwrap(),
-            "init",
-            "--json",
-        ])
-        .output()
-        .expect("run anvil init");
-    assert!(init.status.success());
-    let doc = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            fresh.path().to_str().unwrap(),
-            "doctor",
-            "--json",
-        ])
-        .output()
-        .expect("run anvil doctor on initialized dir");
-    assert!(
-        doc.status.success(),
-        "{}",
-        String::from_utf8_lossy(&doc.stdout)
-    );
+    run_anvil_ok(fresh.path(), &["init", "--json"]);
+    run_anvil_ok(fresh.path(), &["doctor", "--json"]);
 }
 
 #[test]
@@ -288,10 +257,9 @@ fn cli_review_ingest_stdin_and_statusline_roundtrip() {
     .trim()
     .to_string();
 
-    let default_enq = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
+    let default_enq = run_anvil_ok(
+        root,
+        &[
             "review",
             "enqueue",
             "--sha",
@@ -300,16 +268,10 @@ fn cli_review_ingest_stdin_and_statusline_roundtrip() {
             "main",
             "--subject",
             "add lib",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        default_enq.status.success(),
-        "{}",
-        String::from_utf8_lossy(&default_enq.stderr)
+        ],
     );
     assert_eq!(
-        serde_json::from_slice::<Value>(&default_enq.stdout).unwrap(),
+        serde_json::from_slice::<Value>(&default_enq).unwrap(),
         Value::Null,
         "default config must not auto-enqueue commit reviews"
     );
@@ -320,10 +282,9 @@ fn cli_review_ingest_stdin_and_statusline_roundtrip() {
     )
     .unwrap();
 
-    let enq = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
+    let enq = run_anvil_ok(
+        root,
+        &[
             "review",
             "enqueue",
             "--sha",
@@ -332,22 +293,13 @@ fn cli_review_ingest_stdin_and_statusline_roundtrip() {
             "main",
             "--subject",
             "add lib",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        enq.status.success(),
-        "{}",
-        String::from_utf8_lossy(&enq.stderr)
+        ],
     );
-    let enq_json: Value = serde_json::from_slice(&enq.stdout).unwrap();
+    let enq_json: Value = serde_json::from_slice(&enq).unwrap();
     let job_id = enq_json["id"].as_str().unwrap().to_string();
 
-    let sl = Command::new(anvil_bin())
-        .args(["--workspace", root.to_str().unwrap(), "statusline"])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&sl.stdout).contains("rev: 1 pending"));
+    let sl = run_anvil_ok(root, &["statusline"]);
+    assert!(String::from_utf8_lossy(&sl).contains("rev: 1 pending"));
 
     let rev_json = serde_json::json!({
         "effort_score": 2,
@@ -401,14 +353,8 @@ fn cli_review_ingest_stdin_and_statusline_roundtrip() {
 fn cli_init_installs_hooks_runs_doctor_and_respects_flags() {
     let dir = init_git_repo();
 
-    let no_hooks_out = Command::new(anvil_bin())
-        .arg("--workspace")
-        .arg(dir.path())
-        .args(["init", "--no-hooks"])
-        .output()
-        .unwrap();
-    assert!(no_hooks_out.status.success(), "{:?}", no_hooks_out);
-    let stdout = String::from_utf8_lossy(&no_hooks_out.stdout);
+    let no_hooks_out = run_anvil_ok(dir.path(), &["init", "--no-hooks"]);
+    let stdout = String::from_utf8_lossy(&no_hooks_out);
     assert!(
         stdout.contains("anvil hooks: skipped (--no-hooks)"),
         "{stdout}"
@@ -416,14 +362,8 @@ fn cli_init_installs_hooks_runs_doctor_and_respects_flags() {
     assert!(stdout.contains("anvil doctor: ok=true"), "{stdout}");
     assert!(!dir.path().join(".git/hooks/pre-commit").exists());
 
-    let json_out = Command::new(anvil_bin())
-        .arg("--workspace")
-        .arg(dir.path())
-        .args(["init", "--json"])
-        .output()
-        .unwrap();
-    assert!(json_out.status.success(), "{:?}", json_out);
-    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let json_out = run_anvil_ok(dir.path(), &["init", "--json"]);
+    let report: Value = serde_json::from_slice(&json_out).unwrap();
     let hooks: Vec<&str> = report["hooks_installed"]
         .as_array()
         .unwrap()
@@ -438,14 +378,8 @@ fn cli_init_installs_hooks_runs_doctor_and_respects_flags() {
     assert!(dir.path().join(".git/hooks/post-commit").exists());
     assert!(!dir.path().join(".git/hooks/pre-push").exists());
 
-    let push_out = Command::new(anvil_bin())
-        .arg("--workspace")
-        .arg(dir.path())
-        .args(["init", "--pre-push", "--json"])
-        .output()
-        .unwrap();
-    assert!(push_out.status.success(), "{:?}", push_out);
-    let push_report: Value = serde_json::from_slice(&push_out.stdout).unwrap();
+    let push_out = run_anvil_ok(dir.path(), &["init", "--pre-push", "--json"]);
+    let push_report: Value = serde_json::from_slice(&push_out).unwrap();
     let push_hooks: Vec<&str> = push_report["hooks_installed"]
         .as_array()
         .unwrap()
@@ -471,6 +405,7 @@ fn cli_git_guard_sanitizes_git_config_env_variables() {
         .arg(dir.path())
         .args(["git-guard", "--", "wipe"])
         .env("GIT_CONFIG", "/dev/null")
+        .env("GIT_DIR", "/nonexistent")
         .output()
         .unwrap();
     assert!(!blocked.status.success());
@@ -494,10 +429,7 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
     let dir = init_git_repo();
     let root = dir.path();
 
-    Command::new(anvil_bin())
-        .args(["--workspace", root.to_str().unwrap(), "init", "--no-hooks"])
-        .status()
-        .unwrap();
+    run_anvil_ok(root, &["init", "--no-hooks"]);
 
     fs::create_dir_all(root.join("src/auth")).unwrap();
     fs::create_dir_all(root.join("src/billing")).unwrap();
@@ -541,53 +473,20 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
         .unwrap();
 
     // `anvil ctx pack --feature auth` emits XML containing only `login` + feature_map metadata.
-    let ctx_out = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
-            "ctx",
-            "pack",
-            "--feature",
-            "auth",
-        ])
-        .output()
-        .unwrap();
-    assert!(ctx_out.status.success(), "{:?}", ctx_out);
-    let xml = String::from_utf8_lossy(&ctx_out.stdout);
+    let ctx_out = run_anvil_ok(root, &["ctx", "pack", "--feature", "auth"]);
+    let xml = String::from_utf8_lossy(&ctx_out);
     assert!(xml.contains("login"));
     assert!(!xml.contains("bill"));
     assert!(xml.contains("<feature_map name=\"auth\""));
 
     // `anvil worktree open <id> --feature auth` attaches feature paths as owned_paths lease.
-    let create_out = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
-            "intent",
-            "create",
-            "--id",
-            "FEAT-1",
-            "--title",
-            "Feature task",
-        ])
-        .output()
-        .unwrap();
-    assert!(create_out.status.success(), "{:?}", create_out);
+    run_anvil_ok(
+        root,
+        &["intent", "create", "--id", "FEAT-1", "--title", "Feature task"],
+    );
 
-    let wt_out = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
-            "worktree",
-            "open",
-            "FEAT-1",
-            "--feature",
-            "auth",
-        ])
-        .output()
-        .unwrap();
-    assert!(wt_out.status.success(), "{:?}", wt_out);
-    let lease: Value = serde_json::from_slice(&wt_out.stdout).unwrap();
+    let wt_out = run_anvil_ok(root, &["worktree", "open", "FEAT-1", "--feature", "auth"]);
+    let lease: Value = serde_json::from_slice(&wt_out).unwrap();
     let owned: Vec<&str> = lease["owned_paths"]
         .as_array()
         .unwrap()
@@ -597,23 +496,8 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
     assert_eq!(owned, vec!["src/auth/**"]);
 
     // `anvil doctor --garden --json` passes on clean fixture and includes `garden` summary.
-    let doc_out = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
-            "doctor",
-            "--garden",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        doc_out.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&doc_out.stdout),
-        String::from_utf8_lossy(&doc_out.stderr)
-    );
-    let report: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    let doc_out = run_anvil_ok(root, &["doctor", "--garden", "--json"]);
+    let report: Value = serde_json::from_slice(&doc_out).unwrap();
     assert_eq!(report["ok"], true);
     assert!(report["garden"].is_object());
     assert_eq!(
@@ -630,10 +514,9 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
         r#"{"trust_zones":{"critical_paths":["src/auth/**"]}}"#,
     )
     .unwrap();
-    let crit_create = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
+    let crit_create = run_anvil_ok(
+        root,
+        &[
             "intent",
             "create",
             "--id",
@@ -644,11 +527,9 @@ fn cli_feature_map_scoping_and_doctor_garden_end_to_end() {
             "quick",
             "--own",
             "src/auth/mod.rs",
-        ])
-        .output()
-        .unwrap();
-    assert!(crit_create.status.success());
-    let created_json: Value = serde_json::from_slice(&crit_create.stdout).unwrap();
+        ],
+    );
+    let created_json: Value = serde_json::from_slice(&crit_create).unwrap();
     assert_eq!(created_json["scale_route"]["tier"], "standard");
     assert_eq!(created_json["scale_route"]["trust_zone"], "critical");
     assert_eq!(created_json["scale_route"]["auto_merge_allowed"], false);
@@ -676,10 +557,9 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
         .status()
         .unwrap();
 
-    Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
+    run_anvil_ok(
+        root,
+        &[
             "intent",
             "create",
             "--id",
@@ -688,14 +568,12 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
             "Harden port parsing",
             "--tier",
             "standard",
-        ])
-        .status()
-        .unwrap();
+        ],
+    );
 
-    let open_low = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
+    run_anvil_ok(
+        root,
+        &[
             "finding",
             "open",
             "--task",
@@ -712,10 +590,8 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
             "1",
             "--mechanism",
             "Function name could be clearer.",
-        ])
-        .output()
-        .unwrap();
-    assert!(open_low.status.success());
+        ],
+    );
 
     let rev_json = serde_json::json!({
         "verdict": "fail",
@@ -769,12 +645,8 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
         .to_string();
 
     // Default `anvil finding list` prints human-readable report sorted by severity.
-    let list_text_out = Command::new(anvil_bin())
-        .args(["--workspace", root.to_str().unwrap(), "finding", "list"])
-        .output()
-        .unwrap();
-    assert!(list_text_out.status.success());
-    let list_txt = String::from_utf8_lossy(&list_text_out.stdout);
+    let list_text_out = run_anvil_ok(root, &["finding", "list"]);
+    let list_txt = String::from_utf8_lossy(&list_text_out);
     assert!(list_txt.contains("OPEN (2)"), "{list_txt}");
     assert!(
         list_txt.contains("Unwrap panics on malformed input"),
@@ -789,10 +661,9 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
     assert!(crit_pos < low_pos, "critical should render before low");
 
     // `--json` + `--severity` filter returns JSON array.
-    let list_json_out = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
+    let list_json_out = run_anvil_ok(
+        root,
+        &[
             "finding",
             "list",
             "--severity",
@@ -800,27 +671,15 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
             "--status",
             "open",
             "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(list_json_out.status.success());
-    let filtered: Vec<Value> = serde_json::from_slice(&list_json_out.stdout).unwrap();
+        ],
+    );
+    let filtered: Vec<Value> = serde_json::from_slice(&list_json_out).unwrap();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0]["id"], crit_id);
 
     // `anvil finding show <ID>` displays full context, -/+ patch diff, and guideline.
-    let show_out = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
-            "finding",
-            "show",
-            &crit_id,
-        ])
-        .output()
-        .unwrap();
-    assert!(show_out.status.success());
-    let show_txt = String::from_utf8_lossy(&show_out.stdout);
+    let show_out = run_anvil_ok(root, &["finding", "show", &crit_id]);
+    let show_txt = String::from_utf8_lossy(&show_out);
     assert!(
         show_txt.contains("-   2 │     \"8080\".parse().unwrap()"),
         "{show_txt}"
@@ -835,29 +694,15 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
     );
 
     // `anvil review status` and `anvil review show` default to human-readable output + `--json` opt-in.
-    let rev_status = Command::new(anvil_bin())
-        .args(["--workspace", root.to_str().unwrap(), "review", "status"])
-        .output()
-        .unwrap();
-    assert!(rev_status.status.success());
-    let rev_status_txt = String::from_utf8_lossy(&rev_status.stdout);
+    let rev_status = run_anvil_ok(root, &["review", "status"]);
+    let rev_status_txt = String::from_utf8_lossy(&rev_status);
     assert!(
         rev_status_txt.contains("guidelines=1 pass/1 fail"),
         "{rev_status_txt}"
     );
 
-    let rev_show = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
-            "review",
-            "show",
-            &rev_id,
-        ])
-        .output()
-        .unwrap();
-    assert!(rev_show.status.success());
-    let rev_show_txt = String::from_utf8_lossy(&rev_show.stdout);
+    let rev_show = run_anvil_ok(root, &["review", "show", &rev_id]);
+    let rev_show_txt = String::from_utf8_lossy(&rev_show);
     assert!(
         rev_show_txt.contains("Guideline Compliance:"),
         "{rev_show_txt}"
@@ -871,19 +716,8 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
         "{rev_show_txt}"
     );
 
-    let rev_show_json = Command::new(anvil_bin())
-        .args([
-            "--workspace",
-            root.to_str().unwrap(),
-            "review",
-            "show",
-            &rev_id,
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(rev_show_json.status.success());
-    let parsed_job: Value = serde_json::from_slice(&rev_show_json.stdout).unwrap();
+    let rev_show_json = run_anvil_ok(root, &["review", "show", &rev_id, "--json"]);
+    let parsed_job: Value = serde_json::from_slice(&rev_show_json).unwrap();
     assert_eq!(parsed_job["id"], rev_id);
     assert_eq!(parsed_job["guideline_checks"].as_array().unwrap().len(), 2);
 }

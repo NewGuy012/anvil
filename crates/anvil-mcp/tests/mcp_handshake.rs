@@ -393,4 +393,21 @@ fn mcp_finding_open_and_list_support_guidelines_filters_and_markdown() {
     assert_eq!(json_list[0]["severity"], "critical");
     assert_eq!(json_list[0]["title"], "Unchecked path traversal");
     assert_eq!(json_list[1]["severity"], "low");
+
+    // Oversized JSON-RPC frame (>8 MiB) returns -32700 parse error and keeps serving subsequent frames.
+    let huge = vec![b'x'; 8 * 1024 * 1024 + 64];
+    let mut mixed = huge;
+    mixed.push(b'\n');
+    mixed.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n");
+    let mut out = Vec::new();
+    server.serve_io(Cursor::new(mixed), &mut out).unwrap();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["error"]["code"], -32700);
+    assert_eq!(lines[1]["id"], 99);
 }

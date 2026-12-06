@@ -295,7 +295,6 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         None
     };
 
-    // Run anti-tautology test checks across changed Rust, Python, and TypeScript test files.
     let lint_scope = if opts.scan_all_tests {
         full_scope.as_ref().unwrap_or(&base_scope)
     } else {
@@ -365,7 +364,7 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         );
     }
 
-    // Verify source integrity after built-in checks before running custom artifact-producing steps.
+    // Verify source integrity before running custom artifact-producing steps.
     let (source_after, _) = compute_repo_blake3s(&target_root, &head_sha, false)?;
     let mid_run_mutated = source_before != source_after;
 
@@ -484,7 +483,6 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         blocker,
     };
 
-    // Persist report JSON atomically (scoped/task runs only stamp latest.json when workspace-wide).
     let report_json = serde_json::to_string_pretty(&report)?;
     if opts.task_id.is_none() && opts.package.is_none() {
         write_verify_file(
@@ -503,7 +501,6 @@ pub fn verify_run(workspace_root: impl AsRef<Path>, opts: VerifyOptions) -> Resu
         )?;
     }
 
-    // Record metrics into IntentStore.
     let store = IntentStore::open(workspace_root)?;
     store.record_verify_run(RecordVerifyRunInput {
         task_id: opts.task_id,
@@ -1374,7 +1371,6 @@ fn parse_python_test_output(output: &str) -> (i64, i64, i64, Vec<String>) {
     let mut ignored = 0i64;
     let mut failing = Vec::new();
 
-    // Unittest state
     let mut unittest_ran: Option<i64> = None;
     let mut unittest_status_seen = false;
     let mut unittest_skipped = 0i64;

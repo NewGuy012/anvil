@@ -301,6 +301,44 @@ fn git_guard_blocks_destructive_ops_with_status_and_allows_valid_override() {
     )
     .expect("check cross-dir token");
     assert!(matches!(cross_dir, GuardDecision::Block(_)));
+
+    // Aliases carrying global flags or chaining to destructive ops must be blocked.
+    run_git(root, &["config", "alias.sneaky", "-C . reset --hard"]);
+    run_git(
+        root,
+        &["config", "alias.evilcfg", "-c core.fsmonitor=id status"],
+    );
+    run_git(root, &["config", "alias.chaina", "chainb"]);
+    run_git(root, &["config", "alias.chainb", "reset --hard"]);
+    for alias in ["sneaky", "evilcfg", "chaina"] {
+        assert!(
+            matches!(
+                check_git_command(root, &[alias.into()], None).unwrap(),
+                GuardDecision::Block(_)
+            ),
+            "alias `{alias}` must be blocked"
+        );
+    }
+
+    // Symlinked override token file must be rejected/ignored.
+    #[cfg(unix)]
+    {
+        let sym_tok = other_dir.path().join(".anvil/override_token.json");
+        let bad_dir = TempDir::new().unwrap();
+        let bad_tok_path = bad_dir.path().join(".anvil/override_token.json");
+        fs::create_dir_all(bad_tok_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&sym_tok, &bad_tok_path).unwrap();
+        assert!(issue_override_token(bad_dir.path(), 60).is_err());
+        assert!(matches!(
+            check_git_command(
+                bad_dir.path(),
+                &["reset".into(), "--hard".into()],
+                Some(&other_tok.token)
+            )
+            .unwrap(),
+            GuardDecision::Block(_)
+        ));
+    }
 }
 
 #[test]

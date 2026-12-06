@@ -756,6 +756,58 @@ fn verify_catches_python_and_typescript_zero_assertion_tests() {
     assert_eq!(py_viols.len(), 1);
     assert_eq!(py_viols[0].kind, LintViolationKind::ZeroAssertions);
     assert_eq!(py_viols[0].test_name, "test_nothing");
+
+    // 3. Multi-module Python import + TS `//` inside URL string policy lint checks.
+    fs::create_dir_all(py_root.join("src")).unwrap();
+    fs::write(
+        py_root.join("src/mod.py"),
+        "import os, forbidden_pkg as f\n",
+    )
+    .unwrap();
+    fs::write(
+        py_root.join("src/ok.ts"),
+        "export const endpoint = \"https://example.com/api\";\n",
+    )
+    .unwrap();
+    fs::write(
+        py_root.join("src/bad.ts"),
+        "const u = \"https://example.com\"; const x = require(\"forbidden_pkg\");\nvoid u;\nvoid x;\n",
+    )
+    .unwrap();
+    let lint_pol = anvil_intent::parse_repo_policy_str(
+        r#"{
+            "comment_guard": { "forbid_inline_comments": true },
+            "structural_rules": [{
+                "id": "no-forbidden",
+                "files": ["src/**"],
+                "forbid_imports": ["forbidden_pkg"],
+                "remediation": "Remove forbidden_pkg."
+            }]
+        }"#,
+    )
+    .unwrap();
+    let script_viols = anvil_verify::lint_policy_in_diff(
+        py_root,
+        py_root,
+        &lint_pol,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        script_viols
+            .iter()
+            .any(|v| v.file == "src/mod.py" && v.rule_id == "no-forbidden"),
+        "multi-module Python import missed: {script_viols:?}"
+    );
+    assert!(
+        script_viols
+            .iter()
+            .any(|v| v.file == "src/bad.ts" && v.rule_id == "no-forbidden"),
+        "TS URL string truncated import line: {script_viols:?}"
+    );
+    assert!(!script_viols.iter().any(|v| v.file == "src/ok.ts"));
 }
 
 #[test]
@@ -1063,4 +1115,27 @@ fn cargo_subtable_dependencies_and_artifact_status_symlinks_are_rejected() {
     )
     .unwrap();
     assert!(full_scan.clean_stamp);
+
+    // Verbose custom verify step exceeding DEFAULT_MAX_OUTPUT_BYTES drains safely without blocking.
+    fs::write(
+        asset_root.join("anvil.json"),
+        r#"{"verify_steps":[{"name":"loud-step","kind":"runtime","profiles":["standard"]}]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(asset_root.join(".anvil")).unwrap();
+    fs::write(
+        asset_root.join(".anvil/worker.json"),
+        r#"{"verify_commands":{"loud-step":{"command":["/bin/sh","-c","head -c 3000000 /dev/zero | tr '\\0' 'x'"],"timeout_secs":15}}}"#,
+    )
+    .unwrap();
+    let loud_rep = verify_run(asset_root, VerifyOptions::default()).unwrap();
+    assert!(
+        loud_rep
+            .checks
+            .steps
+            .iter()
+            .any(|s| s.label == "loud-step" && s.passed),
+        "{:?}",
+        loud_rep.checks.steps
+    );
 }

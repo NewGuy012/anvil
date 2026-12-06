@@ -138,7 +138,6 @@ pub fn compact_findings(
             sha
         };
 
-        // 1. Consolidate duplicates against already-kept open findings.
         if let Some(primary) = kept.iter().find(|k| {
             k.file == f.file
                 && lines_overlap(k.line, k.line_end, f.line, f.line_end, 3)
@@ -163,7 +162,6 @@ pub fn compact_findings(
             continue;
         }
 
-        // 2. Validate path containment/symlinks, then resolve findings targeting removed files.
         let safe_rel = safe_rel_path(&target_root, Path::new(&f.file))?;
         let abs = target_root.join(&safe_rel);
         if !abs.is_file() {
@@ -188,7 +186,6 @@ pub fn compact_findings(
         let content = fs::read_to_string(&abs)?;
         let lines: Vec<&str> = content.lines().collect();
 
-        // 3. If hunk hash still matches at the original anchor, the code is unchanged.
         if let (Some(line), Some(expected_hash)) = (f.line, f.hunk_hash.as_deref()) {
             let end = f.line_end.unwrap_or(line).max(line);
             if hash_lines_slice(&lines, line, Some(end)).as_deref() == Some(expected_hash) {
@@ -203,7 +200,6 @@ pub fn compact_findings(
             }
         }
 
-        // 4. Detect if `suggested_patch` is present near the anchored lines.
         if let Some(ref patch) = f.suggested_patch
             && patch_already_present(&lines, f.line, patch)
         {
@@ -225,7 +221,6 @@ pub fn compact_findings(
             continue;
         }
 
-        // 5. Try sliding re-anchor if lines shifted without modifying the target hunk.
         if let (Some(line), Some(expected_hash)) = (f.line, f.hunk_hash.as_deref()) {
             let end = f.line_end.unwrap_or(line).max(line);
             let span = end - line + 1;

@@ -135,7 +135,6 @@ pub struct App {
     pub modal: ModalState,
     pub should_quit: bool,
 
-    // Snapshot state
     pub tasks: Vec<Task>,
     pub selected_task: usize,
     pub worktrees: Vec<WorktreeRow>,
@@ -160,13 +159,11 @@ pub struct App {
     pub anvil_stats: Option<AnvilStats>,
     pub recent_events: Vec<IntentEvent>,
 
-    // Scrolling & UI feedback
     pub detail_scroll: u16,
     pub banner_message: String,
     pub banner_is_error: bool,
     pub tick_count: u64,
 
-    // Async verify runner
     pub verifying: bool,
     verify_tx: mpsc::Sender<std::result::Result<VerifyReport, String>>,
     verify_rx: mpsc::Receiver<std::result::Result<VerifyReport, String>>,

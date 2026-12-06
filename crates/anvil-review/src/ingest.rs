@@ -143,7 +143,6 @@ pub fn extract_json_payload(raw_text: &str) -> Result<RawReviewOutput> {
         return Ok(parsed);
     }
 
-    // Try all fenced code blocks (preferring ```json blocks).
     let mut json_blocks = Vec::new();
     let mut other_blocks = Vec::new();
     let mut search = trimmed;
@@ -171,7 +170,6 @@ pub fn extract_json_payload(raw_text: &str) -> Result<RawReviewOutput> {
         }
     }
 
-    // Fallback: outermost `{ ... }` object slice
     if let (Some(l), Some(r)) = (trimmed.find('{'), trimmed.rfind('}'))
         && r > l
     {
@@ -223,7 +221,6 @@ pub fn ingest_review_output(
         .unwrap_or_else(|| "standard".to_string());
     let exhaustive = review_type == "exhaustive";
 
-    // Merge walkthrough layers, summaries, diagrams, nitpicks, and effort/risk across panel.
     let mut effort_score: Option<u8> = None;
     let mut risk_level: Option<RiskLevel> = None;
     let mut summaries = Vec::new();

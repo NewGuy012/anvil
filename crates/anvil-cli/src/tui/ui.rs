@@ -246,10 +246,11 @@ fn render_modal_box(
 }
 
 fn action_hints_line(hints: &[(&str, &str)]) -> Line<'static> {
+    let gap = if hints.len() >= 5 { "  " } else { "   " };
     let mut spans = Vec::with_capacity(hints.len() * 3);
     for (idx, (key, label)) in hints.iter().enumerate() {
         if idx > 0 {
-            spans.push(Span::raw("   "));
+            spans.push(Span::raw(gap));
         }
         spans.push(Span::styled(
             format!("[{key}]"),
@@ -708,36 +709,30 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn how_anvil_works_lines() -> Vec<Line<'static>> {
     vec![
         section_heading("How Anvil Works"),
-        Line::from(vec![
-            Span::styled(
-                "  1. Create a task [n]        ",
-                Style::default().fg(INFO_FG),
-            ),
-            Span::styled(
-                "Give the AI a goal and choose which files it may edit.",
-                Style::default().fg(TEXT_SOFT),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "  2. Open a workspace [w]     ",
-                Style::default().fg(INFO_FG),
-            ),
-            Span::styled(
-                "AI edits in an isolated copy so your main branch stays clean.",
-                Style::default().fg(TEXT_SOFT),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "  3. Run checks [v] & [A]     ",
-                Style::default().fg(INFO_FG),
-            ),
-            Span::styled(
-                "Confirm build, lint, and tests pass, then press [A] to approve.",
-                Style::default().fg(TEXT_SOFT),
-            ),
-        ]),
+        Line::from(Span::styled(
+            "  1. Create a task [n]",
+            Style::default().fg(INFO_FG),
+        )),
+        Line::from(Span::styled(
+            "     Give the AI a goal and choose which files it may edit.",
+            Style::default().fg(TEXT_SOFT),
+        )),
+        Line::from(Span::styled(
+            "  2. Open a workspace [w]",
+            Style::default().fg(INFO_FG),
+        )),
+        Line::from(Span::styled(
+            "     Isolate AI edits so your main branch stays untouched.",
+            Style::default().fg(TEXT_SOFT),
+        )),
+        Line::from(Span::styled(
+            "  3. Run checks [v] & Approve [A]",
+            Style::default().fg(INFO_FG),
+        )),
+        Line::from(Span::styled(
+            "     Confirm build and tests pass, then press [A] to approve.",
+            Style::default().fg(TEXT_SOFT),
+        )),
     ]
 }
 
@@ -1590,10 +1585,10 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
             if f.suggested_patch.is_some() {
                 actions.push(("a", "Apply fix"));
             }
-            actions.push(("x", "Mark fixed"));
+            actions.push(("x", "Fixed"));
             actions.push(("W", "Ignore"));
             actions.push(("c", "Comment"));
-            actions.push(("l", "Mute similar"));
+            actions.push(("l", "Mute rule"));
         } else {
             actions.push(("c", "Comment"));
             actions.push(("f", "Open/All"));

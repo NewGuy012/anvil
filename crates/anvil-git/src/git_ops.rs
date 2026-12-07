@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use anvil_intent::validate_safe_token;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
@@ -45,7 +47,8 @@ impl GitStatusSnapshot {
     }
 }
 
-pub(crate) fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<Output> {
+/// Runs `git` with `args` in `cwd` and returns the raw `Output`.
+pub fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<Output> {
     Ok(Command::new("git").args(args).current_dir(cwd).output()?)
 }
 
@@ -62,11 +65,34 @@ pub(crate) fn run_git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-pub(crate) fn validate_git_ref(r: &str) -> Result<()> {
-    if r.is_empty() || r.starts_with('-') || r.contains('\0') {
-        return Err(GitError::GitCommand(format!("invalid git ref: '{r}'")));
+/// Validates a Git ref token against empty strings, leading `-`, NUL bytes, and whitespace.
+pub fn validate_git_ref(r: &str) -> Result<()> {
+    validate_safe_token("git ref", r).map_err(|e| GitError::GitCommand(e.to_string()))
+}
+
+/// Finds the enclosing Git repository or worktree root using filesystem ancestor checks (zero subprocesses).
+pub fn find_git_root_fast(start: &Path) -> Option<PathBuf> {
+    let mut cur = start;
+    while !cur.is_dir() {
+        cur = cur.parent()?;
     }
-    Ok(())
+    for anc in cur.ancestors() {
+        if fs::symlink_metadata(anc.join(".git")).is_ok() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Resolves the main repository root when `repo_root` is an `.anvil/worktrees/<task_id>` checkout.
+pub fn main_workspace_for_git_root(repo_root: &Path) -> PathBuf {
+    let norm = repo_root.to_string_lossy().replace('\\', "/");
+    if let Some((prefix, _)) = norm.rsplit_once("/.anvil/worktrees/")
+        && !prefix.is_empty()
+    {
+        return PathBuf::from(prefix);
+    }
+    repo_root.to_path_buf()
 }
 
 /// Lists tracked and non-ignored untracked repository files via `git ls-files`.

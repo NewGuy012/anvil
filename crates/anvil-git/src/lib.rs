@@ -15,15 +15,17 @@ pub use diff::{
 pub use error::{GitError, Result};
 pub use git_ops::{
     DiffSummary, GitHealthMetrics, GitStatusSnapshot, compute_diff, current_head_sha,
-    default_base_ref, git_health_metrics, git_ls_files, git_status_snapshot, try_head_sha,
+    default_base_ref, find_git_root_fast, git_health_metrics, git_ls_files, git_status_snapshot,
+    main_workspace_for_git_root, run_git_raw, try_head_sha, validate_git_ref,
 };
 pub use guard::{
     GuardBlockedReport, GuardDecision, GuardExecOutcome, OVERRIDE_ENV_VAR, OverrideToken,
-    active_override_token, check_git_command, execute_git_guard, issue_override_token,
+    active_override_token, check_git_command, check_shell_command_for_git, execute_git_guard,
+    issue_override_token,
 };
 pub use hooks::{hooks_install, hooks_uninstall};
 pub use worktree::{
     LeaseMatcher, WorktreeLease, audit_markdown_and_governance, audit_snapshot_against_lease,
-    audit_worktree_leases, check_path_lease, get_lease, resolve_task_root, worktree_close,
-    worktree_exec, worktree_list, worktree_open, worktree_prune,
+    audit_worktree_leases, check_path_lease, find_lease_for_path, get_lease, resolve_task_root,
+    worktree_close, worktree_exec, worktree_list, worktree_open, worktree_prune,
 };

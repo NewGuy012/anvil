@@ -653,3 +653,97 @@ fn git_health_metrics_computes_reverts_fix_forward_and_net_loc() {
     assert_eq!(max_window.commits_analyzed, 5);
     assert_eq!(max_window.fix_forward_48h, 1);
 }
+
+#[test]
+fn shell_git_guard_and_fast_lease_lookup_behave_accurately() {
+    use anvil_git::{
+        GuardDecision, check_shell_command_for_git, find_git_root_fast, find_lease_for_path,
+    };
+
+    let parent = TempDir::new().unwrap();
+    let repo = parent.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    run_git(&repo, &["config", "user.email", "t@example.com"]);
+    fs::write(repo.join("README.md"), "hi\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+    assert_eq!(find_git_root_fast(&repo).as_deref(), Some(repo.as_path()));
+    assert_eq!(find_git_root_fast(parent.path()), None);
+
+    // Non-git commands, quoted strings, and safe builtins allow without creating `.anvil/`.
+    for safe in [
+        "cargo test --workspace",
+        "git status && git diff",
+        "echo \"git reset --hard\"",
+        "git commit -m \"avoid git reset --hard\"",
+        "git push origin main",
+    ] {
+        assert!(
+            matches!(
+                check_shell_command_for_git(&repo, safe, None).unwrap(),
+                GuardDecision::Allow
+            ),
+            "expected Allow for: {safe}"
+        );
+    }
+    assert!(!repo.join(".anvil").exists());
+
+    // Destructive commands (chained cd, -C, env override, sh -c, subshell) block.
+    for blocked in [
+        "git reset --hard HEAD",
+        "cd repo && git push --force origin main",
+        "git -C repo clean -fd",
+        "GIT_DIR=.git git status",
+        "sh -c 'git stash'",
+        "echo $(git reset --hard)",
+    ] {
+        let cwd = if blocked.contains("repo") {
+            parent.path()
+        } else {
+            repo.as_path()
+        };
+        assert!(
+            matches!(
+                check_shell_command_for_git(cwd, blocked, None).unwrap(),
+                GuardDecision::Block(_)
+            ),
+            "expected Block for: {blocked}"
+        );
+    }
+
+    // Non-git directory ignores git reset without polluting `.anvil/`.
+    let non_git = TempDir::new().unwrap();
+    assert!(matches!(
+        check_shell_command_for_git(non_git.path(), "git reset --hard", None).unwrap(),
+        GuardDecision::Allow
+    ));
+    assert!(!non_git.path().join(".anvil").exists());
+
+    // Fast lease lookup returns None without `.anvil/leases`, and matches inside an active worktree.
+    assert!(
+        find_lease_for_path(&repo, &repo.join("README.md"))
+            .unwrap()
+            .is_none()
+    );
+    let store = IntentStore::open(&repo).unwrap();
+    store
+        .create_task(CreateTaskInput {
+            id: Some("ANV-L1".to_string()),
+            title: "lease".to_string(),
+            description: String::new(),
+            tier: None,
+            mode: None,
+            acceptance_criteria: vec![],
+            owned_paths: vec!["src/**".to_string()],
+        })
+        .unwrap();
+    let lease = worktree_open(&repo, "ANV-L1", None, vec!["src/**".to_string()], None).unwrap();
+    let found = find_lease_for_path(&repo, &lease.worktree_path.join("src/new.rs"))
+        .unwrap()
+        .expect("lease matched");
+    assert_eq!(found.0.task_id, "ANV-L1");
+    assert_eq!(found.1, "src/new.rs");
+}

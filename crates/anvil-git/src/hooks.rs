@@ -1,13 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anvil_intent::{reject_if_symlink, write_atomic};
+use anvil_intent::{read_bounded_file, reject_if_symlink, shell_quote_posix, write_atomic};
 
 use crate::error::Result;
 use crate::git_ops::run_git_stdout;
 
 const MARKER_START: &str = "# >>> anvil-managed-hook >>>";
 const MARKER_END: &str = "# <<< anvil-managed-hook <<<";
+const MAX_HOOK_FILE_BYTES: usize = 256 * 1024;
 
 /// Resolves the Git hooks directory for `workspace_root`.
 fn resolve_hooks_dir(workspace_root: &Path) -> Result<PathBuf> {
@@ -18,10 +19,6 @@ fn resolve_hooks_dir(workspace_root: &Path) -> Result<PathBuf> {
     } else {
         workspace_root.join(p)
     })
-}
-
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Installs non-destructive `anvil` Git hooks (`pre-commit`, `post-commit`, and optional `pre-push`).
@@ -35,9 +32,10 @@ pub fn hooks_install(
     reject_if_symlink(&dir, "hooks directory")?;
     fs::create_dir_all(&dir)?;
 
-    let bin = anvil_bin
-        .map(|p| sh_quote(&p.display().to_string()))
-        .unwrap_or_else(|| "anvil".to_string());
+    let bin = match anvil_bin {
+        Some(p) => shell_quote_posix(&p.display().to_string())?,
+        None => "anvil".to_string(),
+    };
 
     let pre_commit = format!(
         "{MARKER_START}\n\
@@ -121,11 +119,9 @@ pub fn hooks_uninstall(workspace_root: impl AsRef<Path>) -> Result<Vec<String>> 
 }
 
 fn upsert_hook(path: &Path, block: &str) -> Result<()> {
-    reject_if_symlink(path, "hook file")?;
-    let existing = if path.exists() {
-        strip_block(&fs::read_to_string(path)?)
-    } else {
-        "#!/bin/sh\n".to_string()
+    let existing = match read_bounded_file(path, MAX_HOOK_FILE_BYTES, "hook file")? {
+        Some(raw) => strip_block(&raw),
+        None => "#!/bin/sh\n".to_string(),
     };
     let mut out = if existing.trim().is_empty() {
         "#!/bin/sh\n".to_string()
@@ -147,8 +143,9 @@ fn upsert_hook(path: &Path, block: &str) -> Result<()> {
 }
 
 fn remove_hook_block(path: &Path) -> Result<bool> {
-    reject_if_symlink(path, "hook file")?;
-    let raw = fs::read_to_string(path)?;
+    let Some(raw) = read_bounded_file(path, MAX_HOOK_FILE_BYTES, "hook file")? else {
+        return Ok(false);
+    };
     if !raw.contains(MARKER_START) {
         return Ok(false);
     }

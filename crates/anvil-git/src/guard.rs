@@ -2,11 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anvil_intent::{Timestamp, read_bounded_file, reject_if_symlink, write_atomic};
+use anvil_intent::{Timestamp, read_bounded_file, write_safe_under_root};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::git_ops::{GitStatusSnapshot, git_status_snapshot};
+use crate::git_ops::{
+    GitStatusSnapshot, find_git_root_fast, git_status_snapshot, main_workspace_for_git_root,
+};
 
 pub const OVERRIDE_ENV_VAR: &str = "ANVIL_GIT_OVERRIDE_TOKEN";
 
@@ -65,12 +67,6 @@ pub fn issue_override_token(
     ttl_secs: u64,
 ) -> Result<OverrideToken> {
     let workspace_root = workspace_root.as_ref();
-    let anvil_dir = workspace_root.join(".anvil");
-    reject_if_symlink(&anvil_dir, "anvil directory")?;
-    fs::create_dir_all(&anvil_dir)?;
-    let token_path = override_token_path(workspace_root);
-    reject_if_symlink(&token_path, "override token")?;
-
     let token = format!("anv-ovr-{}", random_hex(24)?);
     let issued_at = Timestamp::now();
     let expires_at = issued_at.add_secs(ttl_secs.min(3600) as i64);
@@ -81,7 +77,12 @@ pub fn issue_override_token(
         expires_at,
     };
     let json = serde_json::to_string_pretty(&record)?;
-    write_atomic(&token_path, json.as_bytes(), true)?;
+    write_safe_under_root(
+        workspace_root,
+        Path::new(".anvil/override_token.json"),
+        json.as_bytes(),
+        true,
+    )?;
     Ok(record)
 }
 
@@ -524,4 +525,479 @@ fn detect_destructive_alias(
                 .map(|reason| format!("`git {subcommand}` alias expands to `{val}`: {reason}"))
         }
     }
+}
+
+const MAX_SHELL_CMD_BYTES: usize = 64 * 1024;
+const MAX_SHELL_DEPTH: u8 = 4;
+
+/// Inspects a shell command line for destructive `git` invocations without spawning subprocesses
+/// on non-git or known-safe builtin git commands.
+pub fn check_shell_command_for_git(
+    cwd: impl AsRef<Path>,
+    command_line: &str,
+    override_token: Option<&str>,
+) -> Result<GuardDecision> {
+    // Fast-path: skip tokenization and subprocesses entirely when `git` never appears.
+    if !command_line
+        .as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"git"))
+    {
+        return Ok(GuardDecision::Allow);
+    }
+    let cwd = cwd.as_ref();
+    if command_line.len() > MAX_SHELL_CMD_BYTES {
+        return Ok(block_shell_report(
+            cwd,
+            "<oversized command>".to_string(),
+            "shell".to_string(),
+            format!(
+                "shell command containing `git` exceeds {MAX_SHELL_CMD_BYTES} byte inspection limit."
+            ),
+        ));
+    }
+    inspect_shell_script(cwd, command_line, override_token, 0)
+}
+
+fn block_shell_report(
+    status_root: &Path,
+    command: String,
+    subcommand: String,
+    reason: String,
+) -> GuardDecision {
+    let git_status = git_status_snapshot(status_root).unwrap_or(GitStatusSnapshot {
+        branch: None,
+        head_sha: None,
+        clean: false,
+        staged: vec![],
+        modified: vec![],
+        untracked: vec![],
+        conflicted: vec![],
+    });
+    GuardDecision::Block(Box::new(GuardBlockedReport {
+        blocked: true,
+        command,
+        subcommand,
+        reason,
+        override_hint: format!(
+            "Approve inline or run `anvil git-override --ttl-secs 120` and set {OVERRIDE_ENV_VAR}."
+        ),
+        git_status,
+    }))
+}
+
+fn inspect_shell_script(
+    cwd: &Path,
+    script: &str,
+    override_token: Option<&str>,
+    depth: u8,
+) -> Result<GuardDecision> {
+    if depth > MAX_SHELL_DEPTH {
+        return Ok(block_shell_report(
+            cwd,
+            script.chars().take(120).collect(),
+            "shell".to_string(),
+            "nested shell invocation containing `git` exceeds max inspection depth.".to_string(),
+        ));
+    }
+
+    let (segments, subshells) = tokenize_shell_segments(script);
+    for sub in subshells {
+        let dec = inspect_shell_script(cwd, &sub, override_token, depth + 1)?;
+        if matches!(dec, GuardDecision::Block(_)) {
+            return Ok(dec);
+        }
+    }
+
+    let mut cur_dir = cwd.to_path_buf();
+    for seg in segments {
+        if seg.is_empty() {
+            continue;
+        }
+        let (blocked_env, cmd_slice) = peel_env_and_wrappers(&seg);
+        let Some((cmd, rest)) = cmd_slice.split_first() else {
+            continue;
+        };
+
+        if cmd == "cd" {
+            if let Some(target) = rest.iter().find(|a| !a.starts_with('-')) {
+                cur_dir = resolve_cd(&cur_dir, target);
+            }
+            continue;
+        }
+
+        if is_shell_binary(cmd) {
+            if let Some(inner) = extract_shell_c_script(rest) {
+                let dec = inspect_shell_script(&cur_dir, inner, override_token, depth + 1)?;
+                if matches!(dec, GuardDecision::Block(_)) {
+                    return Ok(dec);
+                }
+            }
+            continue;
+        }
+
+        if !is_git_binary(cmd) {
+            continue;
+        }
+
+        let parsed = parse_git_invocation(&cur_dir, rest);
+        if let Some(var) = blocked_env {
+            let (target_dir, has_git_dir) = match &parsed {
+                ParsedGit::None => (cur_dir.as_path(), false),
+                ParsedGit::BlockedGlobal { dir, .. } => (dir.as_path(), false),
+                ParsedGit::Subcommand { dir, git_dir, .. } => (dir.as_path(), git_dir.is_some()),
+            };
+            let repo_root = find_git_root_fast(target_dir);
+            if repo_root.is_some() || has_git_dir {
+                let ovr_root = repo_root
+                    .as_deref()
+                    .map(main_workspace_for_git_root)
+                    .unwrap_or_else(|| cur_dir.clone());
+                if !verify_override_token(&ovr_root, override_token) {
+                    return Ok(block_shell_report(
+                        repo_root.as_deref().unwrap_or(target_dir),
+                        format!("{var}=... git {}", rest.join(" ")),
+                        var.to_string(),
+                        format!(
+                            "setting `{var}` before `git` can override repo config or hooks without approval."
+                        ),
+                    ));
+                }
+            }
+        }
+
+        match parsed {
+            ParsedGit::None => continue,
+            ParsedGit::Subcommand {
+                ref subcommand,
+                sub_args,
+                ..
+            } if detect_destructive_op(subcommand, sub_args).is_none()
+                && is_known_safe_builtin(subcommand) =>
+            {
+                // Zero-subprocess fast path for safe builtin git commands.
+                continue;
+            }
+            ParsedGit::BlockedGlobal { dir, .. } | ParsedGit::Subcommand { dir, .. } => {
+                let has_explicit_git_dir = rest
+                    .iter()
+                    .any(|a| a == "--git-dir" || a.starts_with("--git-dir="));
+                let target = if dir.exists() {
+                    dir.as_path()
+                } else {
+                    cur_dir.as_path()
+                };
+                let Some(repo_root) = find_git_root_fast(target) else {
+                    if !has_explicit_git_dir {
+                        continue;
+                    }
+                    let dec = check_git_command(target, rest, override_token)?;
+                    if matches!(dec, GuardDecision::Block(_)) {
+                        return Ok(dec);
+                    }
+                    continue;
+                };
+                let ovr_root = main_workspace_for_git_root(&repo_root);
+                if verify_override_token(&ovr_root, override_token) {
+                    continue;
+                }
+                let dec = check_git_command(&cur_dir, rest, override_token)?;
+                if matches!(dec, GuardDecision::Block(_)) {
+                    return Ok(dec);
+                }
+            }
+        }
+    }
+
+    Ok(GuardDecision::Allow)
+}
+
+fn is_git_binary(cmd: &str) -> bool {
+    cmd == "git" || cmd.ends_with("/git")
+}
+
+fn is_shell_binary(cmd: &str) -> bool {
+    let base = cmd.rsplit('/').next().unwrap_or(cmd);
+    matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh")
+}
+
+fn extract_shell_c_script(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return None;
+        }
+        if a == "-c"
+            || (a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && a[1..].contains('c'))
+        {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if !a.starts_with('-') {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn env_assignment_key(tok: &str) -> Option<&str> {
+    let (k, _) = tok.split_once('=')?;
+    if !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !k.as_bytes()[0].is_ascii_digit()
+    {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+fn peel_env_and_wrappers<'a>(seg: &'a [String]) -> (Option<&'a str>, &'a [String]) {
+    let mut i = 0;
+    let mut blocked_env: Option<&'a str> = None;
+    while i < seg.len() {
+        let tok = seg[i].as_str();
+        if let Some(k) = env_assignment_key(tok) {
+            if blocked_env.is_none() && SANITIZED_GIT_ENV_VARS.contains(&k) {
+                blocked_env = Some(k);
+            }
+            i += 1;
+            continue;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if matches!(base, "command" | "builtin" | "exec" | "nohup" | "time") {
+            i += 1;
+            while i < seg.len() && seg[i].starts_with('-') {
+                let stop = seg[i] == "--";
+                i += 1;
+                if stop {
+                    break;
+                }
+            }
+            continue;
+        }
+        if base == "env" {
+            i += 1;
+            while i < seg.len() {
+                let a = seg[i].as_str();
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if a == "-u" || a == "-C" || a == "--chdir" {
+                    i = (i + 2).min(seg.len());
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if let Some(k) = env_assignment_key(a) {
+                    if blocked_env.is_none() && SANITIZED_GIT_ENV_VARS.contains(&k) {
+                        blocked_env = Some(k);
+                    }
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    (blocked_env, &seg[i..])
+}
+
+/// Quote-aware POSIX shell splitter returning command segments and extracted `$(...)`/backtick subshells.
+fn tokenize_shell_segments(input: &str) -> (Vec<Vec<String>>, Vec<String>) {
+    let bytes = input.as_bytes();
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_seg: Vec<String> = Vec::new();
+    let mut current_tok = String::new();
+    let mut in_tok = false;
+    let mut subshells: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    let flush_tok = |tok: &mut String, in_t: &mut bool, seg: &mut Vec<String>| {
+        if *in_t {
+            seg.push(std::mem::take(tok));
+            *in_t = false;
+        }
+    };
+    let flush_seg = |seg: &mut Vec<String>, all: &mut Vec<Vec<String>>| {
+        if !seg.is_empty() {
+            all.push(std::mem::take(seg));
+        }
+    };
+
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        match ch {
+            ' ' | '\t' | '\r' => {
+                flush_tok(&mut current_tok, &mut in_tok, &mut current_seg);
+                i += ch_len;
+            }
+            '\n' | ';' | '|' | '&' => {
+                flush_tok(&mut current_tok, &mut in_tok, &mut current_seg);
+                flush_seg(&mut current_seg, &mut segments);
+                i += ch_len;
+                if matches!(ch, '|' | '&') && bytes.get(i) == Some(&(ch as u8)) {
+                    i += 1;
+                }
+            }
+            '#' if !in_tok => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            '\'' => {
+                in_tok = true;
+                i += 1;
+                while i < bytes.len() {
+                    let c = input[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                    if c == '\'' {
+                        break;
+                    }
+                    current_tok.push(c);
+                }
+            }
+            '"' => {
+                in_tok = true;
+                i += 1;
+                while i < bytes.len() {
+                    let c = input[i..].chars().next().unwrap();
+                    let clen = c.len_utf8();
+                    if c == '"' {
+                        i += 1;
+                        break;
+                    }
+                    if c == '\\' && i + 1 < bytes.len() {
+                        let next = input[i + 1..].chars().next().unwrap();
+                        if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                            current_tok.push(next);
+                            i += 1 + next.len_utf8();
+                            continue;
+                        }
+                    }
+                    if c == '$' && bytes.get(i + 1) == Some(&b'(') {
+                        let (sub, next_i) = extract_dollar_subshell(input, i + 2);
+                        subshells.push(sub);
+                        i = next_i;
+                        continue;
+                    }
+                    if c == '`' {
+                        let (sub, next_i) = extract_backtick_subshell(input, i + 1);
+                        subshells.push(sub);
+                        i = next_i;
+                        continue;
+                    }
+                    current_tok.push(c);
+                    i += clen;
+                }
+            }
+            '\\' => {
+                in_tok = true;
+                i += 1;
+                if i < bytes.len() {
+                    let next = input[i..].chars().next().unwrap();
+                    if next != '\n' {
+                        current_tok.push(next);
+                    }
+                    i += next.len_utf8();
+                }
+            }
+            '$' if bytes.get(i + 1) == Some(&b'(') => {
+                in_tok = true;
+                let (sub, next_i) = extract_dollar_subshell(input, i + 2);
+                subshells.push(sub);
+                i = next_i;
+            }
+            '`' => {
+                in_tok = true;
+                let (sub, next_i) = extract_backtick_subshell(input, i + 1);
+                subshells.push(sub);
+                i = next_i;
+            }
+            '(' | ')' => {
+                flush_tok(&mut current_tok, &mut in_tok, &mut current_seg);
+                flush_seg(&mut current_seg, &mut segments);
+                i += 1;
+            }
+            _ => {
+                in_tok = true;
+                current_tok.push(ch);
+                i += ch_len;
+            }
+        }
+    }
+    flush_tok(&mut current_tok, &mut in_tok, &mut current_seg);
+    flush_seg(&mut current_seg, &mut segments);
+    (segments, subshells)
+}
+
+fn extract_dollar_subshell(input: &str, start: usize) -> (String, usize) {
+    let bytes = input.as_bytes();
+    let mut depth = 1usize;
+    let mut i = start;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (input[start..i].to_string(), i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (input[start..].to_string(), bytes.len())
+}
+
+fn extract_backtick_subshell(input: &str, start: usize) -> (String, usize) {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            return (input[start..i].to_string(), i + 1);
+        }
+        i += 1;
+    }
+    (input[start..].to_string(), bytes.len())
 }

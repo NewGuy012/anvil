@@ -512,3 +512,53 @@ pub(crate) fn normalize_rel_path(worktree_root: &Path, candidate: &Path) -> Resu
     safe_rel_path(worktree_root, candidate)
         .map_err(|e| GitError::InvalidPath(candidate.display().to_string(), e.to_string()))
 }
+
+fn canonicalize_with_suffix(path: &Path) -> PathBuf {
+    let cleaned = lexical_clean(path);
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in suffix.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return cleaned;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return cleaned;
+        };
+        cur = parent;
+    }
+}
+
+/// Returns the active `WorktreeLease` and worktree-relative path if `abs_target` lies inside
+/// a leased worktree under `workspace_root` (zero subprocesses; fast `None` when no leases exist).
+pub fn find_lease_for_path(
+    workspace_root: &Path,
+    abs_target: &Path,
+) -> Result<Option<(WorktreeLease, String)>> {
+    if reject_if_symlink(&workspace_root.join(".anvil"), ".anvil directory")?.is_none() {
+        return Ok(None);
+    }
+    let l_dir = leases_dir(workspace_root);
+    if reject_if_symlink(&l_dir, "leases directory")?.is_none() || !l_dir.is_dir() {
+        return Ok(None);
+    }
+    let canon_target = canonicalize_with_suffix(abs_target);
+    for lease in worktree_list(workspace_root)? {
+        let Ok(canon_wt) = fs::canonicalize(&lease.worktree_path) else {
+            continue;
+        };
+        if let Ok(rel) = canon_target.strip_prefix(&canon_wt)
+            && !rel.as_os_str().is_empty()
+        {
+            return Ok(Some((lease, rel.to_string_lossy().replace('\\', "/"))));
+        }
+    }
+    Ok(None)
+}

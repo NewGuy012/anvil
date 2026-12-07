@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_git::hooks_install;
-use anvil_intent::{read_bounded_file, reject_if_symlink, write_atomic};
+use anvil_intent::{read_bounded_file, reject_if_symlink, write_atomic, write_safe_under_root};
 use serde::{Deserialize, Serialize};
 
 use crate::doctor::{DoctorReport, doctor_check};
@@ -25,6 +25,7 @@ pub struct InitOptions {
     pub force: bool,
     pub install_hooks: bool,
     pub pre_push: bool,
+    pub scaffold_agents: bool,
     pub anvil_bin: Option<PathBuf>,
 }
 
@@ -34,10 +35,83 @@ impl Default for InitOptions {
             force: false,
             install_hooks: true,
             pre_push: false,
+            scaffold_agents: false,
             anvil_bin: None,
         }
     }
 }
+
+/// Shared minimal CLI-backed skills bundled by `anvil plugin install` and `anvil init --scaffold-agents`.
+pub const CORE_SKILLS: &[(&str, &str)] = &[
+    (
+        "verify",
+        "\
+---
+name: verify
+description: Run HEAD-stamped build, lint, test, policy, and anti-tautology checks via anvil.
+---
+# Verify
+
+1. Run `anvil verify` in the active repository.
+2. Fix any compiler, lint, test, `anvil.json` policy, or AST anti-tautology failures until `clean_stamp` is `true`.
+3. Report verified facts tied to the current `HEAD` SHA separately from inferences and unverified assumptions.
+",
+    ),
+    (
+        "code-review",
+        "\
+---
+name: code-review
+description: Run AST-aware local code review with walkthroughs, Mermaid diagrams, and actionable findings via anvil.
+---
+# Code Review
+
+1. Run `anvil review pack` in the active repository to gather enclosing AST, blast radius, verify status, and learnings (or inspect `git diff` if uninitialized).
+2. Skip compiler, lint, formatting, and policy checks already enforced by `anvil verify`.
+3. Report concrete, line-anchored findings (severity, mechanism, suggested patch) and a concise layer-ordered walkthrough (with a Mermaid diagram when multi-module control flow changed).
+",
+    ),
+    (
+        "pr-bundle",
+        "\
+---
+name: pr-bundle
+description: Generate a transcript-free Outcome, Verification, and Risk PR summary via anvil.
+---
+# PR Bundle
+
+1. Run `anvil verify --status-only` (or `anvil verify` if stale) to confirm `HEAD` is cleanly verified.
+2. Run `anvil pr-bundle --with-walkthrough` and present the resulting Outcome, Verification, and Risk sections cleanly.
+",
+    ),
+];
+
+const STARTER_ANVIL_JSON: &str = r#"{
+  "markdown_guard": {
+    "enabled": true,
+    "allow_new_globs": [
+      "README.md",
+      "REVIEW.md",
+      "AGENTS.md",
+      "docs/**"
+    ],
+    "governance_paths": [
+      "AGENTS.md",
+      "REVIEW.md",
+      "anvil.json"
+    ]
+  },
+  "comment_guard": {
+    "forbid_suppressions": true,
+    "forbid_skipped_tests": true
+  },
+  "stop_hook": {
+    "mode": "policy",
+    "profile": "quick",
+    "max_retries": 2
+  }
+}
+"#;
 
 const STARTER_AGENTS_MD: &str = "\
 # Workspace Agent Constitution
@@ -58,98 +132,6 @@ description: \"Baseline engineering and verification standards.\"
 
 - Keep changes minimal, tested, and verified on current `HEAD`.
 ";
-
-const STARTER_SKILL_MD: &str = "\
----
-name: verify-branch
-description: Run HEAD-stamped verification before closing or opening a PR.
----
-# Verify Branch
-
-1. Run `anvil.verify_run` against the active task worktree.
-2. Resolve all open findings before running `anvil.intent_close` and `anvil.pr_bundle`.
-";
-
-const STARTER_REVIEW_SKILL_MD: &str = "\
----
-name: code-review
-description: Run AST-aware code review with walkthroughs, Mermaid diagrams, and patch-backed findings via anvil.
----
-# Code Review
-
-1. Call `anvil.review_pack` for the active task or branch to collect enclosing AST, blast radius, verify status, and learnings.
-2. Skip compiler, typecheck, linter, formatting, or AST-lint issues already checked by `anvil.verify_run`.
-3. Emit structured JSON with layer-ordered walkthrough, `guideline_checks` (pass/fail/na per rule), Mermaid diagram (when multi-module control flow changed), and line-anchored findings (`title`, `guideline_ref`, `mechanism`, `suggested_patch`) via `anvil.review_ingest` or `anvil.finding_open`.
-";
-
-const STARTER_NO_COMMENTS_SKILL_MD: &str = "\
----
-name: no-comments
-description: Encode recurring review constraints in types, APIs, and anvil.json rules instead of inline comment rationales.
----
-# No-Comments Rule
-
-1. Do not add explanatory workaround comments or lint suppressions (`#[allow(...)]`, `eslint-disable`, `type: ignore`).
-2. When a reviewer catches a recurring pattern, add a `structural_rules` entry or tighten `comment_guard` in `anvil.json` so `anvil verify` enforces it deterministically.
-";
-
-const STARTER_VERIFY_SKILL_MD: &str = "\
----
-name: create-verification-skill
-description: Add declarative runtime or benchmark verify_steps in anvil.json with local bindings in .anvil/worker.json.
----
-# Create Verification Step
-
-1. Declare the step name, `kind` (`runtime`, `property`, or `benchmark`), `profiles`, `artifact_paths`, and `trigger_paths` in repo-tracked `anvil.json`.
-2. Bind executable commands only in untracked `.anvil/worker.json` under `verify_commands`, writing proof files to `$ANVIL_ARTIFACT_DIR`.
-3. Re-run `anvil verify --profile release` to capture stamped artifacts and benchmark baselines.
-";
-
-const STARTER_FORMAL_VERIFY_SKILL_MD: &str = "\
----
-name: create-formal-verification-skill
-description: Model concurrent or algorithmic invariants in TLA+ or Lean and register release-tier formal verify_steps.
----
-# Create Formal Verification Step
-
-1. Write TLA+ specs for distributed state transitions or Lean proofs for critical algorithms where single runs miss interleavings.
-2. Register `\"kind\": \"formal\"` and `\"profiles\": [\"release\"]` in `anvil.json` with `trigger_paths` scoping the modeled files.
-";
-
-const STARTER_STATECHART_SKILL_MD: &str = "\
----
-name: statechart
-description: Produce user-POV Mermaid stateDiagram-v2 statecharts alongside review walkthroughs and runtime evidence.
----
-# User-POV Statechart
-
-1. Map initial state, user actions, transitions, error/blocked states, and terminal states as seen by the user.
-2. Emit `statechart_mermaid` (`stateDiagram-v2`) in review output so `anvil pr-bundle --with-walkthrough` pairs state behavior with stamped verification artifacts.
-";
-
-const STARTER_SKILLS: &[(&str, &str)] = &[
-    (".agents/skills/verify-branch/SKILL.md", STARTER_SKILL_MD),
-    (
-        ".agents/skills/code-review/SKILL.md",
-        STARTER_REVIEW_SKILL_MD,
-    ),
-    (
-        ".agents/skills/no-comments/SKILL.md",
-        STARTER_NO_COMMENTS_SKILL_MD,
-    ),
-    (
-        ".agents/skills/create-verification-skill/SKILL.md",
-        STARTER_VERIFY_SKILL_MD,
-    ),
-    (
-        ".agents/skills/create-formal-verification-skill/SKILL.md",
-        STARTER_FORMAL_VERIFY_SKILL_MD,
-    ),
-    (
-        ".agents/skills/statechart/SKILL.md",
-        STARTER_STATECHART_SKILL_MD,
-    ),
-];
 
 const STARTER_MCP_JSON: &str = "\
 {
@@ -172,8 +154,7 @@ const STARTER_MCP_JSON: &str = "\
 }
 ";
 
-/// Scaffolds Antigravity rules, skills, `AGENTS.md`, `CLAUDE.md` symlink, `mcp_config.json`,
-/// installs non-destructive Git hooks when inside a Git repository, and runs `doctor_check`.
+/// Initializes a repo with starter `anvil.json`, `.gitignore`, optional Git hooks, and runs `doctor_check`.
 pub fn init_workspace(workspace_root: impl AsRef<Path>, force: bool) -> Result<InitReport> {
     init_workspace_with_options(
         workspace_root,
@@ -184,8 +165,7 @@ pub fn init_workspace(workspace_root: impl AsRef<Path>, force: bool) -> Result<I
     )
 }
 
-/// Scaffolds Antigravity rules, skills, `AGENTS.md`, `CLAUDE.md`, `mcp_config.json`,
-/// optionally installs Git hooks, and runs `doctor_check`.
+/// Initializes a repo (`anvil.json` + `.gitignore` + optional Git hooks, plus `.agents/` when `scaffold_agents` is true).
 pub fn init_workspace_with_options(
     workspace_root: impl AsRef<Path>,
     options: InitOptions,
@@ -197,44 +177,56 @@ pub fn init_workspace_with_options(
 
     write_scaffold(
         root,
-        "AGENTS.md",
-        STARTER_AGENTS_MD,
-        force,
-        &mut created,
-        &mut skipped,
-    )?;
-    write_scaffold(
-        root,
-        ".agents/rules/standards.md",
-        STARTER_RULE_MD,
-        force,
-        &mut created,
-        &mut skipped,
-    )?;
-    for (rel, body) in STARTER_SKILLS {
-        write_scaffold(root, rel, body, force, &mut created, &mut skipped)?;
-    }
-    write_scaffold(
-        root,
-        ".agents/mcp_config.json",
-        STARTER_MCP_JSON,
+        "anvil.json",
+        STARTER_ANVIL_JSON,
         force,
         &mut created,
         &mut skipped,
     )?;
 
-    let claude_path = root.join("CLAUDE.md");
-    if claude_path.symlink_metadata().is_err() || force {
-        if claude_path.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&claude_path);
+    if options.scaffold_agents {
+        write_scaffold(
+            root,
+            "AGENTS.md",
+            STARTER_AGENTS_MD,
+            force,
+            &mut created,
+            &mut skipped,
+        )?;
+        write_scaffold(
+            root,
+            ".agents/rules/standards.md",
+            STARTER_RULE_MD,
+            force,
+            &mut created,
+            &mut skipped,
+        )?;
+        for (name, body) in CORE_SKILLS {
+            let rel = format!(".agents/skills/{name}/SKILL.md");
+            write_scaffold(root, &rel, body, force, &mut created, &mut skipped)?;
         }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("AGENTS.md", &claude_path)?;
-        #[cfg(not(unix))]
-        fs::write(&claude_path, STARTER_AGENTS_MD)?;
-        created.push("CLAUDE.md".to_string());
-    } else {
-        skipped.push("CLAUDE.md".to_string());
+        write_scaffold(
+            root,
+            ".agents/mcp_config.json",
+            STARTER_MCP_JSON,
+            force,
+            &mut created,
+            &mut skipped,
+        )?;
+
+        let claude_path = root.join("CLAUDE.md");
+        if claude_path.symlink_metadata().is_err() || force {
+            if claude_path.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&claude_path);
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("AGENTS.md", &claude_path)?;
+            #[cfg(not(unix))]
+            fs::write(&claude_path, STARTER_AGENTS_MD)?;
+            created.push("CLAUDE.md".to_string());
+        } else {
+            skipped.push("CLAUDE.md".to_string());
+        }
     }
 
     let gitignore_path = root.join(".gitignore");
@@ -276,23 +268,11 @@ fn write_scaffold(
     skipped: &mut Vec<String>,
 ) -> Result<()> {
     let target = root.join(rel);
-    if let Some(parent) = target.parent()
-        && parent != root
-    {
-        let mut cursor = root.to_path_buf();
-        if let Ok(rel_parent) = parent.strip_prefix(root) {
-            for comp in rel_parent.components() {
-                cursor.push(comp);
-                reject_if_symlink(&cursor, &cursor.display().to_string())?;
-            }
-        }
-        fs::create_dir_all(parent)?;
-    }
     if reject_if_symlink(&target, rel)?.is_some() && !force {
         skipped.push(rel.to_string());
         return Ok(());
     }
-    write_atomic(&target, content.as_bytes(), false)?;
+    write_safe_under_root(root, Path::new(rel), content.as_bytes(), false)?;
     created.push(rel.to_string());
     Ok(())
 }

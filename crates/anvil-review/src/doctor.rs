@@ -102,21 +102,38 @@ pub fn doctor_check_with_options(
     let mut checks_passed = 0usize;
     let mut always_on_tokens = 0usize;
 
-    check_agents_and_claude(
-        root,
-        &mut errors,
-        &mut warnings,
-        &mut checks_passed,
-        &mut always_on_tokens,
-    )?;
-    check_rules_and_skills(
-        root,
-        &mut errors,
-        &mut warnings,
-        &mut checks_passed,
-        &mut always_on_tokens,
-    )?;
-    check_workspace_configs(root, &mut errors, &mut warnings, &mut checks_passed)?;
+    let has_policy = root.join("anvil.json").symlink_metadata().is_ok();
+    let has_agents_scaffold = root.join("AGENTS.md").symlink_metadata().is_ok()
+        || root.join(".agents").symlink_metadata().is_ok();
+
+    if has_agents_scaffold {
+        check_agents_and_claude(
+            root,
+            &mut errors,
+            &mut warnings,
+            &mut checks_passed,
+            &mut always_on_tokens,
+        )?;
+        check_rules_and_skills(
+            root,
+            &mut errors,
+            &mut warnings,
+            &mut checks_passed,
+            &mut always_on_tokens,
+        )?;
+        check_workspace_configs(root, &mut errors, &mut warnings, &mut checks_passed)?;
+    } else {
+        if !has_policy {
+            push_issue(
+                &mut errors,
+                IssueLevel::Error,
+                "repo_init",
+                "anvil.json",
+                "Repository is not initialized for anvil; run `anvil init` to add anvil.json (or `anvil init --scaffold-agents` for per-repo .agents/ files)",
+            );
+        }
+        check_local_state(root, &mut errors, &mut warnings, &mut checks_passed)?;
+    }
 
     let workspace_files = collect_workspace_files(root);
     let loaded_policy = check_repo_policy(

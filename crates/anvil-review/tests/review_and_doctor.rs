@@ -778,13 +778,20 @@ ignore_paths:
 
 #[test]
 fn init_workspace_installs_git_hooks_and_runs_doctor() {
-    // 1. Non-git directory skips hook installation cleanly while passing doctor_check.
+    // 0. Bare uninitialized directory fails doctor_check cleanly with `repo_init`.
+    let bare = TempDir::new().unwrap();
+    let bare_doc = doctor_check(bare.path()).unwrap();
+    assert!(!bare_doc.ok);
+    assert!(bare_doc.errors.iter().any(|e| e.check == "repo_init"));
+
+    // 1. Lean default init creates anvil.json + .gitignore without polluting .agents/, passes doctor_check.
     let non_git = TempDir::new().unwrap();
     let non_git_report =
         init_workspace_with_options(non_git.path(), InitOptions::default()).unwrap();
     assert!(non_git_report.hooks_installed.is_empty());
     assert!(non_git_report.doctor.as_ref().is_some_and(|d| d.ok));
-    assert!(non_git.path().join(".agents/mcp_config.json").exists());
+    assert!(non_git.path().join("anvil.json").exists());
+    assert!(!non_git.path().join(".agents").exists());
 
     // 2. Git repository respects `install_hooks: false`, then installs pre/post-commit by default.
     let repo = TempDir::new().unwrap();
@@ -822,11 +829,12 @@ fn init_workspace_installs_git_hooks_and_runs_doctor() {
     assert!(!repo.path().join(".git/hooks/pre-push").exists());
     assert!(default_report.doctor.as_ref().is_some_and(|d| d.ok));
 
-    // 3. `pre_push: true` opts into pre-push hook installation.
+    // 3. `pre_push: true` + `scaffold_agents: true` opts into pre-push and full .agents/ scaffold.
     let push_report = init_workspace_with_options(
         repo.path(),
         InitOptions {
             pre_push: true,
+            scaffold_agents: true,
             ..Default::default()
         },
     )
@@ -837,6 +845,9 @@ fn init_workspace_installs_git_hooks_and_runs_doctor() {
             .contains(&"pre-push".to_string())
     );
     assert!(repo.path().join(".git/hooks/pre-push").exists());
+    assert!(repo.path().join(".agents/mcp_config.json").exists());
+    assert!(repo.path().join(".agents/skills/verify/SKILL.md").exists());
+    assert!(push_report.doctor.as_ref().is_some_and(|d| d.ok));
 
     // Compact handles shrunk files where anchor_line > lines.len() + 25 without panicking.
     let shrink = setup_healthy_repo();
@@ -893,7 +904,17 @@ fn init_workspace_installs_git_hooks_and_runs_doctor() {
 
         let sym_agents_ws = TempDir::new().unwrap();
         symlink(tracked.path(), sym_agents_ws.path().join(".agents")).unwrap();
-        assert!(init_workspace(sym_agents_ws.path(), true).is_err());
+        assert!(
+            init_workspace_with_options(
+                sym_agents_ws.path(),
+                InitOptions {
+                    force: true,
+                    scaffold_agents: true,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
     }
 }
 

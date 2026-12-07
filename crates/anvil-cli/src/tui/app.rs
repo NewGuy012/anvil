@@ -823,12 +823,14 @@ impl App {
     }
 
     fn compute_needs_workspace_init(&self) -> bool {
-        !self.workspace_root.join("AGENTS.md").exists()
-            || !self.workspace_root.join(".agents/mcp_config.json").exists()
-            || !self.workspace_root.join(".agents/rules").is_dir()
+        let has_policy = self.workspace_root.join("anvil.json").exists();
+        let has_legacy = self.workspace_root.join("AGENTS.md").exists()
+            && self.workspace_root.join(".agents/mcp_config.json").exists()
+            && self.workspace_root.join(".agents/rules").is_dir();
+        !has_policy && !has_legacy
     }
 
-    /// Scaffolds `.agents/`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`, installs Git hooks, and refreshes.
+    /// Initializes starter `anvil.json`, `.gitignore`, Git hooks, and refreshes.
     pub fn init_workspace_in_tui(&mut self) {
         let exe = std::env::current_exe().ok();
         match init_workspace_with_options(
@@ -837,6 +839,7 @@ impl App {
                 force: false,
                 install_hooks: true,
                 pre_push: false,
+                scaffold_agents: false,
                 anvil_bin: exe,
             },
         ) {

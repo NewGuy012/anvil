@@ -455,8 +455,8 @@ fn tui_uninitialized_repo_prompts_and_initializes_on_uppercase_i() {
         app.banner_message
     );
     assert!(!app.needs_init);
-    assert!(dir.path().join("AGENTS.md").exists());
-    assert!(dir.path().join(".agents/mcp_config.json").exists());
+    assert!(dir.path().join("anvil.json").exists());
+    assert!(!dir.path().join(".agents").exists());
     assert!(dir.path().join(".git/hooks/pre-commit").exists());
     assert!(dir.path().join(".git/hooks/post-commit").exists());
     assert!(app.doctor_report.as_ref().is_some_and(|d| d.ok));

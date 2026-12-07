@@ -1,5 +1,5 @@
 use std::io::{self, IsTerminal};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anvil_git::{git_status_snapshot, resolve_task_root};
 use anvil_intent::{AttentionState, IntentStore, ReviewJobStatus};
@@ -7,12 +7,16 @@ use anvil_verify::{StampStatus, verify_status};
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::resolve_session_workspace;
+
 #[derive(Debug, Default, Deserialize)]
 struct SessionInput {
     #[serde(default)]
     workspace_root: Option<String>,
     #[serde(default)]
     workspace: Option<String>,
+    #[serde(default, alias = "workspacePaths")]
+    workspace_paths: Vec<String>,
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
@@ -41,7 +45,13 @@ fn render_statusline_from_str(
         serde_json::from_str(stdin_json).unwrap_or_default()
     };
 
-    let workspace = resolve_workspace(cli_workspace, &session);
+    let workspace = resolve_session_workspace(
+        cli_workspace,
+        session.cwd.as_deref(),
+        &session.workspace_paths,
+        session.workspace_root.as_deref(),
+        session.workspace.as_deref(),
+    );
     let store = IntentStore::open_readonly(&workspace)?;
 
     let target_task_id = explicit_task.map(str::to_string).or(session.task_id);
@@ -139,18 +149,4 @@ fn render_statusline_from_str(
     Ok(format!(
         "[{task_label} | {tier_label} | {branch_or_wt} | HEAD: {head_state} | {open_findings} open findings{rev_badge}{att_badge}]"
     ))
-}
-
-fn resolve_workspace(cli_workspace: &Path, session: &SessionInput) -> PathBuf {
-    if cli_workspace != Path::new(".") {
-        return cli_workspace.to_path_buf();
-    }
-    for candidate in [&session.workspace_root, &session.workspace, &session.cwd] {
-        if let Some(p) = candidate
-            && !p.trim().is_empty()
-        {
-            return PathBuf::from(p);
-        }
-    }
-    cli_workspace.to_path_buf()
 }

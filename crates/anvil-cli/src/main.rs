@@ -2,7 +2,12 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anvil_cli::{read_stdin_bounded, statusline::render_statusline};
+use anvil_cli::{
+    hook::{run_pre_tool_use_hook, run_stop_hook},
+    plugin::{plugin_install, plugin_status, plugin_uninstall},
+    read_stdin_bounded,
+    statusline::render_statusline,
+};
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
     GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease, execute_git_guard,
@@ -169,7 +174,7 @@ enum Commands {
     #[command(visible_alias = "tui")]
     Ui,
 
-    /// Scaffold AGENTS.md, CLAUDE.md, .agents/, install Git hooks, and run doctor checks.
+    /// Initialize anvil.json, .gitignore, Git hooks (add --scaffold-agents for .agents/ files), and run doctor checks.
     Init {
         #[arg(long)]
         force: bool,
@@ -179,6 +184,9 @@ enum Commands {
         /// Also install the optional pre-push branch verification hook.
         #[arg(long)]
         pre_push: bool,
+        /// Also scaffold legacy per-repo AGENTS.md, CLAUDE.md, .agents/rules, skills, and mcp_config.json.
+        #[arg(long)]
+        scaffold_agents: bool,
         #[arg(long)]
         json: bool,
     },
@@ -188,6 +196,58 @@ enum Commands {
         #[command(subcommand)]
         action: HooksCmd,
     },
+
+    /// Manage the global Antigravity plugin (~/.gemini/config/plugins/anvil).
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCmd,
+    },
+
+    /// Antigravity lifecycle hook handlers (consumes camelCase JSON on stdin, emits JSON on stdout).
+    Hook {
+        #[command(subcommand)]
+        action: HookCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginCmd {
+    /// Install or refresh the global Antigravity plugin (hooks + 3 lean skills; zero MCP by default).
+    Install {
+        /// Override plugin install directory (defaults to ~/.gemini/config/plugins/anvil).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Override path to the anvil binary embedded in hooks.json.
+        #[arg(long)]
+        anvil_bin: Option<PathBuf>,
+        /// Also include mcp_config.json for opt-in supervision/multi-agent MCP tools.
+        #[arg(long)]
+        with_mcp: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show global Antigravity plugin installation status.
+    Status {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely uninstall the global Antigravity plugin directory.
+    Uninstall {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCmd {
+    /// Handle Antigravity PreToolUse events (destructive Git guard & anvil.json write/lease guard).
+    PreToolUse,
+    /// Handle Antigravity Stop events (fast <200ms policy/AST check or opt-in verify gate).
+    Stop,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1212,6 +1272,7 @@ fn run() -> Result<ExitCode> {
             force,
             no_hooks,
             pre_push,
+            scaffold_agents,
             json,
         } => {
             let exe = std::env::current_exe().ok();
@@ -1221,6 +1282,7 @@ fn run() -> Result<ExitCode> {
                     force,
                     install_hooks: !no_hooks,
                     pre_push,
+                    scaffold_agents,
                     anvil_bin: exe,
                 },
             )?;
@@ -1261,6 +1323,78 @@ fn run() -> Result<ExitCode> {
             HooksCmd::Uninstall => {
                 let removed = hooks_uninstall(ws)?;
                 print_json(&serde_json::json!({ "removed": removed }))?;
+            }
+        },
+        Commands::Plugin { action } => match action {
+            PluginCmd::Install {
+                dir,
+                anvil_bin,
+                with_mcp,
+                json,
+            } => {
+                let report = plugin_install(dir.as_deref(), anvil_bin.as_deref(), with_mcp)?;
+                if json {
+                    print_json(&report)?;
+                } else {
+                    println!(
+                        "anvil plugin installed (v{}) -> {}",
+                        report.version, report.plugin_dir
+                    );
+                    println!("  binary: {}", report.anvil_bin);
+                    println!("  hooks:  PreToolUse (git + write/lease), Stop (fast policy/AST)");
+                    println!("  skills: {}", report.skills.join(", "));
+                    println!(
+                        "  mcp:    {}",
+                        if report.mcp_enabled {
+                            "enabled (--with-mcp)"
+                        } else {
+                            "disabled (zero context overhead; pass --with-mcp to opt in)"
+                        }
+                    );
+                    println!("  manage: open Antigravity Customizations (customization://anvil)");
+                }
+            }
+            PluginCmd::Status { dir, json } => {
+                let report = plugin_status(dir.as_deref())?;
+                if json {
+                    print_json(&report)?;
+                } else if report.installed {
+                    println!(
+                        "anvil plugin: installed (v{}, current binary v{}) at {}",
+                        report.installed_version.as_deref().unwrap_or("unknown"),
+                        report.current_version,
+                        report.plugin_dir
+                    );
+                    println!(
+                        "  hooks={} mcp={} skills=[{}]",
+                        report.hooks_configured,
+                        report.mcp_enabled,
+                        report.skills.join(", ")
+                    );
+                } else {
+                    println!(
+                        "anvil plugin: not installed at {} (run `anvil plugin install`)",
+                        report.plugin_dir
+                    );
+                }
+            }
+            PluginCmd::Uninstall { dir, json } => {
+                let report = plugin_uninstall(dir.as_deref())?;
+                if json {
+                    print_json(&report)?;
+                } else if report.removed {
+                    println!("anvil plugin uninstalled: removed {}", report.plugin_dir);
+                } else {
+                    println!("anvil plugin not installed at {}", report.plugin_dir);
+                }
+            }
+        },
+        Commands::Hook { action } => match action {
+            HookCmd::PreToolUse => {
+                println!("{}", run_pre_tool_use_hook(ws)?);
+            }
+            HookCmd::Stop => {
+                println!("{}", run_stop_hook(ws)?);
             }
         },
     }
@@ -1307,17 +1441,26 @@ mod tests {
         assert!(scoped.command.is_none());
         assert_eq!(scoped.workspace, PathBuf::from("/tmp/demo"));
 
-        let init = Cli::try_parse_from(["anvil", "init", "--no-hooks", "--pre-push"]).unwrap();
+        let init = Cli::try_parse_from([
+            "anvil",
+            "init",
+            "--no-hooks",
+            "--pre-push",
+            "--scaffold-agents",
+        ])
+        .unwrap();
         match init.command {
             Some(Commands::Init {
                 force,
                 no_hooks,
                 pre_push,
+                scaffold_agents,
                 json,
             }) => {
                 assert!(!force);
                 assert!(no_hooks);
                 assert!(pre_push);
+                assert!(scaffold_agents);
                 assert!(!json);
             }
             other => panic!("expected Init command, got {other:?}"),

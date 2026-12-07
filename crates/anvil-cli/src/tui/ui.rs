@@ -661,7 +661,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
             title: "Getting Started",
             verdict: "SETUP NEEDED".to_string(),
             tone: VerdictTone::Warn,
-            summary: "This repo isn't set up for Anvil yet. Press [I] to add agent rules, safe Git hooks, and run setup checks.".to_string(),
+            summary: "This repo isn't set up for Anvil yet. Press [I] to add anvil.json, safe Git hooks, and run setup checks.".to_string(),
             secondary: None,
             actions: vec![("I", "Set up repo"), ("n", "New task")],
         },

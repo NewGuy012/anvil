@@ -687,3 +687,260 @@ fn cli_finding_list_show_and_review_show_default_to_human_text_with_json_opt_in(
     assert_eq!(parsed_job["id"], rev_id);
     assert_eq!(parsed_job["guideline_checks"].as_array().unwrap().len(), 2);
 }
+
+fn run_hook_stdin(args: &[&str], payload: &Value) -> Value {
+    let mut child = Command::new(anvil_bin())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn anvil hook");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin
+            .write_all(serde_json::to_string(payload).unwrap().as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "hook {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON hook output")
+}
+
+#[test]
+fn hook_pre_tool_use_and_stop_end_to_end() {
+    let repo = init_git_repo();
+    let root = repo.path();
+    let root_str = root.to_string_lossy().into_owned();
+
+    // 1. Bare Git repo (no anvil.json, no .anvil/): destructive git triggers force_ask, safe allows, zero .anvil/ pollution.
+    let reset_resp = run_hook_stdin(
+        &["hook", "pre-tool-use"],
+        &serde_json::json!({
+            "cwd": root_str,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "git reset --hard HEAD" } }
+        }),
+    );
+    assert_eq!(reset_resp["decision"], "force_ask");
+    assert!(reset_resp["reason"].as_str().unwrap().contains("Anvil Git Guard"));
+
+    let safe_resp = run_hook_stdin(
+        &["hook", "pre-tool-use"],
+        &serde_json::json!({
+            "cwd": root_str,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "cargo test && git status" } }
+        }),
+    );
+    assert_eq!(safe_resp["decision"], "allow");
+
+    // Bare repo stays completely silent on writes and Stop, never creating `.anvil/`.
+    let bare_write = run_hook_stdin(
+        &["hook", "pre-tool-use"],
+        &serde_json::json!({
+            "cwd": root_str,
+            "toolCall": { "name": "write_file", "args": { "Path": root.join("NOTES.md") } }
+        }),
+    );
+    assert_eq!(bare_write["decision"], "allow");
+    let bare_stop = run_hook_stdin(
+        &["hook", "stop"],
+        &serde_json::json!({
+            "conversationId": "conv-bare",
+            "cwd": root_str,
+            "terminationReason": "NO_TOOL_CALL"
+        }),
+    );
+    assert!(bare_stop.get("decision").is_none());
+    assert!(!root.join(".anvil").exists());
+
+    // 2. Repo with anvil.json: governance -> force_ask, unsolicited .md -> deny, normal edit -> allow.
+    fs::write(
+        root.join("anvil.json"),
+        r#"{
+            "markdown_guard": {
+                "enabled": true,
+                "allow_new_globs": ["README.md"],
+                "governance_paths": ["AGENTS.md", "anvil.json"]
+            },
+            "comment_guard": { "forbid_suppressions": true },
+            "structural_rules": [{
+                "id": "no-anyhow",
+                "files": ["src/**"],
+                "forbid_imports": ["anyhow"],
+                "remediation": "use typed errors"
+            }],
+            "stop_hook": { "mode": "policy", "max_retries": 2 }
+        }"#,
+    )
+    .unwrap();
+    run_git(root, &["add", "anvil.json"]);
+    run_git(root, &["commit", "-m", "add anvil policy"]);
+
+    let gov_resp = run_hook_stdin(
+        &["hook", "pre-tool-use"],
+        &serde_json::json!({
+            "cwd": root_str,
+            "toolCall": { "name": "edit_file", "args": { "Path": root.join("anvil.json") } }
+        }),
+    );
+    assert_eq!(gov_resp["decision"], "force_ask");
+
+    let md_resp = run_hook_stdin(
+        &["hook", "pre-tool-use"],
+        &serde_json::json!({
+            "cwd": root_str,
+            "toolCall": { "name": "write_file", "args": { "Path": root.join("PLAN.md") } }
+        }),
+    );
+    assert_eq!(md_resp["decision"], "deny");
+
+    // 3. Stop hook enforces structural_rules, caps retries at max_retries (2), and skips USER_CANCELED.
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "use anyhow::Result;\npub fn f() {}\n").unwrap();
+
+    let canceled = run_hook_stdin(
+        &["hook", "stop"],
+        &serde_json::json!({
+            "conversationId": "conv-cancel",
+            "cwd": root_str,
+            "terminationReason": "USER_CANCELED"
+        }),
+    );
+    assert!(canceled.get("decision").is_none());
+
+    let stop_payload = serde_json::json!({
+        "conversationId": format!("conv-stop-{}", std::process::id()),
+        "cwd": root_str,
+        "terminationReason": "NO_TOOL_CALL"
+    });
+    let s1 = run_hook_stdin(&["hook", "stop"], &stop_payload);
+    assert_eq!(s1["decision"], "continue");
+    assert!(s1["reason"].as_str().unwrap().contains("no-anyhow"));
+
+    let s2 = run_hook_stdin(&["hook", "stop"], &stop_payload);
+    assert_eq!(s2["decision"], "continue");
+
+    // 3rd Stop hits max_retries=2 circuit breaker and allows termination cleanly.
+    let s3 = run_hook_stdin(&["hook", "stop"], &stop_payload);
+    assert!(s3.get("decision").is_none(), "circuit breaker should allow stop: {s3}");
+    assert!(!root.join(".anvil").exists());
+
+    // 4. Active worktree lease denies out-of-scope edits on PreToolUse.
+    run_anvil_ok(
+        root,
+        &[
+            "intent",
+            "create",
+            "--id",
+            "HOOK-1",
+            "--title",
+            "lease check",
+            "--own",
+            "src/**",
+        ],
+    );
+    run_anvil_ok(root, &["worktree", "open", "HOOK-1", "--own", "src/**"]);
+    let wt_root = root.join(".anvil/worktrees/HOOK-1");
+    let out_of_scope = run_hook_stdin(
+        &["hook", "pre-tool-use"],
+        &serde_json::json!({
+            "cwd": wt_root.to_string_lossy(),
+            "toolCall": { "name": "edit_file", "args": { "Path": wt_root.join("README.md") } }
+        }),
+    );
+    assert_eq!(out_of_scope["decision"], "deny");
+    assert!(
+        out_of_scope["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Anvil Lease Guard")
+    );
+}
+
+#[test]
+fn plugin_install_status_and_uninstall_lifecycle() {
+    let tmp = TempDir::new().unwrap();
+    let plugin_dir = tmp.path().join("anvil");
+    let p_str = plugin_dir.to_string_lossy().into_owned();
+
+    // 1. Default install writes plugin.json, hooks.json, logo, and 3 skills — zero mcp_config.json.
+    let install_out = run_anvil_ok(
+        tmp.path(),
+        &[
+            "plugin",
+            "install",
+            "--dir",
+            &p_str,
+            "--anvil-bin",
+            "/opt/my's/anvil",
+            "--json",
+        ],
+    );
+    let inst: Value = serde_json::from_slice(&install_out).unwrap();
+    assert_eq!(inst["hooks_configured"], true);
+    assert_eq!(inst["mcp_enabled"], false);
+    assert_eq!(inst["skills"].as_array().unwrap().len(), 3);
+    assert!(plugin_dir.join("plugin.json").is_file());
+    assert!(plugin_dir.join("hooks.json").is_file());
+    assert!(plugin_dir.join("assets/anvil-logo.jpg").is_file());
+    assert!(plugin_dir.join("skills/verify/SKILL.md").is_file());
+    assert!(plugin_dir.join("skills/code-review/SKILL.md").is_file());
+    assert!(plugin_dir.join("skills/pr-bundle/SKILL.md").is_file());
+    assert!(!plugin_dir.join("mcp_config.json").exists());
+
+    let hooks_json: Value =
+        serde_json::from_str(&fs::read_to_string(plugin_dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(
+        hooks_json["anvil-guard"]["PreToolUse"][0]["hooks"][0]["command"],
+        "'/opt/my'\\''s/anvil' hook pre-tool-use"
+    );
+    assert_eq!(
+        hooks_json["anvil-guard"]["Stop"][0]["command"],
+        "'/opt/my'\\''s/anvil' hook stop"
+    );
+
+    // 2. `--with-mcp` adds mcp_config.json, and `status` reports installed state accurately.
+    run_anvil_ok(
+        tmp.path(),
+        &["plugin", "install", "--dir", &p_str, "--with-mcp", "--json"],
+    );
+    assert!(plugin_dir.join("mcp_config.json").is_file());
+    let status_out = run_anvil_ok(tmp.path(), &["plugin", "status", "--dir", &p_str, "--json"]);
+    let st: Value = serde_json::from_slice(&status_out).unwrap();
+    assert_eq!(st["installed"], true);
+    assert_eq!(st["hooks_configured"], true);
+    assert_eq!(st["mcp_enabled"], true);
+
+    // 3. Reinstall without `--with-mcp` cleans up stale mcp_config.json.
+    run_anvil_ok(tmp.path(), &["plugin", "install", "--dir", &p_str, "--json"]);
+    assert!(!plugin_dir.join("mcp_config.json").exists());
+
+    // 4. Uninstall refuses unrelated directory, then cleanly removes genuine anvil plugin dir.
+    let unrelated = tmp.path().join("other");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("plugin.json"), r#"{"name":"someone-else"}"#).unwrap();
+    let bad_uninst = run_anvil(
+        tmp.path(),
+        &[
+            "plugin",
+            "uninstall",
+            "--dir",
+            &unrelated.to_string_lossy(),
+        ],
+    );
+    assert!(!bad_uninst.status.success());
+    assert!(unrelated.exists());
+
+    let uninst_out = run_anvil_ok(
+        tmp.path(),
+        &["plugin", "uninstall", "--dir", &p_str, "--json"],
+    );
+    let uninst: Value = serde_json::from_slice(&uninst_out).unwrap();
+    assert_eq!(uninst["removed"], true);
+    assert!(!plugin_dir.exists());
+}

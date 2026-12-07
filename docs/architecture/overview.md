@@ -17,7 +17,7 @@
 ## Local Storage Layout (`.anvil/`)
 
 - `.anvil/state.db` — SQLite (WAL mode, schema v3) storing `tasks`, `verify_runs`, `findings` (with `title`, `guideline_ref`), `finding_comments`, `review_jobs` (verdicts, `guideline_checks`, walkthrough layers, Mermaid & `statechart_mermaid` diagrams), `learnings`, and `counters`.
-- `anvil.json` (repo root, tracked in Git) — Strict **declarative** policy (executable keys forbidden): `markdown_guard`, `comment_guard`, `structural_rules`, declarative `verify_steps` + benchmark bounds, `features` (Feature Map), and `trust_zones`.
+- `anvil.json` (repo root, tracked in Git) — Strict **declarative** policy (executable keys forbidden): `markdown_guard`, `comment_guard`, `structural_rules`, declarative `verify_steps` + benchmark bounds, `features` (Feature Map), `trust_zones`, and `stop_hook`.
 - `REVIEW.md` (repo root, tracked in Git) — Optional declarative review guidelines and frontmatter settings (`auto_enqueue_on_commit`, `min_severity`, `min_confidence`, `max_diff_bytes`, `default_lenses`, `custom_types`, `ignore_paths`).
 - `.anvil/worker.json` (or `~/.config/anvil/worker.json`, untracked) — Optional executable local config (`auto_run_worker`, `panel_agents`, `verify_commands`).
 - `.anvil/events.jsonl` — Append-only JSONL log written after SQLite transaction commits.
@@ -26,19 +26,11 @@
 - `.anvil/verify/latest.json`, `.anvil/verify/<task_id>.json`, `.anvil/verify/benchmarks.json`, `.anvil/verify/artifacts/` — `HEAD`-stamped verification reports, benchmark baselines, and blake3-stamped runtime proof artifacts.
 - `.anvil/override_token.json` — Short-lived CSPRNG override token (`0o600` on Unix) for `anvil git-guard`.
 
-## Antigravity Global Permissions Baseline
+## Global Antigravity Plugin Layout (`~/.gemini/config/plugins/anvil/`)
 
-Add these baseline deny rules in `~/.gemini/antigravity-cli/settings.json` in addition to `anvil git-guard`:
+Installed and refreshed via `anvil plugin install`:
 
-```json
-{
-  "permissions": {
-    "deny": [
-      "command(git reset)",
-      "command(git stash)",
-      "command(git commit --amend)",
-      "command(git push --force)"
-    ]
-  }
-}
-```
+- `plugin.json` + `assets/anvil-logo.jpg` — Plugin manifest (`Anvil`) for Antigravity Customizations (`customization://anvil`).
+- `hooks.json` — Registers `anvil-guard` `PreToolUse` (`run_command` and file edit/write tools → `anvil hook pre-tool-use`) and `Stop` (`anvil hook stop`) pointing to the POSIX-quoted `anvil` binary.
+- `skills/{verify,code-review,pr-bundle}/SKILL.md` — On-demand `/verify`, `/code-review`, and `/pr-bundle` CLI-backed skills (zero MCP context overhead).
+- `mcp_config.json` — Written only when `anvil plugin install --with-mcp` is passed (attaches the stdio `anvil` MCP server globally).

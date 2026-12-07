@@ -31,9 +31,9 @@
    anvil plugin install
    ```
 
-   That's it. Toggle it anytime in Antigravity Customizations (`anvil plugin status` / `anvil plugin uninstall`). You do **not** need to run `anvil init` or commit `.agents/` files into every repository:
+   That's it—this writes `plugin.json`, `assets/anvil-logo.jpg`, `hooks.json`, and `skills/{verify,code-review,pr-bundle}/SKILL.md` under `~/.gemini/config/plugins/anvil/`. Toggle it anytime in Antigravity Customizations (`anvil plugin status` / `anvil plugin uninstall`). If upgrading from an older per-repo setup, delete any legacy `.agents/hooks.json` so hooks do not fire twice. You do **not** need to run `anvil init` or commit `.agents/` files into every repository:
 
-   - **Every Git repository (zero config, zero `.anvil/` pollution):** Destructive Git commands (`reset`, `clean`, `stash`, `--amend`, force/delete `push`, `GIT_*` config overrides) trigger an inline Antigravity `force_ask` confirmation so you can approve or deny with one click. Non-git commands and safe Git builtins (`status`, `diff`, `log`, `add`, `commit`) return in a few milliseconds with **zero child processes spawned**.
+   - **Every Git repository (zero config, zero `.anvil/` pollution):** Destructive Git commands (`reset`, `clean`, `stash`, `--amend`, force/delete `push`, `-c`/`--exec-path`, `GIT_*` config overrides) trigger an inline Antigravity `force_ask` confirmation (**Anvil Git Guard**) so you can approve or deny with one click. Non-git commands and safe Git builtins (`status`, `diff`, `log`, `add`, `commit`) return in a few milliseconds with **zero child processes spawned**.
    - **On-demand skills (zero MCP context overhead):** Use `/verify`, `/code-review`, and `/pr-bundle` whenever you want them.
 
 3. **Optional — add project rules to a repo (`anvil init`):**
@@ -43,19 +43,24 @@
    anvil init
    ```
 
-   Writes a minimal `anvil.json` (plus `.anvil/` in `.gitignore` and non-destructive `pre-commit`/`post-commit` hooks; pass `--no-hooks`, `--pre-push`, or `--scaffold-agents` for legacy per-repo `.agents/` files). Once a repo has `anvil.json`:
+   Writes a minimal `anvil.json` (including default `stop_hook` policy settings), appends `.anvil/` to `.gitignore`, installs non-destructive `pre-commit`/`post-commit` hooks, and runs `anvil doctor` (pass `--no-hooks`, `--pre-push`, or `--scaffold-agents` for legacy per-repo `.agents/` files). Once a repo has `anvil.json`:
 
-   - **`PreToolUse` (zero child processes):** Protects `governance_paths` via inline `force_ask`, blocks unsolicited scratchpad `.md` files (`markdown_guard`) via `deny`, and enforces active worktree `owned_paths` leases.
-   - **`Stop` (`<200ms` by default):** Runs single-pass diff policy (`structural_rules`, `comment_guard`, `markdown_guard`) and Rust AST anti-tautology lints before the agent stops, skips unchanged Q&A turns automatically, and caps retries (`max_retries: 2`) so loops never get stuck. Opt into full compile/lint/test `Stop` gating per repo with `"stop_hook": { "mode": "verify", "profile": "quick" }` in `anvil.json`.
+   - **`PreToolUse` (zero child processes):** Protects `governance_paths` via inline `force_ask` (**Anvil Governance Guard**), blocks unsolicited scratchpad `.md` files via `deny` (**Anvil Markdown Guard**), and enforces active worktree `owned_paths` leases and path boundaries (**Anvil Lease Guard** / **Anvil Path Guard**).
+   - **`Stop` (`<200ms` by default):** Runs single-pass diff policy (`structural_rules`, `comment_guard`, `markdown_guard`) and Rust AST anti-tautology lints before the agent stops—catching suppressions like `#[allow(...)]` via `decision: "continue"`—skips unchanged Q&A turns automatically, and caps retries (`max_retries: 2`) so loops never get stuck. Opt into full compile/lint/test `Stop` gating per repo with `"stop_hook": { "mode": "verify", "profile": "quick" }` in `anvil.json`.
 
-## Why `anvil`?
+## Why `anvil` Above Raw Antigravity Prompting?
 
-Prompt rules fade over long contexts, while heavy agent frameworks slow down everyday work. `anvil` moves deterministic invariants into lightweight native hooks:
+Prompt rules in `AGENTS.md` or chat are **advisory**—they compete for context and fade in long sessions. `anvil` enforces deterministic invariants at the tool and turn boundaries with near-zero latency:
+
+| Area | Prompting Antigravity Alone | Antigravity + `anvil` |
+| --- | --- | --- |
+| **Git & File Safety** | Relies on the model remembering not to reset, amend, force-push, or drop scratchpads | `PreToolUse` mechanically triggers inline `force_ask` on destructive Git & `governance_paths`, and hard-`deny`s unsolicited `.md` files or out-of-lease edits |
+| **Anti-Slop & Policy** | Agent can silence lints (`#[allow(...)]`), skip tests, or cross crate boundaries | `<200ms` `Stop` hook runs single-pass `anvil.json` policy (`structural_rules`, `comment_guard`, `markdown_guard`) and Rust AST anti-tautology lints, blocking turn completion until fixed |
+| **Trustworthy Proof** | "Tests pass" claims can drift from current edits | `anvil verify` (`/verify`) stamps format, check, clippy, test, and custom steps to `HEAD` + `tree_blake3`; `/pr-bundle` generates transcript-free `Outcome / Verification / Risk` summaries |
+| **Reviews & Parallelism** | Long threads lose diff/architecture context and collide in one checkout | `/code-review` packs enclosing Rust AST + blast radius + persistent `learnings`; opt-in `.anvil/` worktrees (`owned_paths` leases) and `anvil ui` coordinate concurrent tasks |
 
 - **Zero-lag fast path:** `read_file` and search tools never invoke `anvil`; `run_command` (non-git / safe git) and file edits spawn **zero child processes**; unchanged `Stop` turns short-circuit immediately.
-- **Declarative Policy & Anti-Slop (`anvil.json`):** Enforces import/layer walls (`structural_rules`), anti-suppression & skipped-test guards (`comment_guard`), unsolicited Markdown & governance-edit gates (`markdown_guard`), Feature Maps (`features`), and risk elevation (`trust_zones`) without allowing repo-tracked command execution.
-- **`HEAD`-Stamped Tiered Verification (`anvil verify`):** Auto-formats first (lease-scoped when active), runs typechecks, lints, tests, and AST anti-tautology checks across **Rust** (`cargo`), **Python** (`uv`, `ruff`, `ty`), and **TypeScript** (`bun`), plus profile-gated (`quick`/`standard`/`release`) custom runtime/benchmark/formal steps bound strictly in untracked `.anvil/worker.json`.
-- **Local AI Code Review (`/code-review`):** Uses [`REVIEW.md`](REVIEW.md) to build AST-aware review packets, ingest walkthroughs + `statechart_mermaid` diagrams, graduate recurring defects to `anvil.json` (`insights`), and distill transcript-free PR summaries (`/pr-bundle`).
+- **Multi-language & extensible verification (`anvil verify`):** Supports **Rust** (`cargo`), **Python** (`uv`, `ruff`, `ty`), and **TypeScript** (`bun`), plus profile-gated (`quick`/`standard`/`release`) custom steps bound strictly in untracked `.anvil/worker.json`.
 
 ## Opt-In Supervision Mode (Multi-Agent & High-Stakes Work)
 
@@ -66,7 +71,7 @@ For long autonomous runs or concurrent agents where chat transcripts stop scalin
 </p>
 
 - **Interactive TUI (`anvil` / `anvil ui`):** Monitor tasks, isolated `.anvil/worktrees/<task_id>` leases, `HEAD` verification status, patch-backed findings, and `pr-bundle` readiness across 5 tabs.
-- **Opt-in MCP Server (`anvil plugin install --with-mcp`):** Exposes stdio JSON-RPC 2.0 tools (`--read-only` / `--reviewer` / read-write) with validated per-call `workspace` overrides.
+- **Opt-in MCP Server (`anvil mcp` / `anvil plugin install --with-mcp`):** Exposes 29 stdio JSON-RPC 2.0 tools (plus `--read-only` 13-tool and `--reviewer` 17-tool modes) with validated per-call `workspace` overrides (`--with-mcp` writes `mcp_config.json` in the global plugin directory).
 
 <details>
 <summary>Example Supervision Mode CLI workflow</summary>
@@ -97,7 +102,7 @@ Run `anvil --help` to see all subcommands (`plugin`, `hook`, `init`, `verify`, `
 
 **Opt-in (off by default)**
 - **Full build/test `Stop` gating:** Set `"stop_hook": { "mode": "verify", "profile": "quick" }` in `anvil.json`.
-- **Global MCP server:** Pass `anvil plugin install --with-mcp`.
+- **Global MCP server:** Pass `anvil plugin install --with-mcp` (or configure repo-local `.agents/mcp_config.json` via `anvil init --scaffold-agents`).
 - **`pre-push` verification gate:** Pass `anvil init --pre-push` (or `anvil hooks install --pre-push`).
 - **Legacy per-repo `.agents/` scaffolding:** Pass `anvil init --scaffold-agents`.
 - **Automatic commit review queueing:** Set `auto_enqueue_on_commit: true` in [`REVIEW.md`](REVIEW.md).
@@ -111,7 +116,7 @@ Run `anvil --help` to see all subcommands (`plugin`, `hook`, `init`, `verify`, `
 ## Documentation
 
 - [Antigravity Plugin & Supervision Guide](docs/architecture/antigravity-supervision.md) — Native `hooks.json` lifecycle, plugin architecture, and opt-in `anvil ui` controls.
-- [Architecture Overview](docs/architecture/overview.md) — Crate layout, `.anvil/` storage, and permissions baseline.
+- [Architecture Overview](docs/architecture/overview.md) — Crate layout, `.anvil/` storage, and global plugin layout.
 - [Local AI Code Review Engine](docs/architecture/review-engine.md) — Review queues, panel synthesis, learnings, and refine loop.
 
 ## License

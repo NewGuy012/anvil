@@ -71,9 +71,14 @@ anvil plugin status                # inspect installed version, binary path, hoo
 anvil plugin uninstall             # validates plugin.json ownership before removing directory
 ```
 
-- `anvil plugin install` resolves and POSIX-quotes the canonical `anvil` executable path (`--anvil-bin` to override) so GUI/Electron Antigravity sessions work even when `~/.cargo/bin` is not in launchd's `$PATH`.
+- `anvil plugin install` writes `plugin.json`, `assets/anvil-logo.jpg`, `hooks.json` (`PreToolUse` for `run_command` and `edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content`, plus `Stop`), and `skills/{verify,code-review,pr-bundle}/SKILL.md` under `~/.gemini/config/plugins/anvil/`. It resolves and POSIX-quotes the canonical `anvil` executable path (`--anvil-bin` to override) so GUI/Electron Antigravity sessions work even when `~/.cargo/bin` is not in launchd's `$PATH`.
+- **Upgrading from per-repo `.agents/hooks.json`:** Remove any legacy `.agents/hooks.json` in repositories once the global plugin is installed so `PreToolUse` and `Stop` hooks do not run twice.
+- **Native Antigravity hook responses:**
+  - `PreToolUse` (`run_command`): **Anvil Git Guard** → inline `force_ask`.
+  - `PreToolUse` (edit/write in `anvil.json`/`.anvil/` repos): **Anvil Governance Guard** → inline `force_ask` (`governance_paths`); **Anvil Markdown Guard**, **Anvil Lease Guard**, and **Anvil Path Guard** → immediate `deny`.
+  - `Stop` (`NO_TOOL_CALL`): **Anvil Stop Check** → `continue` with file/line remediation when `lint_diff_fast` finds violations (such as `[no-lint-suppressions]` for `#[allow(...)]` or `[anti-tautology]`), or **Anvil Stop Verify** when `stop_hook.mode = "verify"`.
 - Toggle the plugin on/off live in Antigravity Customizations (`customization://anvil`).
-- Pass `anvil plugin install --with-mcp` only if you want global stdio MCP tools attached (every tool accepts an optional per-call `"workspace"` directory override, validated against symlinks and non-directories).
+- Pass `anvil plugin install --with-mcp` only if you want global stdio MCP tools attached (writes `mcp_config.json` for the read-write server; every tool accepts an optional per-call `"workspace"` directory override, validated against symlinks and non-directories).
 
 ---
 
@@ -90,7 +95,7 @@ anvil doctor          # validates anvil.json (passes cleanly without requiring .
 Optional flags:
 - `--no-hooks`: skip Git hook installation.
 - `--pre-push`: also install the `HEAD`-verified `pre-push` gate.
-- `--scaffold-agents`: also scaffold legacy per-repo `AGENTS.md`, `CLAUDE.md` symlink, `.agents/rules/standards.md`, the 3 `CORE_SKILLS`, and `.agents/mcp_config.json`.
+- `--scaffold-agents`: also scaffold legacy per-repo `AGENTS.md`, `CLAUDE.md` symlink, `.agents/rules/standards.md`, the 3 `CORE_SKILLS`, and `.agents/mcp_config.json` (does not create `.agents/hooks.json`, which lives in the global plugin).
 
 ---
 

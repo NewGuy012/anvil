@@ -1132,3 +1132,56 @@ fn cargo_subtable_dependencies_and_artifact_status_symlinks_are_rejected() {
         loud_rep.checks.steps
     );
 }
+
+#[test]
+fn lint_diff_fast_catches_policy_and_tautology_without_creating_anvil_dir() {
+    let dir = init_cargo_git_project();
+    let root = dir.path();
+
+    let policy = anvil_intent::parse_repo_policy_str(
+        r#"{
+            "markdown_guard": { "enabled": true, "allow_new_globs": ["README.md"] },
+            "comment_guard": { "forbid_suppressions": true },
+            "structural_rules": [{
+                "id": "no-anyhow",
+                "files": ["src/**"],
+                "forbid_imports": ["anyhow"],
+                "remediation": "use typed errors"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    // Clean tree produces zero violations and never creates `.anvil/`.
+    let clean = anvil_verify::lint_diff_fast(root, root, &policy, None, None).unwrap();
+    assert!(clean.is_clean());
+    assert_eq!(clean.files_checked, 0);
+    assert!(!root.join(".anvil").exists());
+
+    // Dirty tree with forbidden import, suppression, unsolicited md, and assertionless test.
+    fs::write(
+        root.join("src/lib.rs"),
+        "use anyhow::Result;\n#[allow(dead_code)]\npub fn add(a: i32, b: i32) -> i32 { a + b }\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn hollow() { let _ = super::add(1, 2); }\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("NOTES.md"), "scratchpad\n").unwrap();
+
+    let dirty = anvil_verify::lint_diff_fast(root, root, &policy, None, None).unwrap();
+    assert!(!dirty.is_clean());
+    assert!(dirty.files_checked >= 2);
+    assert!(
+        dirty
+            .policy_violations
+            .iter()
+            .any(|v| v.rule_id == "no-anyhow")
+    );
+    assert!(
+        dirty
+            .policy_violations
+            .iter()
+            .any(|v| v.rule_id == "markdown-guard")
+    );
+    assert!(!dirty.test_lint_violations.is_empty());
+    assert!(!root.join(".anvil").exists());
+}

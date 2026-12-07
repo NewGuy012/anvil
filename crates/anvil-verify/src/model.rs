@@ -227,3 +227,17 @@ pub struct VerifyOptions {
     pub profile: VerifyProfile,
     pub update_baselines: bool,
 }
+
+/// Result of single-pass diff policy and AST anti-tautology checks (no build/test execution).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastLintReport {
+    pub files_checked: usize,
+    pub policy_violations: Vec<PolicyViolation>,
+    pub test_lint_violations: Vec<TestLintViolation>,
+}
+
+impl FastLintReport {
+    pub fn is_clean(&self) -> bool {
+        self.policy_violations.is_empty() && self.test_lint_violations.is_empty()
+    }
+}

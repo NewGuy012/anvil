@@ -13,7 +13,8 @@ use anvil_intent::{
     CustomVerifyStep, DEFAULT_MAX_OUTPUT_BYTES, GlobMatcher, IntentError, IntentStore,
     ProcessRequest, RecordVerifyRunInput, RepoPolicy, Timestamp, VerifyCommandSpec, VerifyProfile,
     load_repo_policy, load_worker_config, read_bounded_bytes, read_bounded_file, reject_if_symlink,
-    run_command_bounded, safe_rel_path, validate_task_id, write_atomic,
+    run_command_bounded, safe_rel_path, validate_safe_token, validate_task_id, write_atomic,
+    write_safe_under_root,
 };
 
 use crate::anti_tautology::lint_tests_in_scope;
@@ -22,8 +23,8 @@ use crate::diff_scope::{
 };
 use crate::error::{Result, VerifyError};
 use crate::model::{
-    BenchmarkResult, Blocker, CheckSummary, PolicyViolation, StampStatus, TestLintViolation,
-    VerifiedArtifact, VerifyLanguage, VerifyOptions, VerifyReport, VerifyStep,
+    BenchmarkResult, Blocker, CheckSummary, FastLintReport, PolicyViolation, StampStatus,
+    TestLintViolation, VerifiedArtifact, VerifyLanguage, VerifyOptions, VerifyReport, VerifyStep,
 };
 use crate::policy_lint::lint_policy_in_scope;
 
@@ -40,16 +41,7 @@ const PYTHON_MARKERS: &[&str] = &[
 ];
 
 fn validate_cli_token(label: &str, value: &str) -> Result<()> {
-    if value.is_empty()
-        || value.starts_with('-')
-        || value.contains('\0')
-        || value.chars().any(char::is_whitespace)
-    {
-        return Err(VerifyError::Command(format!(
-            "invalid {label} `{value}`: must be non-empty without leading `-` or whitespace"
-        )));
-    }
-    Ok(())
+    validate_safe_token(label, value).map_err(|e| VerifyError::Command(e.to_string()))
 }
 
 fn verify_dir(workspace_root: &Path) -> PathBuf {
@@ -87,12 +79,33 @@ fn update_hashers(
     }
 }
 
-fn write_verify_file(workspace_root: &Path, path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
-    reject_if_symlink(&workspace_root.join(".anvil"), "anvil directory")?;
-    reject_if_symlink(&verify_dir(workspace_root), "verify directory")?;
-    reject_if_symlink(path, label)?;
-    write_atomic(path, bytes, false)?;
+fn write_verify_file(workspace_root: &Path, path: &Path, _label: &str, bytes: &[u8]) -> Result<()> {
+    let rel = path.strip_prefix(workspace_root).unwrap_or(path);
+    write_safe_under_root(workspace_root, rel, bytes, false)?;
     Ok(())
+}
+
+/// Runs single-pass diff policy and AST anti-tautology lints without invoking toolchains or writing `.anvil/`.
+pub fn lint_diff_fast(
+    workspace_root: &Path,
+    target_root: &Path,
+    policy: &RepoPolicy,
+    task_id: Option<&str>,
+    base_ref: Option<&str>,
+) -> Result<FastLintReport> {
+    let scope = collect_diff_scope(target_root, base_ref, false)?;
+    if scope.changed_ranges.is_empty() && scope.newly_added.is_empty() {
+        return Ok(FastLintReport::default());
+    }
+    let files_checked = scope.changed_ranges.len().max(scope.newly_added.len());
+    let policy_violations =
+        lint_policy_in_scope(workspace_root, target_root, policy, task_id, &scope, false)?;
+    let test_lint_violations = lint_tests_in_scope(target_root, &scope, false)?;
+    Ok(FastLintReport {
+        files_checked,
+        policy_violations,
+        test_lint_violations,
+    })
 }
 
 fn compute_repo_blake3s(

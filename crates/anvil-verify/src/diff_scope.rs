@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 
 use anvil_git::{
     diff_changed_line_ranges, git_ls_files, parse_unified_diff, resolve_merge_base_target,
+    run_git_raw, validate_git_ref,
 };
 use anvil_intent::{read_bounded_bytes, safe_rel_path};
 
-use crate::error::{Result, VerifyError};
+use crate::error::Result;
 
 pub(crate) const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -71,13 +71,8 @@ pub(crate) fn collect_diff_scope(
     base_ref: Option<&str>,
     scan_all: bool,
 ) -> Result<DiffScope> {
-    if let Some(r) = base_ref
-        && (r.is_empty()
-            || r.starts_with('-')
-            || r.contains('\0')
-            || r.chars().any(char::is_whitespace))
-    {
-        return Err(VerifyError::Command(format!("invalid base_ref `{r}`")));
+    if let Some(r) = base_ref {
+        validate_git_ref(r)?;
     }
 
     let diff_target = resolve_merge_base_target(repo_root, base_ref)?;
@@ -85,10 +80,7 @@ pub(crate) fn collect_diff_scope(
     let mut newly_added = BTreeSet::new();
 
     if !diff_target.is_empty() {
-        let diff_out = Command::new("git")
-            .args(["diff", "-U0", &diff_target])
-            .current_dir(repo_root)
-            .output()?;
+        let diff_out = run_git_raw(repo_root, &["diff", "-U0", &diff_target])?;
         if diff_out.status.success() {
             let parsed = parse_unified_diff(&String::from_utf8_lossy(&diff_out.stdout));
             for (path, file_ranges) in diff_changed_line_ranges(&parsed) {
@@ -98,10 +90,10 @@ pub(crate) fn collect_diff_scope(
             }
         }
 
-        let added_out = Command::new("git")
-            .args(["diff", "--name-only", "--diff-filter=A", &diff_target])
-            .current_dir(repo_root)
-            .output()?;
+        let added_out = run_git_raw(
+            repo_root,
+            &["diff", "--name-only", "--diff-filter=A", &diff_target],
+        )?;
         if added_out.status.success() {
             for line in String::from_utf8_lossy(&added_out.stdout).lines() {
                 let p = line.trim().replace('\\', "/");

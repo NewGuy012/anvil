@@ -23,15 +23,16 @@ pub use model::{
 pub use policy::{
     AgentBackendSpec, BenchmarkSpec, CommentGuardConfig, CompiledMarkdownGuard, CustomVerifyStep,
     FeatureSpec, MAX_POLICY_BYTES, MAX_WORKER_CONFIG_BYTES, MarkdownGuardConfig, RepoPolicy,
-    StructuralRule, TrustZonesConfig, VerifyCommandSpec, VerifyProfile, WorkerConfig,
-    is_markdown_path, load_repo_policy, load_worker_config, merge_feature_paths,
-    parse_repo_policy_str, read_bounded_bytes, read_bounded_file, reject_if_symlink,
-    resolve_feature, validate_repo_policy,
+    StopHookConfig, StopHookMode, StructuralRule, TrustZonesConfig, VerifyCommandSpec,
+    VerifyProfile, WorkerConfig, is_markdown_path, load_repo_policy, load_worker_config,
+    merge_feature_paths, parse_repo_policy_str, read_bounded_bytes, read_bounded_file,
+    reject_if_symlink, resolve_feature, validate_repo_policy,
 };
 pub use process::{DEFAULT_MAX_OUTPUT_BYTES, ProcessOutput, ProcessRequest, run_command_bounded};
 pub use router::{route_task, route_task_with_policy, suggest_tier};
 pub use store::{
-    IntentStore, clean_opt_text, lexical_clean, safe_rel_path, validate_rel_path_syntax,
-    validate_task_id, write_atomic,
+    IntentStore, clean_opt_text, ensure_dir_no_symlink, lexical_clean, safe_rel_path,
+    shell_quote_posix, validate_rel_path_syntax, validate_safe_token, validate_task_id,
+    write_atomic, write_safe_under_root,
 };
 pub use time::Timestamp;

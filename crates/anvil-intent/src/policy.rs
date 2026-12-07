@@ -261,6 +261,47 @@ impl Default for TrustZonesConfig {
     }
 }
 
+define_str_enum! {
+    /// Execution mode for the Antigravity `Stop` lifecycle hook.
+    #[derive(Default, Hash)]
+    pub enum StopHookMode {
+        Off => ("off"),
+        #[default]
+        Policy => ("policy"),
+        Verify => ("verify"),
+    }
+    err: "stop_hook mode"
+}
+
+fn default_quick_profile() -> VerifyProfile {
+    VerifyProfile::Quick
+}
+
+fn default_stop_max_retries() -> u8 {
+    2
+}
+
+/// Declarative settings controlling the Antigravity `Stop` lifecycle hook in `anvil.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StopHookConfig {
+    pub mode: StopHookMode,
+    #[serde(default = "default_quick_profile")]
+    pub profile: VerifyProfile,
+    #[serde(default = "default_stop_max_retries")]
+    pub max_retries: u8,
+}
+
+impl Default for StopHookConfig {
+    fn default() -> Self {
+        Self {
+            mode: StopHookMode::Policy,
+            profile: VerifyProfile::Quick,
+            max_retries: 2,
+        }
+    }
+}
+
 /// Declarative repository policy loaded from optional root `anvil.json`.
 /// Executable commands belong strictly in untracked `.anvil/worker.json` or `~/.config/anvil/worker.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -272,6 +313,7 @@ pub struct RepoPolicy {
     pub verify_steps: Vec<CustomVerifyStep>,
     pub features: BTreeMap<String, FeatureSpec>,
     pub trust_zones: TrustZonesConfig,
+    pub stop_hook: StopHookConfig,
 }
 
 /// External agent CLI runner specification configured in untracked `worker.json`.
@@ -430,6 +472,12 @@ fn reject_exec_keys_in_repo_policy(val: &Value) -> Result<()> {
 
 /// Validates globs, rule identifiers, step contracts, and benchmark bounds in a `RepoPolicy`.
 pub fn validate_repo_policy(policy: &RepoPolicy) -> Result<()> {
+    if policy.stop_hook.max_retries > 5 {
+        return Err(IntentError::InvalidInput(format!(
+            "stop_hook.max_retries ({}) must be <= 5",
+            policy.stop_hook.max_retries
+        )));
+    }
     GlobMatcher::compile(&policy.markdown_guard.allow_new_globs)?;
     GlobMatcher::compile(&policy.markdown_guard.governance_paths)?;
     GlobMatcher::compile(&policy.comment_guard.allow_suppression_globs)?;

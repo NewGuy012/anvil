@@ -1444,6 +1444,63 @@ pub fn write_atomic(target: &Path, contents: &[u8], restricted: bool) -> std::io
     Ok(())
 }
 
+/// Validates a non-empty CLI/ref token without leading `-`, whitespace, or NUL bytes.
+pub fn validate_safe_token(label: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.contains('\0')
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(IntentError::InvalidInput(format!(
+            "invalid {label} `{value}`: must be non-empty without leading `-` or whitespace"
+        )));
+    }
+    Ok(())
+}
+
+/// Quotes a string for POSIX `sh -c` using single quotes, rejecting NUL bytes.
+pub fn shell_quote_posix(raw: &str) -> Result<String> {
+    if raw.contains('\0') {
+        return Err(IntentError::InvalidInput(
+            "shell-quoted value must not contain NUL bytes".to_string(),
+        ));
+    }
+    Ok(format!("'{}'", raw.replace('\'', "'\\''")))
+}
+
+/// Ensures `root/rel_dir` exists without traversing or creating through any symlink.
+pub fn ensure_dir_no_symlink(root: &Path, rel_dir: &Path) -> Result<PathBuf> {
+    reject_if_symlink(root, "root directory")?;
+    let clean = validate_rel_path_syntax(&rel_dir.to_string_lossy())?;
+    let mut cursor = root.to_path_buf();
+    for comp in clean.components() {
+        cursor.push(comp);
+        reject_if_symlink(&cursor, &cursor.display().to_string())?;
+    }
+    fs::create_dir_all(&cursor)?;
+    Ok(cursor)
+}
+
+/// Writes `contents` atomically to `root/rel`, rejecting symlinks along every path segment.
+pub fn write_safe_under_root(
+    root: &Path,
+    rel: &Path,
+    contents: &[u8],
+    restricted: bool,
+) -> Result<()> {
+    reject_if_symlink(root, "root directory")?;
+    let clean = validate_rel_path_syntax(&rel.to_string_lossy())?;
+    if let Some(parent) = clean.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_dir_no_symlink(root, parent)?;
+    }
+    let target = root.join(&clean);
+    reject_if_symlink(&target, &clean.display().to_string())?;
+    write_atomic(&target, contents, restricted)?;
+    Ok(())
+}
+
 fn from_sql_err<E: std::error::Error + Send + Sync + 'static>(
     col: usize,
     err: E,

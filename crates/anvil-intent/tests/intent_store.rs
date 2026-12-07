@@ -1075,3 +1075,59 @@ fn schema_v1_to_v3_without_v3_columns_reads_and_migrates_safely() {
         .unwrap();
     assert_eq!(ver, 3);
 }
+
+#[test]
+fn stop_hook_policy_and_safe_io_shell_primitives() {
+    use anvil_intent::{
+        StopHookMode, VerifyProfile, parse_repo_policy_str, shell_quote_posix, validate_safe_token,
+        write_safe_under_root,
+    };
+
+    let default_policy = parse_repo_policy_str("{}").unwrap();
+    assert_eq!(default_policy.stop_hook.mode, StopHookMode::Policy);
+    assert_eq!(default_policy.stop_hook.profile, VerifyProfile::Quick);
+    assert_eq!(default_policy.stop_hook.max_retries, 2);
+
+    let custom = parse_repo_policy_str(
+        r#"{"stop_hook":{"mode":"verify","profile":"standard","max_retries":3}}"#,
+    )
+    .unwrap();
+    assert_eq!(custom.stop_hook.mode, StopHookMode::Verify);
+    assert_eq!(custom.stop_hook.profile, VerifyProfile::Standard);
+    assert_eq!(custom.stop_hook.max_retries, 3);
+
+    assert!(parse_repo_policy_str(r#"{"stop_hook":{"max_retries":6}}"#).is_err());
+    assert!(parse_repo_policy_str(r#"{"stop_hook":{"unknown":true}}"#).is_err());
+
+    assert_eq!(
+        shell_quote_posix("/opt/my's/anvil").unwrap(),
+        "'/opt/my'\\''s/anvil'"
+    );
+    assert!(shell_quote_posix("bad\0arg").is_err());
+
+    assert!(validate_safe_token("ref", "origin/main").is_ok());
+    assert!(validate_safe_token("ref", "--exec").is_err());
+    assert!(validate_safe_token("ref", "a b").is_err());
+
+    let dir = TempDir::new().unwrap();
+    write_safe_under_root(dir.path(), std::path::Path::new("nested/a.txt"), b"ok", false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("nested/a.txt")).unwrap(),
+        "ok"
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+        assert!(
+            write_safe_under_root(
+                dir.path(),
+                std::path::Path::new("linkdir/escape.txt"),
+                b"nope",
+                false
+            )
+            .is_err()
+        );
+    }
+}

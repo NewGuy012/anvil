@@ -17,6 +17,10 @@
 
 `anvil` is a single-binary guardrail and workflow toolkit for **Google Antigravity**. Install it once globally and keep prompting as usual—`anvil` stays out of the way on normal work and steps in only when a guardrail trips.
 
+<p align="center">
+  <img src="docs/assets/anvil-guardrails.png" alt="Google Antigravity with anvil inline Git guard, Stop check, and HEAD-stamped verification" width="840" />
+</p>
+
 ## Why `anvil`?
 
 Rules written in chat or `AGENTS.md` are only suggestions—models forget them as sessions grow. `anvil` enforces key safety and quality checks deterministically at tool and turn boundaries, with near-zero latency.
@@ -29,10 +33,6 @@ Rules written in chat or `AGENTS.md` are only suggestions—models forget them a
 | **Reviews & parallel work** | Long chats lose context; multiple agents collide in one checkout | Runs local AST-aware reviews (`/code-review`), writes clean PR summaries (`/pr-bundle`), and isolates parallel tasks in worktrees |
 
 - **No slowdown:** Read and search tools never invoke `anvil`, safe commands spawn zero extra processes, and unchanged Q&A turns skip checks automatically.
-
-<p align="center">
-  <img src="docs/assets/anvil-why.png" alt="Prompting alone vs. Antigravity with anvil guardrails" width="840" />
-</p>
 
 ## Quickstart
 

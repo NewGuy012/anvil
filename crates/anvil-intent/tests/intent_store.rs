@@ -1110,7 +1110,13 @@ fn stop_hook_policy_and_safe_io_shell_primitives() {
     assert!(validate_safe_token("ref", "a b").is_err());
 
     let dir = TempDir::new().unwrap();
-    write_safe_under_root(dir.path(), std::path::Path::new("nested/a.txt"), b"ok", false).unwrap();
+    write_safe_under_root(
+        dir.path(),
+        std::path::Path::new("nested/a.txt"),
+        b"ok",
+        false,
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("nested/a.txt")).unwrap(),
         "ok"

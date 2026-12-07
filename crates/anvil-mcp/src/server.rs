@@ -851,7 +851,10 @@ impl AnvilMcpServer {
             .map_err(|e| (e.rpc_code(), e.to_string()))
     }
 
-    fn resolve_call_workspace(&self, args: &mut Value) -> std::result::Result<PathBuf, (i64, String)> {
+    fn resolve_call_workspace(
+        &self,
+        args: &mut Value,
+    ) -> std::result::Result<PathBuf, (i64, String)> {
         let Some(raw) = args.as_object_mut().and_then(|obj| obj.remove("workspace")) else {
             return Ok(self.workspace_root.clone());
         };

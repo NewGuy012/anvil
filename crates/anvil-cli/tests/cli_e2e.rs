@@ -727,7 +727,12 @@ fn hook_pre_tool_use_and_stop_end_to_end() {
         }),
     );
     assert_eq!(reset_resp["decision"], "force_ask");
-    assert!(reset_resp["reason"].as_str().unwrap().contains("Anvil Git Guard"));
+    assert!(
+        reset_resp["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Anvil Git Guard")
+    );
 
     let safe_resp = run_hook_stdin(
         &["hook", "pre-tool-use"],
@@ -801,7 +806,11 @@ fn hook_pre_tool_use_and_stop_end_to_end() {
 
     // 3. Stop hook enforces structural_rules, caps retries at max_retries (2), and skips USER_CANCELED.
     fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(root.join("src/lib.rs"), "use anyhow::Result;\npub fn f() {}\n").unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "use anyhow::Result;\npub fn f() {}\n",
+    )
+    .unwrap();
 
     let canceled = run_hook_stdin(
         &["hook", "stop"],
@@ -827,7 +836,10 @@ fn hook_pre_tool_use_and_stop_end_to_end() {
 
     // 3rd Stop hits max_retries=2 circuit breaker and allows termination cleanly.
     let s3 = run_hook_stdin(&["hook", "stop"], &stop_payload);
-    assert!(s3.get("decision").is_none(), "circuit breaker should allow stop: {s3}");
+    assert!(
+        s3.get("decision").is_none(),
+        "circuit breaker should allow stop: {s3}"
+    );
     assert!(!root.join(".anvil").exists());
 
     // 4. Active worktree lease denies out-of-scope edits on PreToolUse.
@@ -917,7 +929,10 @@ fn plugin_install_status_and_uninstall_lifecycle() {
     assert_eq!(st["mcp_enabled"], true);
 
     // 3. Reinstall without `--with-mcp` cleans up stale mcp_config.json.
-    run_anvil_ok(tmp.path(), &["plugin", "install", "--dir", &p_str, "--json"]);
+    run_anvil_ok(
+        tmp.path(),
+        &["plugin", "install", "--dir", &p_str, "--json"],
+    );
     assert!(!plugin_dir.join("mcp_config.json").exists());
 
     // 4. Uninstall refuses unrelated directory, then cleanly removes genuine anvil plugin dir.
@@ -926,12 +941,7 @@ fn plugin_install_status_and_uninstall_lifecycle() {
     fs::write(unrelated.join("plugin.json"), r#"{"name":"someone-else"}"#).unwrap();
     let bad_uninst = run_anvil(
         tmp.path(),
-        &[
-            "plugin",
-            "uninstall",
-            "--dir",
-            &unrelated.to_string_lossy(),
-        ],
+        &["plugin", "uninstall", "--dir", &unrelated.to_string_lossy()],
     );
     assert!(!bad_uninst.status.success());
     assert!(unrelated.exists());

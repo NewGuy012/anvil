@@ -402,7 +402,10 @@ fn format_fast_lint_failure(report: &anvil_verify::FastLintReport) -> String {
         ));
     }
     for v in report.test_lint_violations.iter().take(8) {
-        lines.push(format!("- {}:{} [anti-tautology] {}", v.file, v.line, v.detail));
+        lines.push(format!(
+            "- {}:{} [anti-tautology] {}",
+            v.file, v.line, v.detail
+        ));
     }
     lines.push("Fix these violations before finishing.".to_string());
     lines.join("\n")
@@ -411,7 +414,10 @@ fn format_fast_lint_failure(report: &anvil_verify::FastLintReport) -> String {
 fn format_verify_failure(report: &anvil_verify::VerifyReport) -> String {
     let mut lines = vec!["Anvil Stop Verify failed:".to_string()];
     if let Some(ref b) = report.blocker {
-        lines.push(format!("- {}: {} ({})", b.condition, b.evidence, b.action_needed));
+        lines.push(format!(
+            "- {}: {} ({})",
+            b.condition, b.evidence, b.action_needed
+        ));
     }
     for diag in report.checks.diagnostics.iter().take(5) {
         lines.push(format!("- {diag}"));
@@ -436,7 +442,10 @@ fn quick_repo_fingerprint(repo_root: &Path) -> String {
     h = fnv1a64_update(h, porcelain.as_bytes());
     for line in porcelain.lines().take(256) {
         let raw_rel = line.get(3..).unwrap_or("").trim();
-        let rel = raw_rel.rsplit_once(" -> ").map(|(_, r)| r).unwrap_or(raw_rel);
+        let rel = raw_rel
+            .rsplit_once(" -> ")
+            .map(|(_, r)| r)
+            .unwrap_or(raw_rel);
         if rel.is_empty() {
             continue;
         }
@@ -492,7 +501,10 @@ fn retry_state_dir() -> Option<PathBuf> {
         env::temp_dir().join(format!("anvil-hooks-{tag}"))
     };
 
-    if reject_if_symlink(&base, "anvil hook state dir").ok()?.is_none() {
+    if reject_if_symlink(&base, "anvil hook state dir")
+        .ok()?
+        .is_none()
+    {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

@@ -748,8 +748,7 @@ fn extract_shell_c_script(args: &[String]) -> Option<&str> {
 fn env_assignment_key(tok: &str) -> Option<&str> {
     let (k, _) = tok.split_once('=')?;
     if !k.is_empty()
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !k.as_bytes()[0].is_ascii_digit()
     {
         Some(k)

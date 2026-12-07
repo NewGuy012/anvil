@@ -2,7 +2,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anvil_intent::{read_bounded_file, reject_if_symlink, shell_quote_posix, write_safe_under_root};
+use anvil_intent::{
+    read_bounded_file, reject_if_symlink, shell_quote_posix, write_safe_under_root,
+};
 use anvil_review::CORE_SKILLS;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -133,7 +135,11 @@ pub fn plugin_install(
         serde_json::to_string_pretty(&manifest)?.as_bytes(),
         &mut files_written,
     )?;
-    write_rel("assets/anvil-logo.jpg", PLUGIN_LOGO_BYTES, &mut files_written)?;
+    write_rel(
+        "assets/anvil-logo.jpg",
+        PLUGIN_LOGO_BYTES,
+        &mut files_written,
+    )?;
     write_rel(
         "hooks.json",
         serde_json::to_string_pretty(&hooks)?.as_bytes(),

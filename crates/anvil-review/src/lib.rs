@@ -37,9 +37,7 @@ pub use ingest::{
     IngestReviewInput, RawFindingOutput, RawReviewOutput, ReviewIngestReport, extract_json_payload,
     ingest_review_output,
 };
-pub use init::{
-    CORE_SKILLS, InitOptions, InitReport, init_workspace, init_workspace_with_options,
-};
+pub use init::{CORE_SKILLS, InitOptions, InitReport, init_workspace, init_workspace_with_options};
 pub use insights::{
     CandidateLearning, CategoryStat, GraduationCandidate, GraduationKind, HotspotStat,
     InsightsReport, generate_insights, promote_wontfix_to_learning,

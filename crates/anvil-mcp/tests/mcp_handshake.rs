@@ -411,3 +411,56 @@ fn mcp_finding_open_and_list_support_guidelines_filters_and_markdown() {
     assert_eq!(lines[0]["error"]["code"], -32700);
     assert_eq!(lines[1]["id"], 99);
 }
+
+#[test]
+fn per_call_workspace_override_routes_and_rejects_symlinks_or_files() {
+    let primary = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    anvil_review::init_workspace(other.path(), false).unwrap();
+
+    let server = AnvilMcpServer::new(primary.path(), true);
+    let mut frames = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "doctor_check",
+                "arguments": { "workspace": other.path().to_string_lossy() }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "doctor_check",
+                "arguments": { "workspace": other.path().join("anvil.json").to_string_lossy() }
+            }
+        }),
+    ];
+
+    #[cfg(unix)]
+    let sym_dir = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        let link = sym_dir.path().join("ws_link");
+        std::os::unix::fs::symlink(other.path(), &link).unwrap();
+        frames.push(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "doctor_check",
+                "arguments": { "workspace": link.to_string_lossy() }
+            }
+        }));
+    }
+
+    let resps = run_session(&server, frames);
+    let doc: Value = serde_json::from_str(response_text(&resps[0])).unwrap();
+    assert_eq!(doc["ok"], true);
+    assert_eq!(resps[1]["error"]["code"], -32602);
+    #[cfg(unix)]
+    assert_eq!(resps[2]["error"]["code"], -32602);
+}

@@ -59,6 +59,15 @@ pub(crate) fn build_input_schema(fields: &[FieldDef]) -> Value {
         }
         props.insert(f.name.to_string(), Value::Object(prop));
     }
+    if !props.contains_key("workspace") {
+        props.insert(
+            "workspace".to_string(),
+            json!({
+                "type": ["string", "null"],
+                "description": "Optional workspace directory override for this tool call."
+            }),
+        );
+    }
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",

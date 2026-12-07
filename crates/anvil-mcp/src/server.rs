@@ -842,16 +842,47 @@ impl AnvilMcpServer {
             .iter()
             .find(|t| t.name == name && self.access_mode.allows(t.min_mode))
             .ok_or_else(|| (-32602, format!("tool '{name}' not found")))?;
-        let args = match params.get("arguments") {
+        let mut args = match params.get("arguments") {
             None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
             Some(v) => v.clone(),
         };
-        self.dispatch_tool(tool.name, args)
+        let root = self.resolve_call_workspace(&mut args)?;
+        self.dispatch_tool(&root, tool.name, args)
             .map_err(|e| (e.rpc_code(), e.to_string()))
     }
 
-    fn dispatch_tool(&self, name: &str, args: Value) -> Result<String> {
-        let root = &self.workspace_root;
+    fn resolve_call_workspace(&self, args: &mut Value) -> std::result::Result<PathBuf, (i64, String)> {
+        let Some(raw) = args.as_object_mut().and_then(|obj| obj.remove("workspace")) else {
+            return Ok(self.workspace_root.clone());
+        };
+        if raw.is_null() {
+            return Ok(self.workspace_root.clone());
+        }
+        let Some(path_str) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err((
+                -32602,
+                "workspace override must be a non-empty directory path".to_string(),
+            ));
+        };
+        if path_str.contains('\0') {
+            return Err((
+                -32602,
+                "workspace override must not contain NUL bytes".to_string(),
+            ));
+        }
+        let path = PathBuf::from(path_str);
+        match anvil_intent::reject_if_symlink(&path, "workspace") {
+            Ok(Some(meta)) if meta.is_dir() => std::fs::canonicalize(&path)
+                .map_err(|e| (-32602, format!("invalid workspace '{path_str}': {e}"))),
+            Ok(_) => Err((
+                -32602,
+                format!("workspace '{path_str}' is not an existing directory"),
+            )),
+            Err(e) => Err((-32602, e.to_string())),
+        }
+    }
+
+    fn dispatch_tool(&self, root: &std::path::Path, name: &str, args: Value) -> Result<String> {
         match name {
             "intent_list" => run_json::<IntentListParams, _, _>(args, |p| {
                 let status = parse_opt(p.status.as_deref())?;

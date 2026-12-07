@@ -30,6 +30,10 @@ Rules written in chat or `AGENTS.md` are only suggestions—models forget them a
 
 - **No slowdown:** Read and search tools never invoke `anvil`, safe commands spawn zero extra processes, and unchanged Q&A turns skip checks automatically.
 
+<p align="center">
+  <img src="docs/assets/anvil-why.png" alt="Prompting alone vs. Antigravity with anvil guardrails" width="840" />
+</p>
+
 ## Quickstart
 
 ### 1. Install globally (works in every Git repo)

@@ -105,11 +105,12 @@ When running multiple agents concurrently or supervising unattended tasks, `anvi
 
 | Tab | What You Supervise | Operator Actions |
 | --- | --- | --- |
-| **`1 Tasks`** | Task queue (`YOUR TURN` / `AI WORKING`), `Next Step` verdict (`READY TO APPROVE`, `NEEDS REVIEW`, `BLOCKED`, `APPROVED`), latest note, and recent activity. | `I` set up repo · `A` approve & close · `R` request changes · `n` new task · `s` status · `m` mode · `w` open workspace |
-| **`2 Workspaces`** | Isolated `.anvil/worktrees/<task_id>` checkouts, dirty files, live `OUTSIDE ALLOWED FILES` lease alerts, and Git Safety unlock token status. | `X` remove workspace · `o` unlock Git safety for 2m (`ANVIL_GIT_OVERRIDE_TOKEN`) |
-| **`3 Checks`** | Structured check suite (`Compile`, `Linter`, `Tests`, `Test quality`), `HEAD`-stamped verdict, and concise diagnostics. | `v` run checks async · `A` approve task · `j`/`k` scroll |
-| **`4 Review`** | Severity-sorted open review findings (`title`, `guideline_ref`, inline `-`/`+` diff, context), comments, and `Project Rules Checked` / Mermaid summary (`L`). | `a` apply fix · `x` fixed · `W` ignore · `c` comment · `l` mute rule · `f` open/all · `t` task/all · `L` summary |
-| **`5 Ship & PR`** | Pre-Ship Checklist (`Repo setup`, `Tests & lint`, `Review issues`, `File scope`) and `anvil pr-bundle` preview. | `A` approve task · `v` run checks · `r` refresh · `j`/`k` scroll |
+| **Global** | Live status header (`verifying`, `reviewing`, `refining`, `garden audit`) and **`[T]` Automation & Inactive Feature Toggles** (`anvil.json`, `REVIEW.md`, `.anvil/worker.json`, `.git/hooks/`, `.agents/mcp_config.json`, plugin MCP). | `1-5`/`Tab` tabs · `T` feature toggles · `v` run checks · `A` approve · `R` request changes · `I` init repo · `r` refresh · `?` help |
+| **`1 Tasks`** | Task queue (`YOUR TURN` / `AI WORKING`), `Next Step` verdict (`READY TO APPROVE`, `NEEDS REVIEW`, `BLOCKED`, `APPROVED`), latest note, and recent activity. | `n` new · `e` edit tier/paths · `y` claim/sweep · `p` AST `ctx pack` · `s` status · `m` mode · `w` open workspace |
+| **`2 Workspaces`** | Isolated `.anvil/worktrees/<task_id>` checkouts, dirty files, live `OUTSIDE ALLOWED FILES` lease alerts, Git hooks status, and Git Safety unlock token status. | `X` remove workspace · `P` prune stale · `h` Git hooks manager · `o` unlock Git safety for 2m (`ANVIL_GIT_OVERRIDE_TOKEN`) |
+| **`3 Checks`** | Structured check suite (`Compile`, `Linter`, `Tests`, `Test quality`), active verify profile, `stop_hook` mode, `HEAD`-stamped verdict, and diagnostics. | `v` run checks async · `p` cycle profile (`quick`/`standard`/`release`) · `O` verify options · `H` cycle `stop_hook` mode |
+| **`4 Review`** | Open review findings (`title`, `guideline_ref`, inline `-`/`+` diff, context), `Walkthrough` summary/Mermaid (`L`), and `Insights & Learnings` (`i`). | `g` run/pack code review · `F` refine loop · `N` open finding · `a` apply fix · `x` fixed · `W` ignore · `c` comment · `l` mute · `C` compact · `f`/`t` filters · `L` summary · `i` insights (`a` add / `d` remove learning) |
+| **`5 Ship & PR`** | Pre-Ship Checklist (`Repo setup`, `Tests & lint`, `Review issues`, `File scope`, `Garden audit`), and `anvil pr-bundle` preview. | `g` toggle `doctor --garden` · `p` toggle PR `--with-walkthrough` · `e` export `.anvil/pr-bundle-latest.md` + copy · `A` approve · `r` refresh |
 
 ### Mechanical Guardrails (Beyond Prompts)
 

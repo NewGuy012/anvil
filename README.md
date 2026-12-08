@@ -66,7 +66,7 @@ Creates a minimal `anvil.json`, adds `.anvil/` to `.gitignore`, and installs saf
 
 For long autonomous runs or parallel agents, `anvil` includes an opt-in local control plane (`.anvil/`):
 
-- **Terminal dashboard (`anvil` or `anvil ui`):** Track tasks, isolated `.anvil/worktrees/<task_id>` workspaces, `HEAD` verification status, review findings, and PR readiness across 5 tabs.
+- **Terminal dashboard (`anvil` or `anvil ui`):** Track and trigger all manual workflows (task edit/claim/AST `ctx pack`, worktree prune/Git hooks, verify profiles/options, code review run/pack/refine, insights & learnings, `doctor --garden`, and PR walkthrough/export) across 5 tabs, plus press **`T`** anywhere to toggle opt-in/inactive rules, hooks, workers, and MCP servers.
 - **Opt-in MCP server (`anvil plugin install --with-mcp`):** Exposes `anvil` tools over stdio JSON-RPC (`anvil mcp`, plus `--read-only` and `--reviewer` modes).
 
 <details>
@@ -91,7 +91,7 @@ Run `anvil --help` to explore all subcommands.
 | --- | --- |
 | **Global plugin** (`anvil plugin install`) | Inline destructive-Git confirmation in every repo + `/verify`, `/code-review`, and `/pr-bundle` skills (no MCP tools loaded). |
 | **Repo config** (`anvil init`) | Adds `anvil.json` rules, unsolicited `.md` & lease blocking, `<200ms` turn-end policy lint, and safe `pre-commit`/`post-commit` hooks. |
-| **Opt-in extras** | Full build/test turn-end gating (`stop_hook.mode: "verify"`), global MCP (`--with-mcp`), `pre-push` gate (`--pre-push`), legacy `.agents/` scaffolding (`--scaffold-agents`), and auto-queued commit reviews (`auto_enqueue_on_commit: true` in [`REVIEW.md`](REVIEW.md)). |
+| **Opt-in extras** | Full build/test turn-end gating (`stop_hook.mode: "verify"`), global MCP (`--with-mcp`), `pre-push` gate (`--pre-push`), legacy `.agents/` scaffolding (`--scaffold-agents`), and auto-queued commit reviews (`auto_enqueue_on_commit: true` in [`REVIEW.md`](REVIEW.md)) — all toggleable live from `anvil ui` (`[T]`). |
 
 ## Compatibility
 

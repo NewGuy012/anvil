@@ -18,7 +18,7 @@
 `anvil` is a single-binary guardrail and workflow toolkit for **Google Antigravity**. Install it once globally and keep prompting as usual—`anvil` stays out of the way on normal work and steps in only when a guardrail trips.
 
 <p align="center">
-  <img src="docs/assets/anvil-guardrails.png" alt="Google Antigravity with anvil inline Git guard, Stop check, and HEAD-stamped verification" width="840" />
+  <img src="docs/assets/anvil-ui.png" alt="anvil ui supervision dashboard" width="840" />
 </p>
 
 ## Why `anvil`?
@@ -65,10 +65,6 @@ Creates a minimal `anvil.json`, adds `.anvil/` to `.gitignore`, and installs saf
 ## Optional: Supervision Mode (TUI, Worktrees & MCP)
 
 For long autonomous runs or parallel agents, `anvil` includes an opt-in local control plane (`.anvil/`):
-
-<p align="center">
-  <img src="docs/assets/anvil-ui.png" alt="anvil ui supervision dashboard" width="840" />
-</p>
 
 - **Terminal dashboard (`anvil` or `anvil ui`):** Track tasks, isolated `.anvil/worktrees/<task_id>` workspaces, `HEAD` verification status, review findings, and PR readiness across 5 tabs.
 - **Opt-in MCP server (`anvil plugin install --with-mcp`):** Exposes `anvil` tools over stdio JSON-RPC (`anvil mcp`, plus `--read-only` and `--reviewer` modes).

@@ -683,3 +683,365 @@ fn tui_long_finding_path_preserves_filename_in_narrow_sidebar() {
         "filename and line range should stay visible in narrow sidebar: {txt}"
     );
 }
+
+#[test]
+fn tui_exposes_manual_workflows_across_all_five_tabs() {
+    let repo = init_supervised_repo();
+    let root = repo.path();
+    fs::write(
+        root.join("anvil.json"),
+        "{\"markdown_guard\":{\"enabled\":true,\"allow_new_globs\":[\"README.md\"],\"governance_paths\":[]}}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("REVIEW.md"),
+        "---\nauto_enqueue_on_commit: false\n---\n# Policy\n- Keep clean.\n",
+    )
+    .unwrap();
+    let store = IntentStore::open(root).expect("open store");
+    store
+        .create_task(CreateTaskInput {
+            id: Some("MAN-1".to_string()),
+            title: "Original title".to_string(),
+            description: String::new(),
+            tier: Some(TaskTier::Quick),
+            mode: Some(TaskMode::Implement),
+            acceptance_criteria: vec![],
+            owned_paths: vec!["src/owned.rs".to_string()],
+        })
+        .unwrap();
+
+    let mut app = App::new(root.to_path_buf()).expect("init app");
+    let mut terminal = Terminal::new(TestBackend::new(130, 38)).unwrap();
+
+    // Tab 1: Edit task [e], Claim task [y], Preview AST ctx pack [p].
+    handle_key_event(&mut app, key(KeyCode::Char('e')));
+    handle_key_event(&mut app, key(KeyCode::Tab)); // tier
+    handle_key_event(&mut app, key(KeyCode::Right)); // Quick -> Standard
+    handle_key_event(&mut app, key(KeyCode::Right)); // Standard -> Arch
+    handle_key_event(&mut app, key(KeyCode::Tab)); // mode
+    handle_key_event(&mut app, key(KeyCode::Tab)); // owned_paths
+    for ch in ", src/other.rs".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    let edited = store.get_task("MAN-1").unwrap();
+    assert_eq!(edited.tier, TaskTier::Arch);
+    assert_eq!(edited.owned_paths, vec!["src/owned.rs", "src/other.rs"]);
+
+    handle_key_event(&mut app, key(KeyCode::Char('y')));
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert_eq!(
+        store.get_task("MAN-1").unwrap().claimed_by.as_deref(),
+        Some("operator")
+    );
+
+    handle_key_event(&mut app, key(KeyCode::Char('p')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Preview AST Context"));
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert!(root.join(".anvil/ctx-pack-latest.xml").exists());
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("AST Context Pack"));
+    handle_key_event(&mut app, key(KeyCode::Char('j')));
+    handle_key_event(&mut app, key(KeyCode::Esc));
+
+    // Tab 2: Hooks [h] & Prune [P].
+    handle_key_event(&mut app, key(KeyCode::Char('2')));
+    handle_key_event(&mut app, key(KeyCode::Char('h')));
+    handle_key_event(&mut app, key(KeyCode::Char(' '))); // install core hooks
+    handle_key_event(&mut app, key(KeyCode::Down));
+    handle_key_event(&mut app, key(KeyCode::Char(' '))); // install pre-push
+    handle_key_event(&mut app, key(KeyCode::Esc));
+    let hs = anvil_git::hooks_status(root).unwrap();
+    assert!(hs.core_installed());
+    assert!(hs.pre_push);
+
+    fs::create_dir_all(root.join(".anvil/leases")).unwrap();
+    fs::write(
+        root.join(".anvil/leases/ORPHAN-1.json"),
+        "{\"task_id\":\"ORPHAN-1\",\"worktree_name\":\"ORPHAN-1\",\"worktree_path\":\".anvil/worktrees/ORPHAN-1\",\"branch\":\"anvil/ORPHAN-1\",\"owned_paths\":[],\"created_at\":\"2026-01-01T00:00:00Z\"}",
+    )
+    .unwrap();
+    handle_key_event(&mut app, key(KeyCode::Char('P')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Prune Stale Workspaces?"));
+    handle_key_event(&mut app, key(KeyCode::Char('y')));
+    assert!(!root.join(".anvil/leases/ORPHAN-1.json").exists());
+
+    // Tab 3: Profile [p], Stop hook [H], Verify Options [O].
+    handle_key_event(&mut app, key(KeyCode::Char('3')));
+    handle_key_event(&mut app, key(KeyCode::Char('p')));
+    assert_eq!(app.verify_opts.profile, anvil_intent::VerifyProfile::Release);
+    handle_key_event(&mut app, key(KeyCode::Char('H')));
+    assert_eq!(
+        anvil_intent::load_repo_policy(root)
+            .unwrap()
+            .unwrap()
+            .stop_hook
+            .mode,
+        anvil_intent::StopHookMode::Verify
+    );
+    handle_key_event(&mut app, key(KeyCode::Char('O')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Verify Options"));
+    handle_key_event(&mut app, key(KeyCode::Esc));
+
+    // Tab 4: Open Finding [N], Run/Pack Review [g], Insights & Learnings [i] (+ add/remove).
+    handle_key_event(&mut app, key(KeyCode::Char('4')));
+    handle_key_event(&mut app, key(KeyCode::Char('N')));
+    for ch in "src/owned.rs".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Tab)); // line
+    handle_key_event(&mut app, key(KeyCode::Tab)); // title
+    handle_key_event(&mut app, key(KeyCode::Tab)); // mechanism
+    for ch in "Missing check".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert_eq!(store.list_findings(Some("MAN-1"), true).unwrap().len(), 1);
+
+    // Queue + Pack (Antigravity) review.
+    handle_key_event(&mut app, key(KeyCode::Char('g')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Run or Pack Code Review"));
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert!(root.join(".anvil/review-pack-latest.md").exists());
+    assert!(
+        !store
+            .list_review_jobs(Some("MAN-1"), None)
+            .unwrap()
+            .is_empty()
+    );
+    handle_key_event(&mut app, key(KeyCode::Esc));
+
+    // Insights & Learnings view [i]: add learning [a] and remove [d].
+    handle_key_event(&mut app, key(KeyCode::Char('i')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Review Insights & Learnings"));
+    handle_key_event(&mut app, key(KeyCode::Char('a')));
+    for ch in "unwrap_or_default".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Tab));
+    for ch in "Acceptable default".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert_eq!(store.list_learnings(true).unwrap().len(), 1);
+    handle_key_event(&mut app, key(KeyCode::Char('d')));
+    assert!(store.list_learnings(true).unwrap().is_empty());
+
+    // Async configured panel review runner via `.anvil/worker.json`.
+    let mock_review = serde_json::json!({
+        "verdict": "pass",
+        "effort_score": 1,
+        "risk_level": "low",
+        "summary_md": "Async mock review clean",
+        "findings": []
+    })
+    .to_string();
+    let script_path = root.join(".anvil/mock-rev.sh");
+    fs::write(
+        &script_path,
+        format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{mock_review}'\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    anvil_intent::save_worker_config(
+        root,
+        &anvil_intent::WorkerConfig {
+            auto_run_worker: false,
+            panel_agents: vec![anvil_intent::AgentBackendSpec {
+                name: "mock".to_string(),
+                command: script_path.display().to_string(),
+                args: vec![],
+                model: Some("mock-1".to_string()),
+                timeout_secs: Some(30),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.refresh().unwrap();
+    handle_key_event(&mut app, key(KeyCode::Char('g')));
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert!(app.reviewing);
+    for _ in 0..50 {
+        app.poll_background();
+        if !app.reviewing {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!app.reviewing);
+    assert!(!app.banner_is_error, "{}", app.banner_message);
+    assert!(
+        store
+            .list_review_jobs(Some("MAN-1"), Some(anvil_intent::ReviewJobStatus::Completed))
+            .unwrap()
+            .iter()
+            .any(|j| j.summary_md.as_deref() == Some("Async mock review clean"))
+    );
+
+    // Refine modal [F]: empty fixer validation + background execution.
+    handle_key_event(&mut app, key(KeyCode::Char('F')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Run Refine Loop"));
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert!(app.banner_is_error);
+    for ch in "/usr/bin/true".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert!(app.refining);
+    for _ in 0..50 {
+        app.poll_background();
+        if !app.refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!app.refining);
+
+    // Tab 5: Toggle garden [g], walkthrough [p], export [e].
+    handle_key_event(&mut app, key(KeyCode::Char('5')));
+    handle_key_event(&mut app, key(KeyCode::Char('g')));
+    for _ in 0..80 {
+        app.poll_background();
+        if !app.auditing_garden {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!app.auditing_garden);
+    assert!(
+        app.doctor_report
+            .as_ref()
+            .and_then(|d| d.garden.as_ref())
+            .is_some()
+    );
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Garden audit"));
+
+    handle_key_event(&mut app, key(KeyCode::Char('p')));
+    assert!(app.pr_with_walkthrough);
+    handle_key_event(&mut app, key(KeyCode::Char('e')));
+    assert!(root.join(".anvil/pr-bundle-latest.md").exists());
+}
+
+#[test]
+fn tui_toggles_modal_updates_all_inactive_features_safely() {
+    let repo = init_supervised_repo();
+    let root = repo.path();
+    fs::write(
+        root.join("anvil.json"),
+        "{\"markdown_guard\":{\"enabled\":true,\"allow_new_globs\":[\"README.md\"],\"governance_paths\":[]}}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("REVIEW.md"),
+        "---\nauto_enqueue_on_commit: false\n---\n# Guidelines\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".agents/mcp_config.json"),
+        "{\"mcpServers\":{\"anvil\":{\"command\":\"anvil\",\"args\":[\"mcp\"]},\"anvil-readonly\":{\"command\":\"anvil\",\"args\":[\"mcp\",\"--read-only\"],\"disabled\":true},\"anvil-reviewer\":{\"command\":\"anvil\",\"args\":[\"mcp\",\"--reviewer\"],\"disabled\":true}}}\n",
+    )
+    .unwrap();
+
+    let plugin_dir = TempDir::new().unwrap();
+    let mut app = App::new(root.to_path_buf()).expect("init app");
+    app.plugin_dir_override = Some(plugin_dir.path().to_path_buf());
+
+    let mut terminal = Terminal::new(TestBackend::new(130, 38)).unwrap();
+    handle_key_event(&mut app, key(KeyCode::Char('T')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let txt = buffer_text(&terminal);
+    assert!(txt.contains("Automation & Inactive Feature Toggles"), "{txt}");
+
+    // Row 0: Stop hook mode (policy -> verify).
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    assert_eq!(
+        anvil_intent::load_repo_policy(root)
+            .unwrap()
+            .unwrap()
+            .stop_hook
+            .mode,
+        anvil_intent::StopHookMode::Verify
+    );
+
+    // Move to row 5 (forbid_inline_comments) and toggle ON.
+    for _ in 0..5 {
+        handle_key_event(&mut app, key(KeyCode::Down));
+    }
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    assert!(
+        anvil_intent::load_repo_policy(root)
+            .unwrap()
+            .unwrap()
+            .comment_guard
+            .forbid_inline_comments
+    );
+
+    // Row 7: REVIEW.md auto_enqueue_on_commit -> true.
+    handle_key_event(&mut app, key(KeyCode::Down)); // row 6
+    handle_key_event(&mut app, key(KeyCode::Down)); // row 7
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    assert!(
+        anvil_review::load_review_config(root)
+            .unwrap()
+            .0
+            .auto_enqueue_on_commit
+    );
+
+    // Row 8: .anvil/worker.json auto_run_worker -> true.
+    handle_key_event(&mut app, key(KeyCode::Down));
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    assert!(anvil_intent::load_worker_config(root).unwrap().auto_run_worker);
+
+    // Row 9: panel_agents claude -> added.
+    handle_key_event(&mut app, key(KeyCode::Down));
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    assert!(
+        anvil_intent::load_worker_config(root)
+            .unwrap()
+            .panel_agents
+            .iter()
+            .any(|a| a.name == "claude")
+    );
+
+    // Row 12 (Git hooks core) & Row 13 (Git pre-push).
+    for _ in 0..3 {
+        handle_key_event(&mut app, key(KeyCode::Down));
+    }
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    handle_key_event(&mut app, key(KeyCode::Down));
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    let hs = anvil_git::hooks_status(root).unwrap();
+    assert!(hs.core_installed());
+    assert!(hs.pre_push);
+
+    // Row 15: Repo MCP server anvil-readonly -> enabled.
+    handle_key_event(&mut app, key(KeyCode::Down)); // row 14 (anvil)
+    handle_key_event(&mut app, key(KeyCode::Down)); // row 15 (anvil-readonly)
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    let mcp_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".agents/mcp_config.json")).unwrap())
+            .unwrap();
+    assert!(mcp_val["mcpServers"]["anvil-readonly"].get("disabled").is_none());
+
+    // Row 17: Global Plugin MCP -> enabled inside plugin_dir_override.
+    handle_key_event(&mut app, key(KeyCode::Down)); // row 16 (anvil-reviewer)
+    handle_key_event(&mut app, key(KeyCode::Down)); // row 17 (GlobalPluginMcp)
+    handle_key_event(&mut app, key(KeyCode::Char(' ')));
+    assert!(plugin_dir.path().join("mcp_config.json").is_file());
+    assert!(!app.banner_is_error, "{}", app.banner_message);
+
+    handle_key_event(&mut app, key(KeyCode::Esc));
+}

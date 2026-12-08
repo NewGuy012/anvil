@@ -10,26 +10,26 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Tabs,
-        Wrap,
+        Block, BorderType, Borders, List, ListItem, ListState, Padding, Paragraph, Tabs, Wrap,
     },
 };
 
 use super::app::{
-    App, FormField, ModalState, Tab, plural, task_mode_label, task_status_label, task_tier_label,
+    App, ReviewTabView, Tab, plural, task_mode_label, task_status_label, task_tier_label,
 };
+use super::ui_modals::render_active_modal;
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
-const ACCENT: Color = Color::Rgb(234, 88, 12);
-const SURFACE: Color = Color::Rgb(30, 41, 59);
+pub(super) const ACCENT: Color = Color::Rgb(234, 88, 12);
+pub(super) const SURFACE: Color = Color::Rgb(30, 41, 59);
 const BORDER_MUTED: Color = Color::DarkGray;
-const TEXT_MUTED: Color = Color::DarkGray;
-const TEXT_SOFT: Color = Color::Gray;
-const OK_FG: Color = Color::Green;
-const WARN_FG: Color = Color::Yellow;
-const ERR_FG: Color = Color::Red;
-const INFO_FG: Color = Color::Cyan;
+pub(super) const TEXT_MUTED: Color = Color::DarkGray;
+pub(super) const TEXT_SOFT: Color = Color::Gray;
+pub(super) const OK_FG: Color = Color::Green;
+pub(super) const WARN_FG: Color = Color::Yellow;
+pub(super) const ERR_FG: Color = Color::Red;
+pub(super) const INFO_FG: Color = Color::Cyan;
 
 #[derive(Debug, Clone, Copy)]
 struct TabLayout {
@@ -103,29 +103,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     }
 
     render_footer(frame, app, outer[3]);
-
-    match &app.modal {
-        ModalState::None => {}
-        ModalState::Help => render_help_modal(frame),
-        ModalState::ConfirmCloseWorktree { task_id } => render_confirm_close_modal(frame, task_id),
-        ModalState::NewTask(form) => render_new_task_modal(frame, form),
-        ModalState::FindingComment { finding_id, body } => {
-            render_text_input_modal(
-                frame,
-                " Add Comment ",
-                &format!("Comment on {finding_id} (Enter sends · Esc cancels)"),
-                body,
-            );
-        }
-        ModalState::RequestChanges { task_id, note } => {
-            render_text_input_modal(
-                frame,
-                " Request Changes ",
-                &format!("Tell the AI what to change for {task_id} (Enter sends · Esc cancels)"),
-                note,
-            );
-        }
-    }
+    render_active_modal(frame, &app.modal);
 }
 
 fn split_tab_layout(area: Rect) -> TabLayout {
@@ -143,7 +121,7 @@ fn split_tab_layout(area: Rect) -> TabLayout {
     }
 }
 
-fn card_block<'a>(title: impl Into<String>, border_fg: Color) -> Block<'a> {
+pub(super) fn card_block<'a>(title: impl Into<String>, border_fg: Color) -> Block<'a> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -228,23 +206,7 @@ fn render_detail_pane(
     frame.render_widget(detail, area);
 }
 
-fn render_modal_box(
-    frame: &mut Frame<'_>,
-    pct_x: u16,
-    pct_y: u16,
-    title: &str,
-    border_fg: Color,
-    lines: Vec<Line<'static>>,
-) {
-    let area = centered_rect(pct_x, pct_y, frame.area());
-    frame.render_widget(Clear, area);
-    let modal = Paragraph::new(lines)
-        .block(card_block(title, border_fg))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(modal, area);
-}
-
-fn action_hints_line(hints: &[(&str, &str)]) -> Line<'static> {
+pub(super) fn action_hints_line(hints: &[(&str, &str)]) -> Line<'static> {
     let gap = if hints.len() >= 5 { "  " } else { "   " };
     let mut spans = Vec::with_capacity(hints.len() * 3);
     for (idx, (key, label)) in hints.iter().enumerate() {
@@ -367,6 +329,28 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)),
         verify_pill,
     ];
+    let sp_ch = SPINNER[(app.tick_count as usize) % SPINNER.len()];
+    if app.reviewing {
+        right_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
+        right_spans.push(Span::styled(
+            format!("{sp_ch} running review"),
+            Style::default().fg(INFO_FG),
+        ));
+    }
+    if app.refining {
+        right_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
+        right_spans.push(Span::styled(
+            format!("{sp_ch} refining"),
+            Style::default().fg(INFO_FG),
+        ));
+    }
+    if app.auditing_garden {
+        right_spans.push(Span::styled("  ·  ", Style::default().fg(TEXT_MUTED)));
+        right_spans.push(Span::styled(
+            format!("{sp_ch} garden audit"),
+            Style::default().fg(INFO_FG),
+        ));
+    }
 
     let open_findings = app.open_findings_count();
     if open_findings > 0 {
@@ -831,7 +815,7 @@ fn build_overview_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn styled_line(text: impl Into<String>, fg: Color) -> Line<'static> {
+pub(super) fn styled_line(text: impl Into<String>, fg: Color) -> Line<'static> {
     Line::from(Span::styled(text.into(), Style::default().fg(fg)))
 }
 
@@ -977,7 +961,7 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             tone: VerdictTone::Info,
             summary: "Destructive Git commands (reset, stash, clean, amend, force-push) are blocked to protect your work.".to_string(),
             secondary: None,
-            actions: vec![("o", "Unlock Git (2m)"), ("1", "Back to tasks")],
+            actions: vec![("o", "Unlock Git"), ("P", "Prune"), ("h", "Hooks"), ("1", "Tasks")],
         }
     };
     render_decision_card(frame, layout.decision, card);
@@ -1067,6 +1051,23 @@ fn render_worktrees(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Style::default().fg(OK_FG),
         )),
     }
+    lines.push(kv_line(
+        "Git Hooks",
+        format!(
+            "pre/post-commit: {} · pre-push: {} (press [h])",
+            if app.hooks_status.core_installed() {
+                "ON"
+            } else {
+                "OFF"
+            },
+            if app.hooks_status.pre_push {
+                "ON"
+            } else {
+                "OFF"
+            }
+        ),
+        Style::default().fg(TEXT_SOFT),
+    ));
 
     render_detail_pane(
         frame,
@@ -1156,9 +1157,22 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(Color::White),
             ),
             kv_line(
-                "Check Level",
+                "Last Level",
                 v.profile.to_string(),
                 Style::default().fg(INFO_FG),
+            ),
+            kv_line(
+                "Next Profile",
+                format!("{} (press [p] / [O])", app.verify_opts.profile),
+                Style::default().fg(TEXT_SOFT),
+            ),
+            kv_line(
+                "Stop Hook",
+                match &app.repo_policy {
+                    Some(p) => format!("{} ({}) [H]", p.stop_hook.mode, p.stop_hook.profile),
+                    None => "not initialized".to_string(),
+                },
+                Style::default().fg(TEXT_SOFT),
             ),
             kv_line(
                 "Language",
@@ -1170,8 +1184,24 @@ fn render_verify(frame: &mut Frame<'_>, app: &App, area: Rect) {
         check_items.extend(empty_list_item(
             "No check results yet.",
             TEXT_SOFT,
-            "Press [v] to run checks now.",
+            "Press [v] to run checks ([p] profile · [O] options · [H] stop hook).",
         ));
+        check_items.push(ListItem::new(vec![
+            Line::from(""),
+            kv_line(
+                "Next Profile",
+                format!("{} ([p] / [O])", app.verify_opts.profile),
+                Style::default().fg(INFO_FG),
+            ),
+            kv_line(
+                "Stop Hook",
+                match &app.repo_policy {
+                    Some(p) => format!("{} ({}) [H]", p.stop_hook.mode, p.stop_hook.profile),
+                    None => "not initialized".to_string(),
+                },
+                Style::default().fg(TEXT_SOFT),
+            ),
+        ]));
     }
 
     render_sidebar_list(frame, layout.sidebar, "Checks", check_items, None);
@@ -1335,8 +1365,8 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             verdict: "NOT CHECKED YET".to_string(),
             tone: VerdictTone::Warn,
             summary: "No checks have run for this task or workspace yet.".to_string(),
-            secondary: None,
-            actions: vec![("v", "Run checks")],
+            secondary: Some(format!("Profile: {}", app.verify_opts.profile)),
+            actions: vec![("v", "Run checks"), ("p", "Profile"), ("O", "Options"), ("H", "Stop hook")],
         };
     };
 
@@ -1355,8 +1385,8 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
                 "All {total_steps} checks passed ({} test(s)) on commit {short_head} with no uncommitted edits.",
                 v.checks.tests_passed
             ),
-            secondary: Some(format!("Commit {short_head}")),
-            actions: vec![("v", "Re-run checks"), ("A", "Approve task")],
+            secondary: Some(format!("Commit {short_head} · next: {}", app.verify_opts.profile)),
+            actions: vec![("v", "Re-run"), ("p", "Profile"), ("O", "Options"), ("A", "Approve")],
         },
         StampStatus::Failed => {
             let reason = v
@@ -1369,8 +1399,8 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
                 verdict: "CHECKS FAILED".to_string(),
                 tone: VerdictTone::Blocked,
                 summary: reason,
-                secondary: Some(format!("Commit {short_head}")),
-                actions: vec![("v", "Re-run checks")],
+                secondary: Some(format!("Commit {short_head} · next: {}", app.verify_opts.profile)),
+                actions: vec![("v", "Re-run"), ("p", "Profile"), ("O", "Options"), ("H", "Stop hook")],
             }
         }
         StampStatus::StaleModified => DecisionCard {
@@ -1379,8 +1409,8 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             tone: VerdictTone::Warn,
             summary: "Files changed after the last passing run. Re-run checks before approving."
                 .to_string(),
-            secondary: Some(format!("Commit {short_head}")),
-            actions: vec![("v", "Re-run checks")],
+            secondary: Some(format!("Commit {short_head} · next: {}", app.verify_opts.profile)),
+            actions: vec![("v", "Re-run"), ("p", "Profile"), ("O", "Options"), ("H", "Stop hook")],
         },
         StampStatus::StaleHeadMoved => DecisionCard {
             title: "Check Results",
@@ -1389,8 +1419,8 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             summary:
                 "New commits were added after the last passing run. Re-run checks on the latest commit."
                     .to_string(),
-            secondary: Some(format!("Commit {short_head}")),
-            actions: vec![("v", "Re-run checks")],
+            secondary: Some(format!("Commit {short_head} · next: {}", app.verify_opts.profile)),
+            actions: vec![("v", "Re-run"), ("p", "Profile"), ("O", "Options"), ("H", "Stop hook")],
         },
         StampStatus::Missing => DecisionCard {
             title: "Check Results",
@@ -1398,8 +1428,8 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             tone: VerdictTone::Warn,
             summary: "Run checks to confirm everything builds and passes on the latest commit."
                 .to_string(),
-            secondary: Some(format!("Commit {short_head}")),
-            actions: vec![("v", "Run checks")],
+            secondary: Some(format!("Commit {short_head} · next: {}", app.verify_opts.profile)),
+            actions: vec![("v", "Run checks"), ("p", "Profile"), ("O", "Options"), ("H", "Stop hook")],
         },
     }
 }
@@ -1407,9 +1437,16 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
 fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let layout = split_tab_layout(area);
 
-    if app.findings_walkthrough_view {
-        render_walkthrough_tab(frame, app, layout);
-        return;
+    match app.review_view {
+        ReviewTabView::Walkthrough => {
+            render_walkthrough_tab(frame, app, layout);
+            return;
+        }
+        ReviewTabView::Insights => {
+            render_insights_tab(frame, app, layout);
+            return;
+        }
+        ReviewTabView::Issues => {}
     }
 
     let filter_label = if app.findings_open_only {
@@ -1558,7 +1595,13 @@ fn render_findings(frame: &mut Frame<'_>, app: &App, area: Rect) {
             tone: VerdictTone::Ready,
             summary,
             secondary: None,
-            actions: vec![("f", "Open/All"), ("t", "Task/All"), ("L", "Summary")],
+            actions: vec![
+                ("g", "Run/Pack review"),
+                ("F", "Refine"),
+                ("N", "Open issue"),
+                ("i", "Insights"),
+                ("L", "Summary"),
+            ],
         }
     };
     render_decision_card(frame, layout.decision, card);
@@ -1650,7 +1693,7 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
         }
     } else {
         layer_items.push(ListItem::new(styled_line(
-            "No code reviews yet. Ask your AI to run /code-review.",
+            "No code reviews yet. Press [g] to run or pack a review.",
             TEXT_MUTED,
         )));
     }
@@ -1693,7 +1736,12 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
                 job.effort_score.unwrap_or(0),
                 job.risk_level.map(|r| r.as_str()).unwrap_or("-")
             )),
-            actions: vec![("L", "Back to issues"), ("C", "Clean up fixed")],
+            actions: vec![
+                ("g", "Run/Pack review"),
+                ("i", "Insights"),
+                ("C", "Clean up"),
+                ("L", "Issues"),
+            ],
         }
     } else {
         DecisionCard {
@@ -1701,8 +1749,20 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
             verdict: "NO REVIEWS YET".to_string(),
             tone: VerdictTone::Info,
             summary: "No code review summary has been recorded yet.".to_string(),
-            secondary: None,
-            actions: vec![("L", "Back to issues")],
+            secondary: Some(format!(
+                "Auto-enqueue: {} · Auto-worker: {}",
+                if app.review_config.auto_enqueue_on_commit {
+                    "ON"
+                } else {
+                    "OFF"
+                },
+                if app.worker_config.auto_run_worker {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            )),
+            actions: vec![("g", "Run/Pack review"), ("i", "Insights"), ("L", "Issues")],
         }
     };
     render_decision_card(frame, layout.decision, card);
@@ -1757,6 +1817,139 @@ fn render_walkthrough_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
         frame,
         layout.detail,
         "Summary, Rules & Diagram",
+        lines,
+        app.detail_scroll,
+    );
+}
+
+fn render_insights_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
+    let items: Vec<ListItem<'_>> = if app.learnings.is_empty() {
+        empty_list_item(
+            "No active mute/learning rules.",
+            TEXT_SOFT,
+            "Press [a] to add a learning rule.",
+        )
+    } else {
+        app.learnings
+            .iter()
+            .map(|r| {
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(format!("● {} ", r.id), Style::default().fg(INFO_FG)),
+                        Span::styled(r.pattern.clone(), Style::default().fg(Color::White)),
+                    ]),
+                    styled_line(format!("  {} · hits: {}", r.path_glob, r.hit_count), TEXT_MUTED),
+                ])
+            })
+            .collect()
+    };
+
+    render_sidebar_list(
+        frame,
+        layout.sidebar,
+        format!("Active Mute Rules ({})", app.learnings.len()),
+        items,
+        (!app.learnings.is_empty()).then_some(app.selected_learning),
+    );
+
+    let card = if let Some(ref ins) = app.insights_report {
+        DecisionCard {
+            title: "Review Insights & Learnings",
+            verdict: format!(
+                "{} REVIEWS · {} RULES",
+                ins.total_reviews, ins.active_learnings
+            ),
+            tone: VerdictTone::Info,
+            summary: format!(
+                "{} total finding(s): {} open, {} ignored (wont_fix).",
+                ins.total_findings, ins.open_findings, ins.wont_fix_findings
+            ),
+            secondary: app
+                .selected_learning_ref()
+                .map(|r| format!("Selected: {} ({})", r.id, r.path_glob)),
+            actions: vec![
+                ("a", "Add rule"),
+                ("d", "Remove rule"),
+                ("g", "Run review"),
+                ("i", "Issues"),
+                ("L", "Summary"),
+            ],
+        }
+    } else {
+        DecisionCard {
+            title: "Review Insights & Learnings",
+            verdict: "INSIGHTS UNAVAILABLE".to_string(),
+            tone: VerdictTone::Warn,
+            summary: "No review database state available yet.".to_string(),
+            secondary: None,
+            actions: vec![("a", "Add rule"), ("i", "Issues")],
+        }
+    };
+    render_decision_card(frame, layout.decision, card);
+
+    let mut lines = Vec::new();
+    if let Some(rule) = app.selected_learning_ref() {
+        lines.push(section_heading("Selected Mute Rule"));
+        lines.push(kv_line("ID", rule.id.clone(), Style::default().fg(INFO_FG)));
+        lines.push(kv_line(
+            "Path Glob",
+            rule.path_glob.clone(),
+            Style::default().fg(Color::White),
+        ));
+        lines.push(kv_line(
+            "Pattern",
+            rule.pattern.clone(),
+            Style::default().fg(Color::White),
+        ));
+        lines.push(kv_line(
+            "Rationale",
+            rule.rationale.clone(),
+            Style::default().fg(TEXT_SOFT),
+        ));
+        lines.push(Line::from(""));
+    }
+
+    if let Some(ref ins) = app.insights_report {
+        if !ins.graduation_candidates.is_empty() {
+            lines.push(section_heading("Inverse Trust Pyramid Graduation"));
+            for gc in &ins.graduation_candidates {
+                lines.push(Line::from(format!(
+                    "  • [{}] {} ({}x) — {}",
+                    gc.pyramid_layer, gc.target, gc.count, gc.action
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        if !ins.hotspots.is_empty() {
+            lines.push(section_heading("Defect Hotspots"));
+            for h in ins.hotspots.iter().take(8) {
+                lines.push(styled_line(
+                    format!(
+                        "  • {} — {} total ({} open, {} ignored)",
+                        h.file, h.total_findings, h.open_findings, h.wont_fix_findings
+                    ),
+                    TEXT_SOFT,
+                ));
+            }
+            lines.push(Line::from(""));
+        }
+        if !ins.suggested_guidelines.is_empty() {
+            lines.push(section_heading("Suggested Guidelines"));
+            for g in &ins.suggested_guidelines {
+                lines.push(styled_line(format!("  • {g}"), TEXT_SOFT));
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(styled_line(
+            "Run reviews or add learning rules with [a].",
+            TEXT_MUTED,
+        ));
+    }
+    render_detail_pane(
+        frame,
+        layout.detail,
+        "Hotspots, Graduation & Rules",
         lines,
         app.detail_scroll,
     );
@@ -1966,6 +2159,30 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     if let Some(ref d) = app.doctor_report
+        && let Some(ref g) = d.garden
+    {
+        let garden_issues = g.policy_violations.len()
+            + g.uncovered_source_files.len()
+            + g.unwired_verify_steps.len()
+            + g.stale_worktrees.len();
+        health_items.push(check_list_item(
+            "Garden audit",
+            &format!(
+                "{} policy · {} uncovered · {} unwired · {} stale",
+                g.policy_violations.len(),
+                g.uncovered_source_files.len(),
+                g.unwired_verify_steps.len(),
+                g.stale_worktrees.len()
+            ),
+            if garden_issues == 0 {
+                CheckState::Pass
+            } else {
+                CheckState::Stale
+            },
+        ));
+    }
+
+    if let Some(ref d) = app.doctor_report
         && (!d.errors.is_empty() || !d.warnings.is_empty())
     {
         let mut issue_lines = vec![Line::from("")];
@@ -1987,7 +2204,11 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_sidebar_list(
         frame,
         layout.sidebar,
-        "Pre-Ship Checklist",
+        if app.doctor_garden {
+            "Pre-Ship Checklist (Garden ON)"
+        } else {
+            "Pre-Ship Checklist"
+        },
         health_items,
         None,
     );
@@ -2015,9 +2236,10 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 .to_string(),
             secondary: app.selected_task_ref().map(|t| t.id.clone()),
             actions: vec![
-                ("A", "Approve task"),
-                ("v", "Re-run checks"),
-                ("r", "Refresh"),
+                ("A", "Approve"),
+                ("g", "Garden"),
+                ("p", "Walkthrough"),
+                ("e", "Export PR"),
             ],
         }
     } else {
@@ -2033,9 +2255,10 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
             summary: format!("Remaining: {}.", blockers.join(" · ")),
             secondary: app.selected_task_ref().map(|t| t.id.clone()),
             actions: vec![
-                ("v", "Run checks"),
-                ("4", "Review issues"),
-                ("r", "Refresh"),
+                ("v", "Checks"),
+                ("g", "Garden"),
+                ("p", "Walkthrough"),
+                ("e", "Export PR"),
             ],
         }
     };
@@ -2043,7 +2266,11 @@ fn render_summary_pr(frame: &mut Frame<'_>, app: &App, area: Rect) {
     render_detail_pane(
         frame,
         layout.detail,
-        "Pull Request Summary",
+        if app.pr_with_walkthrough {
+            "Pull Request Summary (with walkthrough)"
+        } else {
+            "Pull Request Summary"
+        },
         build_pr_preview_lines(app),
         app.detail_scroll,
     );
@@ -2099,30 +2326,46 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let tab_hints: &[(&str, &str)] = match app.tab {
         Tab::Overview if app.needs_init => &[
-            ("I", "Set up repo"),
-            ("n", "New task"),
-            ("v", "Run checks"),
-            ("r", "Refresh"),
+            ("I", "Init"),
+            ("n", "New"),
+            ("v", "Checks"),
+            ("p", "Ctx pack"),
         ],
         Tab::Overview => &[
-            ("j/k", "Select"),
-            ("A", "Approve"),
-            ("R", "Changes"),
-            ("n", "New task"),
+            ("n", "New"),
+            ("e", "Edit"),
+            ("y", "Claim"),
             ("w", "Workspace"),
-            ("v", "Checks"),
+            ("p", "Ctx"),
+            ("A", "Approve"),
         ],
         Tab::Worktrees => &[
             ("j/k", "Select"),
             ("X", "Remove"),
-            ("o", "Unlock Git (2m)"),
-            ("r", "Refresh"),
+            ("P", "Prune"),
+            ("h", "Hooks"),
+            ("o", "Unlock"),
         ],
-        Tab::Verify => &[("v", "Run checks"), ("j/k", "Scroll"), ("A", "Approve")],
-        Tab::Findings if app.findings_walkthrough_view => &[
-            ("j/k", "Scroll"),
+        Tab::Verify => &[
+            ("v", "Run"),
+            ("p", "Profile"),
+            ("O", "Options"),
+            ("H", "Stop hook"),
+            ("A", "Approve"),
+        ],
+        Tab::Findings if app.review_view == ReviewTabView::Walkthrough => &[
+            ("g", "Review"),
+            ("F", "Refine"),
+            ("i", "Insights"),
             ("C", "Clean up"),
-            ("L", "Back to issues"),
+            ("L", "Issues"),
+        ],
+        Tab::Findings if app.review_view == ReviewTabView::Insights => &[
+            ("a", "Add rule"),
+            ("d", "Remove"),
+            ("g", "Review"),
+            ("i", "Issues"),
+            ("L", "Summary"),
         ],
         Tab::Findings
             if app
@@ -2130,30 +2373,31 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 .is_some_and(|f| f.status == FindingStatus::Open) =>
         {
             &[
-                ("j/k", "Select"),
                 ("a", "Apply fix"),
-                ("x", "Mark fixed"),
-                ("f", "Open/All"),
-                ("t", "Task/All"),
+                ("x", "Fixed"),
+                ("g", "Review"),
+                ("N", "Open"),
+                ("i", "Insights"),
                 ("L", "Summary"),
             ]
         }
         Tab::Findings => &[
-            ("j/k", "Select"),
-            ("c", "Comment"),
+            ("g", "Review"),
+            ("F", "Refine"),
+            ("N", "Open"),
             ("f", "Open/All"),
-            ("t", "Task/All"),
+            ("i", "Insights"),
             ("L", "Summary"),
         ],
         Tab::DoctorPr => &[
-            ("j/k", "Scroll"),
+            ("g", "Garden"),
+            ("p", "Walkthrough"),
+            ("e", "Export"),
             ("A", "Approve"),
-            ("v", "Run checks"),
-            ("r", "Refresh"),
         ],
     };
 
-    let global_hints = &[("1-5", "Tabs"), ("?", "Help"), ("q", "Quit")];
+    let global_hints = &[("1-5", "Tabs"), ("T", "Toggles"), ("?", "Help"), ("q", "Quit")];
     let right_line = action_hints_line(global_hints);
     let right_w = right_line.width() as u16;
     let bar = Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w)])
@@ -2164,110 +2408,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(right_line), bar[1]);
 }
 
-fn render_help_modal(frame: &mut Frame<'_>) {
-    let lines = vec![
-        Line::from(Span::styled(
-            "Workflow: [n] New task → [w] Open workspace → [v] Run checks → [A] Approve",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Navigation & Approval",
-            Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  1..5 / Tab       Switch tabs (J / K fast-scroll details)"),
-        Line::from("  j / k / ↑ / ↓    Select item or scroll details"),
-        Line::from("  A / R            Approve & close task / Request changes from AI"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Tasks, Workspaces & Checks",
-            Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  I                Set up repo for Anvil (rules, hooks, health checks)"),
-        Line::from("  n / s / m        New task / Change status / Toggle read-only"),
-        Line::from("  w / X            Open or remove isolated workspace"),
-        Line::from("  v / o / r        Run checks / Unlock Git safety (2m) / Refresh"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Code Review (Tab 4)",
-            Style::default().fg(INFO_FG).add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  a / x / W        Apply suggested fix / Mark fixed / Ignore"),
-        Line::from("  c / l / C        Add comment / Mute similar / Clean up fixed"),
-        Line::from("  f / t / L        Open vs All / Task vs All / Review summary"),
-        Line::from("  Esc / ? / q      Close popup / Quit Anvil"),
-    ];
-    render_modal_box(
-        frame,
-        74,
-        74,
-        "Shortcuts & Workflow (Esc to close)",
-        INFO_FG,
-        lines,
-    );
-}
-
-fn render_confirm_close_modal(frame: &mut Frame<'_>, task_id: &str) {
-    let lines = vec![
-        Line::from(format!("Remove isolated workspace for `{task_id}`?")),
-        styled_line("Main repo files stay untouched.", TEXT_MUTED),
-        Line::from(""),
-        action_hints_line(&[("y", "Remove"), ("n / Esc", "Cancel")]),
-    ];
-    render_modal_box(frame, 56, 28, "Remove Workspace?", WARN_FG, lines);
-}
-
-fn render_new_task_modal(frame: &mut Frame<'_>, form: &super::app::NewTaskForm) {
-    let marker = |target: FormField| if form.field == target { "▸ " } else { "  " };
-    let lines = vec![
-        styled_line(
-            "Tab next field · Left/Right pick option · Enter create · Esc cancel",
-            TEXT_MUTED,
-        ),
-        Line::from(""),
-        Line::from(format!(
-            "{}Title:          {}",
-            marker(FormField::Title),
-            form.title
-        )),
-        Line::from(format!(
-            "{}Size / Risk:    <{}>",
-            marker(FormField::Tier),
-            form.tier_label()
-        )),
-        Line::from(format!(
-            "{}Edit Access:    <{}>",
-            marker(FormField::Mode),
-            form.mode_label()
-        )),
-        Line::from(format!(
-            "{}Allowed Files:  {}",
-            marker(FormField::OwnedPaths),
-            form.owned_paths
-        )),
-        styled_line(
-            "  Optional comma-separated paths, e.g. src/**, tests/** (blank = any file)",
-            TEXT_MUTED,
-        ),
-    ];
-    render_modal_box(frame, 70, 46, "Create New Task", INFO_FG, lines);
-}
-
-fn render_text_input_modal(frame: &mut Frame<'_>, title: &str, prompt: &str, value: &str) {
-    let lines = vec![
-        styled_line(prompt, TEXT_SOFT),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("▸ ", Style::default().fg(ACCENT)),
-            Span::styled(value.to_string(), Style::default().fg(Color::White)),
-        ]),
-    ];
-    render_modal_box(frame, 64, 28, title.trim(), INFO_FG, lines);
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+pub(super) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let vertical = Layout::vertical([
         Constraint::Percentage((100 - percent_y) / 2),
         Constraint::Percentage(percent_y),

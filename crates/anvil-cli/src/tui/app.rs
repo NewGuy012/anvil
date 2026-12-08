@@ -1,24 +1,38 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
+use anvil_ctx::{PackOptions, ctx_pack};
 use anvil_git::{
-    GitError, GitHealthMetrics, GitStatusSnapshot, LineSnippet, OverrideToken, WorktreeLease,
-    active_override_token, audit_snapshot_against_lease, git_health_metrics, git_status_snapshot,
-    issue_override_token, read_lines_slice, resolve_task_root, worktree_close, worktree_list,
-    worktree_open,
+    GitError, GitHealthMetrics, GitStatusSnapshot, HooksStatus, LineSnippet, OverrideToken,
+    WorktreeLease, active_override_token, audit_snapshot_against_lease, git_health_metrics,
+    git_status_snapshot, hooks_status, issue_override_token, read_lines_slice, resolve_task_root,
+    worktree_close, worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{
-    AnvilStats, AttentionState, CreateTaskInput, Finding, FindingComment, FindingStatus,
-    IntentEvent, IntentStore, ListTasksFilter, ReviewJob, Task, TaskMode, TaskStatus, TaskTier,
-    UpdateTaskInput,
+    AnvilStats, AttentionState, CreateLearningInput, CreateTaskInput, Finding, FindingComment,
+    FindingStatus, IntentEvent, IntentStore, LearningRule, ListTasksFilter, OpenFindingInput,
+    RepoPolicy, ReviewJob, StopHookMode, Task, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
+    WorkerConfig, load_repo_policy, load_worker_config, update_repo_policy,
+    write_safe_under_root,
 };
 use anvil_review::{
-    DoctorReport, InitOptions, PrBundle, apply_finding_patch, compact_findings, doctor_check,
-    finding_comment, finding_resolve, init_workspace_with_options, pr_bundle,
-    promote_wontfix_to_learning, sort_findings_actionable, task_close,
+    DoctorOptions, DoctorReport, InitOptions, InsightsReport, PrBundle, RefineReport, ReviewConfig,
+    RunReviewOptions, WorkerRunResult, apply_finding_patch, compact_findings,
+    doctor_check_with_options, enqueue_and_pack_review, finding_comment, finding_open,
+    finding_resolve, generate_insights, init_workspace_with_options, load_review_config,
+    pr_bundle_with_walkthrough, promote_wontfix_to_learning, refine_task,
+    run_review_job_with_options, sort_findings_actionable, task_close,
 };
 use anvil_verify::{VerifyOptions, VerifyReport, verify_run, verify_status};
 use anyhow::Result;
+
+use super::modals::{
+    AddLearningForm, ClaimTaskForm, CtxPackForm, EditTaskForm, ModalState, OpenFindingForm,
+    PromptPreviewModal, RefineForm, ReviewRunnerChoice, RunReviewForm, VerifyOptionsForm,
+};
+use super::toggles::{HooksState, TogglesState};
 
 /// Active tab in the `anvil` supervision TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,64 +74,13 @@ impl Tab {
     }
 }
 
-/// Active modal dialog overlay, if any.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModalState {
-    None,
-    Help,
-    ConfirmCloseWorktree { task_id: String },
-    NewTask(NewTaskForm),
-    FindingComment { finding_id: String, body: String },
-    RequestChanges { task_id: String, note: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FormField {
-    Title,
-    Tier,
-    Mode,
-    OwnedPaths,
-}
-
-/// Interactive form state for creating a new task inside the TUI.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewTaskForm {
-    pub field: FormField,
-    pub title: String,
-    pub tier_idx: usize,
-    pub mode_idx: usize,
-    pub owned_paths: String,
-}
-
-impl Default for NewTaskForm {
-    fn default() -> Self {
-        Self {
-            field: FormField::Title,
-            title: String::new(),
-            tier_idx: 0, // auto, quick, standard, arch
-            mode_idx: 0, // implement, read_only
-            owned_paths: String::new(),
-        }
-    }
-}
-
-impl NewTaskForm {
-    pub fn tier_label(&self) -> &'static str {
-        match self.tier_idx {
-            0 => "Auto (recommended)",
-            1 => "Quick (small edit)",
-            2 => "Standard (normal feature)",
-            _ => "Architecture (high risk)",
-        }
-    }
-
-    pub fn mode_label(&self) -> &'static str {
-        if self.mode_idx == 0 {
-            "AI can edit files"
-        } else {
-            "Read-only (no edits)"
-        }
-    }
+/// Active sub-view inside Tab 4 (`Review`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReviewTabView {
+    #[default]
+    Issues,
+    Walkthrough,
+    Insights,
 }
 
 /// Per-worktree live status + lease audit state.
@@ -131,6 +94,7 @@ pub struct WorktreeRow {
 /// Central command center application state.
 pub struct App {
     pub workspace_root: PathBuf,
+    pub plugin_dir_override: Option<PathBuf>,
     pub tab: Tab,
     pub modal: ModalState,
     pub should_quit: bool,
@@ -144,16 +108,26 @@ pub struct App {
     pub selected_finding: usize,
     pub findings_open_only: bool,
     pub findings_task_only: bool,
-    pub findings_walkthrough_view: bool,
+    pub review_view: ReviewTabView,
     pub selected_finding_comments: Vec<FindingComment>,
     pub selected_finding_snippet: Option<LineSnippet>,
     pub review_jobs: Vec<ReviewJob>,
+    pub insights_report: Option<InsightsReport>,
+    pub learnings: Vec<LearningRule>,
+    pub selected_learning: usize,
 
     pub needs_init: bool,
+    pub repo_policy: Option<RepoPolicy>,
+    pub review_config: ReviewConfig,
+    pub worker_config: WorkerConfig,
+    pub hooks_status: HooksStatus,
     pub repo_git: Option<GitStatusSnapshot>,
     pub active_override: Option<OverrideToken>,
+    pub verify_opts: VerifyOptionsForm,
     pub verify_report: Option<VerifyReport>,
+    pub doctor_garden: bool,
     pub doctor_report: Option<DoctorReport>,
+    pub pr_with_walkthrough: bool,
     pub pr_preview: Option<PrBundle>,
     pub git_health: Option<GitHealthMetrics>,
     pub anvil_stats: Option<AnvilStats>,
@@ -167,13 +141,29 @@ pub struct App {
     pub verifying: bool,
     verify_tx: mpsc::Sender<std::result::Result<VerifyReport, String>>,
     verify_rx: mpsc::Receiver<std::result::Result<VerifyReport, String>>,
+
+    pub reviewing: bool,
+    review_tx: mpsc::Sender<std::result::Result<WorkerRunResult, String>>,
+    review_rx: mpsc::Receiver<std::result::Result<WorkerRunResult, String>>,
+
+    pub refining: bool,
+    refine_tx: mpsc::Sender<std::result::Result<RefineReport, String>>,
+    refine_rx: mpsc::Receiver<std::result::Result<RefineReport, String>>,
+
+    pub auditing_garden: bool,
+    doctor_tx: mpsc::Sender<std::result::Result<DoctorReport, String>>,
+    doctor_rx: mpsc::Receiver<std::result::Result<DoctorReport, String>>,
 }
 
 impl App {
     pub fn new(workspace_root: PathBuf) -> Result<Self> {
         let (verify_tx, verify_rx) = mpsc::channel();
+        let (review_tx, review_rx) = mpsc::channel();
+        let (refine_tx, refine_rx) = mpsc::channel();
+        let (doctor_tx, doctor_rx) = mpsc::channel();
         let mut app = Self {
             workspace_root,
+            plugin_dir_override: None,
             tab: Tab::Overview,
             modal: ModalState::None,
             should_quit: false,
@@ -186,26 +176,45 @@ impl App {
             selected_finding: 0,
             findings_open_only: true,
             findings_task_only: false,
-            findings_walkthrough_view: false,
+            review_view: ReviewTabView::Issues,
             selected_finding_comments: Vec::new(),
             selected_finding_snippet: None,
             review_jobs: Vec::new(),
+            insights_report: None,
+            learnings: Vec::new(),
+            selected_learning: 0,
             needs_init: false,
+            repo_policy: None,
+            review_config: ReviewConfig::default(),
+            worker_config: WorkerConfig::default(),
+            hooks_status: HooksStatus::default(),
             repo_git: None,
             active_override: None,
+            verify_opts: VerifyOptionsForm::default(),
             verify_report: None,
+            doctor_garden: false,
             doctor_report: None,
+            pr_with_walkthrough: false,
             pr_preview: None,
             git_health: None,
             anvil_stats: None,
             recent_events: Vec::new(),
             detail_scroll: 0,
-            banner_message: "Tip: 1-5 switch tabs · j/k move · A approve · ? shortcuts".to_string(),
+            banner_message: "Tip: 1-5 tabs · T toggles · v checks · g review · ? help".to_string(),
             banner_is_error: false,
             tick_count: 0,
             verifying: false,
             verify_tx,
             verify_rx,
+            reviewing: false,
+            review_tx,
+            review_rx,
+            refining: false,
+            refine_tx,
+            refine_rx,
+            auditing_garden: false,
+            doctor_tx,
+            doctor_rx,
         };
         app.refresh()?;
         Ok(app)
@@ -221,6 +230,10 @@ impl App {
 
     pub fn selected_finding_ref(&self) -> Option<&Finding> {
         self.findings.get(self.selected_finding)
+    }
+
+    pub fn selected_learning_ref(&self) -> Option<&LearningRule> {
+        self.learnings.get(self.selected_learning)
     }
 
     pub fn open_findings_count(&self) -> usize {
@@ -249,6 +262,13 @@ impl App {
 
     fn refresh_inner(&mut self, include_heavy: bool) -> Result<()> {
         self.needs_init = self.compute_needs_workspace_init();
+        self.repo_policy = load_repo_policy(&self.workspace_root).ok().flatten();
+        self.review_config = load_review_config(&self.workspace_root)
+            .map(|(c, _)| c)
+            .unwrap_or_default();
+        self.worker_config = load_worker_config(&self.workspace_root).unwrap_or_default();
+        self.hooks_status = hooks_status(&self.workspace_root).unwrap_or_default();
+
         let store = IntentStore::open_readonly(&self.workspace_root)?;
         self.tasks = store.list_tasks(ListTasksFilter::default())?;
         if self.selected_task >= self.tasks.len() {
@@ -286,6 +306,14 @@ impl App {
         self.review_jobs = store.list_review_jobs(None, None).unwrap_or_default();
         self.refresh_selected_finding_context(&store);
 
+        self.learnings = store.list_learnings(true).unwrap_or_default();
+        if self.selected_learning >= self.learnings.len() {
+            self.selected_learning = self.learnings.len().saturating_sub(1);
+        }
+        if self.review_view == ReviewTabView::Insights {
+            self.insights_report = generate_insights(&self.workspace_root, 1).ok();
+        }
+
         self.repo_git = git_status_snapshot(&self.workspace_root).ok();
         self.active_override = active_override_token(&self.workspace_root);
 
@@ -298,8 +326,22 @@ impl App {
     }
 
     pub fn refresh_heavy(&mut self, task_id: Option<&str>) {
-        self.doctor_report = doctor_check(&self.workspace_root).ok();
-        self.pr_preview = pr_bundle(&self.workspace_root, task_id, None).ok();
+        if !self.auditing_garden {
+            self.doctor_report = doctor_check_with_options(
+                &self.workspace_root,
+                DoctorOptions {
+                    garden: self.doctor_garden,
+                },
+            )
+            .ok();
+        }
+        self.pr_preview = pr_bundle_with_walkthrough(
+            &self.workspace_root,
+            task_id,
+            None,
+            self.pr_with_walkthrough,
+        )
+        .ok();
         self.git_health = git_health_metrics(&self.workspace_root, 30).ok();
         self.anvil_stats = IntentStore::open_readonly(&self.workspace_root)
             .ok()
@@ -327,47 +369,114 @@ impl App {
                     }
                     let _ = self.refresh();
                 }
-                Err(err) => {
-                    self.set_error(format!("Check error: {err}"));
+                Err(err) => self.set_error(format!("Check error: {err}")),
+            }
+        }
+        while let Ok(res) = self.review_rx.try_recv() {
+            self.reviewing = false;
+            match res {
+                Ok(run) => {
+                    let opened = run.ingest.opened_findings.len();
+                    let verdict = run
+                        .job
+                        .verdict
+                        .map(|v| format!("{v:?}"))
+                        .unwrap_or_else(|| "completed".to_string());
+                    self.set_info(format!(
+                        "Review `{}` finished ({verdict}, {opened} finding(s))",
+                        run.job.id
+                    ));
+                    let _ = self.refresh();
                 }
+                Err(err) => {
+                    self.set_error(format!("Review failed: {err}"));
+                    let _ = self.refresh();
+                }
+            }
+        }
+        while let Ok(res) = self.refine_rx.try_recv() {
+            self.refining = false;
+            match res {
+                Ok(rep) => {
+                    let status = if rep.clean {
+                        format!("Refine `{}` passed in {} iter(s)", rep.task_id, rep.iterations)
+                    } else if let Some(ref reason) = rep.breaker_reason {
+                        reason.clone()
+                    } else {
+                        format!(
+                            "Refine `{}` stopped after {} iter(s) ({} open finding(s))",
+                            rep.task_id, rep.iterations, rep.remaining_open_findings
+                        )
+                    };
+                    if rep.clean {
+                        self.set_info(status.clone());
+                    } else {
+                        self.set_error(status.clone());
+                    }
+                    self.modal = ModalState::PromptPreview(PromptPreviewModal {
+                        title: format!("Refine Report: {}", rep.task_id),
+                        subtitle: status,
+                        saved_path: None,
+                        content: rep.history.join("\n"),
+                        scroll: 0,
+                    });
+                    let _ = self.refresh();
+                }
+                Err(err) => {
+                    self.set_error(format!("Refine error: {err}"));
+                    let _ = self.refresh();
+                }
+            }
+        }
+        while let Ok(res) = self.doctor_rx.try_recv() {
+            self.auditing_garden = false;
+            match res {
+                Ok(report) => {
+                    if report.ok {
+                        self.set_info(format!(
+                            "Garden audit passed ({} checks)",
+                            report.checks_passed
+                        ));
+                    } else {
+                        self.set_error(format!(
+                            "Garden audit found {} error(s), {} warning(s)",
+                            report.errors.len(),
+                            report.warnings.len()
+                        ));
+                    }
+                    self.doctor_report = Some(report);
+                }
+                Err(err) => self.set_error(format!("Garden audit failed: {err}")),
             }
         }
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        let step_index = |idx: &mut usize, len: usize| -> bool {
-            let next = idx.saturating_add_signed(delta);
-            if delta < 0 && *idx > 0 || delta > 0 && next < len {
-                *idx = next;
-                true
-            } else {
-                false
-            }
-        };
         match self.tab {
             Tab::Overview => {
-                if step_index(&mut self.selected_task, self.tasks.len()) {
+                if step_index(&mut self.selected_task, self.tasks.len(), delta) {
                     self.detail_scroll = 0;
                     self.refresh_selected_task_context();
                 }
             }
             Tab::Worktrees => {
-                if step_index(&mut self.selected_worktree, self.worktrees.len()) {
+                if step_index(&mut self.selected_worktree, self.worktrees.len(), delta) {
                     self.detail_scroll = 0;
                 }
             }
-            Tab::Findings if !self.findings_walkthrough_view => {
-                if step_index(&mut self.selected_finding, self.findings.len()) {
+            Tab::Findings if self.review_view == ReviewTabView::Issues => {
+                if step_index(&mut self.selected_finding, self.findings.len(), delta) {
                     self.detail_scroll = 0;
                     self.reload_selected_finding_context();
                 }
             }
-            Tab::Findings | Tab::Verify | Tab::DoctorPr => {
-                if delta >= 0 {
-                    self.detail_scroll = self.detail_scroll.saturating_add(2);
-                } else {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(2);
+            Tab::Findings if self.review_view == ReviewTabView::Insights => {
+                if step_index(&mut self.selected_learning, self.learnings.len(), delta) {
+                    self.detail_scroll = 0;
                 }
+            }
+            Tab::Findings | Tab::Verify | Tab::DoctorPr => {
+                scroll_by(&mut self.detail_scroll, delta);
             }
         }
     }
@@ -380,7 +489,13 @@ impl App {
             self.reload_selected_finding_context();
         }
         if self.tab == Tab::DoctorPr {
-            self.pr_preview = pr_bundle(&self.workspace_root, tid.as_deref(), None).ok();
+            self.pr_preview = pr_bundle_with_walkthrough(
+                &self.workspace_root,
+                tid.as_deref(),
+                None,
+                self.pr_with_walkthrough,
+            )
+            .ok();
         }
     }
 
@@ -428,23 +543,66 @@ impl App {
         }
         let ws = self.workspace_root.clone();
         let task_id = self.selected_task_ref().map(|t| t.id.clone());
+        let opts = self.verify_opts.clone();
         let tx = self.verify_tx.clone();
         self.verifying = true;
         self.set_info(match task_id.as_deref() {
-            Some(id) => format!("Running checks for `{id}`..."),
-            None => "Running checks on workspace...".to_string(),
+            Some(id) => format!("Running {} checks for `{id}`...", opts.profile),
+            None => format!("Running {} checks on workspace...", opts.profile),
         });
 
         std::thread::spawn(move || {
+            let pkg = opts.package.trim();
             let res = verify_run(
                 &ws,
                 VerifyOptions {
                     task_id,
-                    ..Default::default()
+                    package: (!pkg.is_empty()).then(|| pkg.to_string()),
+                    lang: opts.lang_override(),
+                    base_ref: None,
+                    profile: opts.profile,
+                    update_baselines: opts.update_baselines,
+                    scan_all_tests: opts.scan_all_tests,
+                    scan_all_policy: opts.scan_all_policy,
                 },
             )
             .map_err(|e| e.to_string());
             let _ = tx.send(res);
+        });
+    }
+
+    pub fn cycle_verify_profile(&mut self) {
+        self.verify_opts.cycle_profile(true);
+        self.set_info(format!("Verify profile -> {}", self.verify_opts.profile));
+    }
+
+    pub fn open_verify_options_modal(&mut self) {
+        self.modal = ModalState::VerifyOptions(self.verify_opts.clone());
+    }
+
+    pub fn submit_verify_options_form(&mut self) {
+        let ModalState::VerifyOptions(form) = &self.modal else {
+            return;
+        };
+        self.verify_opts = form.clone();
+        self.modal = ModalState::None;
+        self.trigger_verify_async();
+    }
+
+    pub fn cycle_stop_hook_mode(&mut self) {
+        let res = update_repo_policy(&self.workspace_root, |pol| {
+            pol.stop_hook.mode = match pol.stop_hook.mode {
+                StopHookMode::Off => StopHookMode::Policy,
+                StopHookMode::Policy => StopHookMode::Verify,
+                StopHookMode::Verify => StopHookMode::Off,
+            };
+            Ok(())
+        });
+        self.run_action(res, "Cannot update stop_hook", |pol| {
+            format!(
+                "Stop hook mode -> {} (profile: {})",
+                pol.stop_hook.mode, pol.stop_hook.profile
+            )
         });
     }
 
@@ -496,6 +654,133 @@ impl App {
         });
     }
 
+    pub fn open_edit_task_modal(&mut self) {
+        let Some(task) = self.selected_task_ref() else {
+            self.set_error("No task selected.");
+            return;
+        };
+        self.modal = ModalState::EditTask(EditTaskForm::from_task(task));
+    }
+
+    pub fn submit_edit_task_form(&mut self) {
+        let ModalState::EditTask(form) = &self.modal else {
+            return;
+        };
+        let title = form.title.trim().to_string();
+        if title.is_empty() {
+            self.set_error("Task title cannot be empty.");
+            return;
+        }
+        let task_id = form.task_id.clone();
+        let tier = form.selected_tier();
+        let mode = form.selected_mode();
+        let owned_paths = split_csv_globs(&form.owned_paths);
+        let res = IntentStore::open(&self.workspace_root).and_then(|s| {
+            s.update_task(UpdateTaskInput {
+                id: task_id.clone(),
+                title: Some(title),
+                tier: Some(tier),
+                mode: Some(mode),
+                owned_paths: Some(owned_paths),
+                ..Default::default()
+            })
+        });
+        if self.run_action(res, "Failed updating task", |updated| {
+            format!(
+                "Updated `{}` ({}, {})",
+                updated.id,
+                task_tier_label(updated.tier),
+                task_mode_label(updated.mode)
+            )
+        }) {
+            self.modal = ModalState::None;
+        }
+    }
+
+    pub fn open_claim_task_modal(&mut self) {
+        let tid = self.selected_task_ref().map(|t| t.id.clone());
+        self.modal = ModalState::ClaimTask(ClaimTaskForm::new(tid));
+    }
+
+    pub fn submit_claim_task_form(&mut self) {
+        let ModalState::ClaimTask(form) = &self.modal else {
+            return;
+        };
+        if form.sweep_only || form.task_id.is_none() {
+            let res = IntentStore::open(&self.workspace_root).and_then(|s| s.sweep_expired_claims());
+            if self.run_action(res, "Failed sweeping claims", |swept| {
+                format!("Swept {} expired claim(s)", swept.len())
+            }) {
+                self.modal = ModalState::None;
+            }
+            return;
+        }
+        let tid = form.task_id.clone().unwrap_or_default();
+        let actor = form.actor.trim().to_string();
+        let ttl = form.ttl_secs();
+        let res = IntentStore::open(&self.workspace_root)
+            .and_then(|s| s.claim_task(&tid, &actor, ttl, false, true));
+        if self.run_action(res, "Failed claiming task", |claimed| {
+            format!("Claimed `{}` as `{actor}` ({ttl}s)", claimed.id)
+        }) {
+            self.modal = ModalState::None;
+        }
+    }
+
+    pub fn open_ctx_pack_modal(&mut self) {
+        let task = self.selected_task_ref();
+        let policy = self.repo_policy.as_ref();
+        self.modal = ModalState::CtxPack(CtxPackForm::new(task, policy));
+    }
+
+    pub fn submit_ctx_pack_form(&mut self) {
+        let ModalState::CtxPack(form) = &self.modal else {
+            return;
+        };
+        let label = form.scope_label().to_string();
+        let mut feature = None;
+        let mut scope_paths = Vec::new();
+        if let Some(feat) = label.strip_prefix("Feature: ") {
+            feature = Some(feat.to_string());
+        } else if label.starts_with("Task: ") || label == "Custom globs" {
+            scope_paths = split_csv_globs(&form.custom_scope);
+        }
+        let include_private = form.include_private;
+        match ctx_pack(
+            &self.workspace_root,
+            PackOptions {
+                scope_paths,
+                target_files: Vec::new(),
+                include_private,
+                max_bytes: None,
+                feature,
+            },
+        ) {
+            Ok(packed) => {
+                let rel = ".anvil/ctx-pack-latest.xml";
+                let _ = write_safe_under_root(
+                    &self.workspace_root,
+                    Path::new(rel),
+                    packed.xml.as_bytes(),
+                    true,
+                );
+                let subtitle = format!(
+                    "{} · {} file(s), {} B (saved {rel})",
+                    label, packed.files_scanned, packed.packed_bytes
+                );
+                self.set_info(subtitle.clone());
+                self.modal = ModalState::PromptPreview(PromptPreviewModal {
+                    title: "AST Context Pack (ctx pack)".to_string(),
+                    subtitle,
+                    saved_path: Some(rel.to_string()),
+                    content: packed.xml,
+                    scroll: 0,
+                });
+            }
+            Err(e) => self.set_error(format!("ctx pack failed: {e}")),
+        }
+    }
+
     pub fn open_worktree_for_selected_task(&mut self) {
         let Some(task) = self.selected_task_ref().cloned() else {
             self.set_error("Select a task in Tab 1 (Tasks) first.");
@@ -542,6 +827,237 @@ impl App {
             &format!("Failed removing workspace `{task_id}`"),
             |()| format!("Removed workspace for `{task_id}`"),
         );
+    }
+
+    pub fn prompt_prune_worktrees(&mut self) {
+        match worktree_prune(&self.workspace_root, true) {
+            Ok(items) if items.is_empty() => {
+                self.set_info("No stale worktrees or orphaned leases to prune.");
+            }
+            Ok(items) => {
+                self.modal = ModalState::ConfirmPrune { items };
+            }
+            Err(e) => self.set_error(format!("Prune check failed: {e}")),
+        }
+    }
+
+    pub fn confirm_prune_worktrees(&mut self) {
+        let res = worktree_prune(&self.workspace_root, false);
+        self.modal = ModalState::None;
+        self.run_action(res, "Prune failed", |pruned| {
+            format!("Pruned {} stale item(s)", pruned.len())
+        });
+    }
+
+    pub fn open_hooks_modal(&mut self) {
+        self.modal = ModalState::Hooks(HooksState::load(&self.workspace_root));
+    }
+
+    pub fn toggle_selected_hook(&mut self) {
+        let ModalState::Hooks(state) = &mut self.modal else {
+            return;
+        };
+        match state.toggle_selected(&self.workspace_root) {
+            Ok(msg) => {
+                self.hooks_status = state.status;
+                self.set_info(msg);
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Git hook update failed: {e}")),
+        }
+    }
+
+    pub fn open_toggles_modal(&mut self) {
+        self.modal = ModalState::Toggles(TogglesState::load(
+            &self.workspace_root,
+            self.plugin_dir_override.as_deref(),
+        ));
+    }
+
+    pub fn toggle_selected_setting(&mut self) {
+        let ModalState::Toggles(state) = &mut self.modal else {
+            return;
+        };
+        match state.toggle_selected(&self.workspace_root, self.plugin_dir_override.as_deref()) {
+            Ok(msg) => {
+                self.set_info(msg);
+                let _ = self.refresh();
+            }
+            Err(e) => self.set_error(format!("Toggle failed: {e}")),
+        }
+    }
+
+    pub fn open_run_review_modal(&mut self) {
+        self.modal = ModalState::RunReview(RunReviewForm::new(
+            &self.worker_config,
+            &self.review_config,
+        ));
+    }
+
+    pub fn submit_run_review_form(&mut self) {
+        let ModalState::RunReview(form) = &self.modal else {
+            return;
+        };
+        let runner = form.runner().clone();
+        let include_workdir = form.include_workdir;
+        let review_type = form.review_type().to_string();
+        let task_id = self.selected_task_ref().map(|t| t.id.clone());
+
+        match runner {
+            ReviewRunnerChoice::QueueAndPack => {
+                match enqueue_and_pack_review(
+                    &self.workspace_root,
+                    task_id.as_deref(),
+                    Some(&review_type),
+                    include_workdir,
+                ) {
+                    Ok(queued) => {
+                        let rel = ".anvil/review-pack-latest.md";
+                        let _ = write_safe_under_root(
+                            &self.workspace_root,
+                            Path::new(rel),
+                            queued.packet.prompt.as_bytes(),
+                            true,
+                        );
+                        let subtitle = format!(
+                            "Queued {} ({}) · saved {rel} · run /code-review in Antigravity",
+                            queued.job.id, queued.job.review_type
+                        );
+                        self.set_info(subtitle.clone());
+                        self.modal = ModalState::PromptPreview(PromptPreviewModal {
+                            title: format!("Review Pack Ready ({})", queued.job.id),
+                            subtitle,
+                            saved_path: Some(rel.to_string()),
+                            content: queued.packet.prompt,
+                            scroll: 0,
+                        });
+                        let _ = self.refresh();
+                    }
+                    Err(e) => self.set_error(format!("Review pack failed: {e}")),
+                }
+            }
+            ReviewRunnerChoice::ConfiguredPanel | ReviewRunnerChoice::Preset(_) => {
+                if self.reviewing {
+                    self.set_info("A code review is already running...");
+                    return;
+                }
+                let backend_override = match runner {
+                    ReviewRunnerChoice::Preset(name) => Some(name),
+                    _ => None,
+                };
+                let ws = self.workspace_root.clone();
+                let tx = self.review_tx.clone();
+                self.reviewing = true;
+                self.modal = ModalState::None;
+                self.set_info(format!("Running {review_type} code review..."));
+                std::thread::spawn(move || {
+                    let res = run_review_job_with_options(
+                        &ws,
+                        RunReviewOptions {
+                            job_id: None,
+                            task_id,
+                            backend_override,
+                            review_type: Some(review_type),
+                            include_workdir,
+                        },
+                    )
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+            }
+        }
+    }
+
+    pub fn open_refine_modal(&mut self) {
+        let Some(task) = self.selected_task_ref() else {
+            self.set_error("Select a task in Tab 1 first to run refine.");
+            return;
+        };
+        self.modal = ModalState::Refine(RefineForm::new(task.id.clone(), &self.worker_config));
+    }
+
+    pub fn submit_refine_form(&mut self) {
+        let ModalState::Refine(form) = &self.modal else {
+            return;
+        };
+        if self.refining {
+            self.set_info("Refine loop is already running...");
+            return;
+        }
+        let fixer_cmd: Vec<String> = form
+            .fixer_cmd
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        if fixer_cmd.is_empty() {
+            self.set_error("Fixer command is required for refine loop.");
+            return;
+        }
+        let task_id = form.task_id.clone();
+        let max_iters = form.max_iters;
+        let backend = form.backend_override();
+        let ws = self.workspace_root.clone();
+        let tx = self.refine_tx.clone();
+        self.refining = true;
+        self.modal = ModalState::None;
+        self.set_info(format!("Running refine loop on `{task_id}` (max {max_iters})..."));
+
+        std::thread::spawn(move || {
+            let res = refine_task(&ws, &task_id, max_iters, &fixer_cmd, backend.as_deref())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn open_finding_modal(&mut self) {
+        self.modal = ModalState::OpenFinding(OpenFindingForm::default());
+    }
+
+    pub fn submit_open_finding_form(&mut self) {
+        let ModalState::OpenFinding(form) = &self.modal else {
+            return;
+        };
+        let file = form.file.trim().to_string();
+        let mechanism = form.mechanism.trim().to_string();
+        if file.is_empty() || mechanism.is_empty() {
+            self.set_error("Finding file and mechanism are required.");
+            return;
+        }
+        let line_trim = form.line.trim();
+        let line = if line_trim.is_empty() {
+            None
+        } else {
+            match line_trim.parse::<u32>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    self.set_error("Line must be a positive integer.");
+                    return;
+                }
+            }
+        };
+        let title = (!form.title.trim().is_empty()).then(|| form.title.trim().to_string());
+        let patch = (!form.patch.trim().is_empty()).then(|| form.patch.trim().to_string());
+        let task_id = self.selected_task_ref().map(|t| t.id.clone());
+        let res = finding_open(
+            &self.workspace_root,
+            OpenFindingInput {
+                task_id,
+                severity: form.severity(),
+                title,
+                file,
+                line,
+                mechanism,
+                category: Some(form.category()),
+                reviewer_model: Some("operator".to_string()),
+                suggested_patch: patch,
+                ..Default::default()
+            },
+        );
+        if self.run_action(res, "Failed opening finding", |f| {
+            format!("Opened finding `{}`", f.id)
+        }) {
+            self.modal = ModalState::None;
+        }
     }
 
     pub fn resolve_selected_finding(&mut self, status: FindingStatus) {
@@ -620,12 +1136,71 @@ impl App {
     }
 
     pub fn toggle_findings_walkthrough_view(&mut self) {
-        self.findings_walkthrough_view = !self.findings_walkthrough_view;
-        self.detail_scroll = 0;
-        self.set_info(if self.findings_walkthrough_view {
-            "Showing Review Summary & Flow Diagram"
+        self.review_view = if self.review_view == ReviewTabView::Walkthrough {
+            ReviewTabView::Issues
         } else {
-            "Showing Review Issues"
+            ReviewTabView::Walkthrough
+        };
+        self.detail_scroll = 0;
+        self.set_info(match self.review_view {
+            ReviewTabView::Walkthrough => "Showing Review Summary & Flow Diagram",
+            _ => "Showing Review Issues",
+        });
+    }
+
+    pub fn toggle_findings_insights_view(&mut self) {
+        self.review_view = if self.review_view == ReviewTabView::Insights {
+            ReviewTabView::Issues
+        } else {
+            ReviewTabView::Insights
+        };
+        self.detail_scroll = 0;
+        if self.review_view == ReviewTabView::Insights {
+            self.insights_report = generate_insights(&self.workspace_root, 1).ok();
+            if let Ok(store) = IntentStore::open_readonly(&self.workspace_root) {
+                self.learnings = store.list_learnings(true).unwrap_or_default();
+            }
+            self.set_info("Showing Review Insights & Active Learnings");
+        } else {
+            self.set_info("Showing Review Issues");
+        }
+    }
+
+    pub fn open_add_learning_modal(&mut self) {
+        self.modal = ModalState::AddLearning(AddLearningForm::default());
+    }
+
+    pub fn submit_add_learning_form(&mut self) {
+        let ModalState::AddLearning(form) = &self.modal else {
+            return;
+        };
+        let pattern = form.pattern.trim().to_string();
+        let rationale = form.rationale.trim().to_string();
+        let path_glob = form.path_glob.trim().to_string();
+        let res = IntentStore::open(&self.workspace_root).and_then(|s| {
+            s.add_learning(CreateLearningInput {
+                path_glob,
+                pattern,
+                rationale,
+                source_finding_id: None,
+            })
+        });
+        if self.run_action(res, "Failed adding learning", |rule| {
+            format!("Saved mute rule `{}`", rule.id)
+        }) {
+            self.modal = ModalState::None;
+        }
+    }
+
+    pub fn deactivate_selected_learning(&mut self) {
+        let Some(rule) = self.selected_learning_ref().cloned() else {
+            self.set_error("No active learning rule selected.");
+            return;
+        };
+        let res =
+            IntentStore::open(&self.workspace_root).and_then(|s| s.deactivate_learning(&rule.id));
+        self.run_action(res, "Failed removing learning", |r| {
+            format!("Removed mute rule `{}`", r.id)
         });
     }
 
@@ -697,6 +1272,90 @@ impl App {
         });
     }
 
+    pub fn toggle_doctor_garden(&mut self) {
+        if self.auditing_garden {
+            self.set_info("Garden audit is already running...");
+            return;
+        }
+        self.doctor_garden = !self.doctor_garden;
+        let garden = self.doctor_garden;
+        let ws = self.workspace_root.clone();
+        let tx = self.doctor_tx.clone();
+        self.auditing_garden = true;
+        self.set_info(if garden {
+            "Running deep doctor --garden audit..."
+        } else {
+            "Running standard doctor hygiene audit..."
+        });
+        std::thread::spawn(move || {
+            let res = doctor_check_with_options(&ws, DoctorOptions { garden })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn toggle_pr_walkthrough(&mut self) {
+        self.pr_with_walkthrough = !self.pr_with_walkthrough;
+        let tid = self.selected_task_ref().map(|t| t.id.clone());
+        self.pr_preview = pr_bundle_with_walkthrough(
+            &self.workspace_root,
+            tid.as_deref(),
+            None,
+            self.pr_with_walkthrough,
+        )
+        .ok();
+        self.detail_scroll = 0;
+        self.set_info(if self.pr_with_walkthrough {
+            "PR summary includes code review walkthrough"
+        } else {
+            "PR summary uses concise Outcome/Verification/Risk only"
+        });
+    }
+
+    pub fn export_pr_bundle(&mut self) {
+        let tid = self.selected_task_ref().map(|t| t.id.clone());
+        match pr_bundle_with_walkthrough(
+            &self.workspace_root,
+            tid.as_deref(),
+            None,
+            self.pr_with_walkthrough,
+        ) {
+            Ok(bundle) => {
+                let rel = ".anvil/pr-bundle-latest.md";
+                if let Err(e) = write_safe_under_root(
+                    &self.workspace_root,
+                    Path::new(rel),
+                    bundle.markdown.as_bytes(),
+                    true,
+                ) {
+                    self.set_error(format!("Failed saving PR bundle: {e}"));
+                    return;
+                }
+                let copied = try_copy_to_clipboard(&bundle.markdown);
+                self.pr_preview = Some(bundle);
+                self.set_info(if copied {
+                    format!("Saved PR summary to {rel} and copied to clipboard")
+                } else {
+                    format!("Saved PR summary to {rel}")
+                });
+            }
+            Err(e) => self.set_error(format!("PR bundle failed: {e}")),
+        }
+    }
+
+    pub fn copy_preview_to_clipboard(&mut self) {
+        let ModalState::PromptPreview(prev) = &self.modal else {
+            return;
+        };
+        if try_copy_to_clipboard(&prev.content) {
+            self.set_info("Copied preview content to clipboard");
+        } else if let Some(ref p) = prev.saved_path {
+            self.set_info(format!("Clipboard unavailable; read saved file at {p}"));
+        } else {
+            self.set_info("Clipboard copy unavailable in this environment");
+        }
+    }
+
     pub fn issue_git_override(&mut self) {
         let res = issue_override_token(&self.workspace_root, 120);
         self.run_action(res, "Failed unlocking Git safety", |tok| {
@@ -727,13 +1386,7 @@ impl App {
         } else {
             Some(TaskMode::ReadOnly)
         };
-        let owned_paths: Vec<String> = form
-            .owned_paths
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let owned_paths = split_csv_globs(&form.owned_paths);
 
         let res = IntentStore::open(&self.workspace_root).and_then(|s| {
             s.create_task(CreateTaskInput {
@@ -781,7 +1434,6 @@ impl App {
         });
     }
 
-    /// Opens the request-changes modal for the selected task.
     pub fn open_request_changes_modal(&mut self) {
         let Some(task) = self.selected_task_ref() else {
             self.set_error("No task selected.");
@@ -793,7 +1445,6 @@ impl App {
         };
     }
 
-    /// Submits human feedback and hands the task back to the agent (`NeedsAgent`).
     pub fn submit_request_changes(&mut self) {
         let ModalState::RequestChanges { task_id, note } = &self.modal else {
             return;
@@ -830,7 +1481,6 @@ impl App {
         !has_policy && !has_legacy
     }
 
-    /// Initializes starter `anvil.json`, `.gitignore`, Git hooks, and refreshes.
     pub fn init_workspace_in_tui(&mut self) {
         let exe = std::env::current_exe().ok();
         match init_workspace_with_options(
@@ -880,6 +1530,52 @@ impl App {
     }
 }
 
+fn step_index(idx: &mut usize, len: usize, delta: isize) -> bool {
+    let next = idx.saturating_add_signed(delta);
+    if delta < 0 && *idx > 0 || delta > 0 && next < len {
+        *idx = next;
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn scroll_by(scroll: &mut u16, delta: isize) {
+    if delta >= 0 {
+        *scroll = scroll.saturating_add(delta as u16);
+    } else {
+        *scroll = scroll.saturating_sub(delta.unsigned_abs() as u16);
+    }
+}
+
+fn split_csv_globs(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn try_copy_to_clipboard(text: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut child) = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            return child.wait().is_ok_and(|s| s.success());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = text;
+    false
+}
+
 pub(crate) fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
     if count == 1 { singular } else { plural }
 }
@@ -910,7 +1606,6 @@ pub(crate) fn task_mode_label(mode: TaskMode) -> &'static str {
     }
 }
 
-/// Converts low-level `GitError` scope/policy failures into plain-English UI alerts.
 fn format_lease_violation(err: GitError) -> String {
     match err {
         GitError::PathLeaseViolation {

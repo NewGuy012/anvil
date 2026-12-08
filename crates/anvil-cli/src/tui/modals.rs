@@ -387,7 +387,9 @@ pub enum ReviewRunnerChoice {
 impl ReviewRunnerChoice {
     pub fn label(&self) -> String {
         match self {
-            ReviewRunnerChoice::ConfiguredPanel => "Configured panel_agents (.anvil/worker.json)".to_string(),
+            ReviewRunnerChoice::ConfiguredPanel => {
+                "Configured panel_agents (.anvil/worker.json)".to_string()
+            }
             ReviewRunnerChoice::QueueAndPack => "Queue + Pack Prompt (Antigravity)".to_string(),
             ReviewRunnerChoice::Preset(name) => format!("CLI runner: {name}"),
         }
@@ -643,10 +645,12 @@ impl InteractiveForm for OpenFindingForm {
     fn cycle_field(&mut self, idx: usize, forward: bool) {
         match idx {
             0 => {
-                self.severity_idx = cycle_index(self.severity_idx, FINDING_SEVERITIES.len(), forward);
+                self.severity_idx =
+                    cycle_index(self.severity_idx, FINDING_SEVERITIES.len(), forward);
             }
             1 => {
-                self.category_idx = cycle_index(self.category_idx, FINDING_CATEGORIES.len(), forward);
+                self.category_idx =
+                    cycle_index(self.category_idx, FINDING_CATEGORIES.len(), forward);
             }
             _ => {}
         }

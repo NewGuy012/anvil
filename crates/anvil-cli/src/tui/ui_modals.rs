@@ -169,7 +169,10 @@ fn render_confirm_prune_modal(frame: &mut Frame<'_>, items: &[String]) {
         ));
     }
     lines.push(Line::from(""));
-    lines.push(action_hints_line(&[("y / Enter", "Prune"), ("n / Esc", "Cancel")]));
+    lines.push(action_hints_line(&[
+        ("y / Enter", "Prune"),
+        ("n / Esc", "Cancel"),
+    ]));
     render_modal_box(frame, 64, 44, "Prune Stale Workspaces?", WARN_FG, lines);
 }
 
@@ -178,8 +181,18 @@ fn render_new_task_modal(frame: &mut Frame<'_>, form: &NewTaskForm) {
         form_hint_line(),
         Line::from(""),
         field_line(form.active, 0, "Title", &form.title),
-        field_line(form.active, 1, "Size / Risk", format!("<{}>", form.tier_label())),
-        field_line(form.active, 2, "Edit Access", format!("<{}>", form.mode_label())),
+        field_line(
+            form.active,
+            1,
+            "Size / Risk",
+            format!("<{}>", form.tier_label()),
+        ),
+        field_line(
+            form.active,
+            2,
+            "Edit Access",
+            format!("<{}>", form.mode_label()),
+        ),
         field_line(form.active, 3, "Allowed Files", &form.owned_paths),
         styled_line(
             "  Optional comma-separated paths, e.g. src/**, tests/** (blank = any file)",
@@ -233,7 +246,12 @@ fn render_claim_task_modal(frame: &mut Frame<'_>, form: &ClaimTaskForm) {
         Line::from(""),
         field_line(form.active, 0, "Action", format!("<{mode_label}>")),
         field_line(form.active, 1, "Actor", &form.actor),
-        field_line(form.active, 2, "Lease TTL", format!("<{}s>", form.ttl_secs())),
+        field_line(
+            form.active,
+            2,
+            "Lease TTL",
+            format!("<{}s>", form.ttl_secs()),
+        ),
     ];
     render_modal_box(frame, 66, 40, &title, INFO_FG, lines);
 }
@@ -242,7 +260,12 @@ fn render_ctx_pack_modal(frame: &mut Frame<'_>, form: &CtxPackForm) {
     let lines = vec![
         form_hint_line(),
         Line::from(""),
-        field_line(form.active, 0, "Scope Source", format!("<{}>", form.scope_label())),
+        field_line(
+            form.active,
+            0,
+            "Scope Source",
+            format!("<{}>", form.scope_label()),
+        ),
         field_line(form.active, 1, "Custom Globs", &form.custom_scope),
         field_line(
             form.active,
@@ -256,7 +279,14 @@ fn render_ctx_pack_modal(frame: &mut Frame<'_>, form: &CtxPackForm) {
             TEXT_MUTED,
         ),
     ];
-    render_modal_box(frame, 74, 44, "Preview AST Context (ctx pack)", INFO_FG, lines);
+    render_modal_box(
+        frame,
+        74,
+        44,
+        "Preview AST Context (ctx pack)",
+        INFO_FG,
+        lines,
+    );
 }
 
 fn render_verify_options_modal(frame: &mut Frame<'_>, form: &VerifyOptionsForm) {
@@ -265,10 +295,30 @@ fn render_verify_options_modal(frame: &mut Frame<'_>, form: &VerifyOptionsForm) 
         form_hint_line(),
         Line::from(""),
         field_line(form.active, 0, "Profile", format!("<{}>", form.profile)),
-        field_line(form.active, 1, "Language", format!("<{}>", form.lang_label())),
-        field_line(form.active, 2, "Scan All Tests", yes_no(form.scan_all_tests)),
-        field_line(form.active, 3, "Scan All Policy", yes_no(form.scan_all_policy)),
-        field_line(form.active, 4, "Update Baselines", yes_no(form.update_baselines)),
+        field_line(
+            form.active,
+            1,
+            "Language",
+            format!("<{}>", form.lang_label()),
+        ),
+        field_line(
+            form.active,
+            2,
+            "Scan All Tests",
+            yes_no(form.scan_all_tests),
+        ),
+        field_line(
+            form.active,
+            3,
+            "Scan All Policy",
+            yes_no(form.scan_all_policy),
+        ),
+        field_line(
+            form.active,
+            4,
+            "Update Baselines",
+            yes_no(form.update_baselines),
+        ),
         field_line(
             form.active,
             5,
@@ -280,7 +330,14 @@ fn render_verify_options_modal(frame: &mut Frame<'_>, form: &VerifyOptionsForm) 
             },
         ),
     ];
-    render_modal_box(frame, 68, 52, "Verify Options (Enter runs checks)", INFO_FG, lines);
+    render_modal_box(
+        frame,
+        68,
+        52,
+        "Verify Options (Enter runs checks)",
+        INFO_FG,
+        lines,
+    );
 }
 
 fn render_run_review_modal(frame: &mut Frame<'_>, form: &RunReviewForm) {
@@ -292,9 +349,19 @@ fn render_run_review_modal(frame: &mut Frame<'_>, form: &RunReviewForm) {
     let lines = vec![
         form_hint_line(),
         Line::from(""),
-        field_line(form.active, 0, "Runner", format!("<{}>", form.runner().label())),
+        field_line(
+            form.active,
+            0,
+            "Runner",
+            format!("<{}>", form.runner().label()),
+        ),
         field_line(form.active, 1, "Diff Scope", scope),
-        field_line(form.active, 2, "Review Type", format!("<{}>", form.review_type())),
+        field_line(
+            form.active,
+            2,
+            "Review Type",
+            format!("<{}>", form.review_type()),
+        ),
         Line::from(""),
         styled_line(
             "  Queue + Pack saves .anvil/review-pack-latest.md for Antigravity /code-review.",
@@ -308,8 +375,18 @@ fn render_refine_modal(frame: &mut Frame<'_>, form: &RefineForm) {
     let lines = vec![
         form_hint_line(),
         Line::from(""),
-        field_line(form.active, 0, "Max Iterations", format!("<{}>", form.max_iters)),
-        field_line(form.active, 1, "Reviewer", format!("<{}>", form.backend_label())),
+        field_line(
+            form.active,
+            0,
+            "Max Iterations",
+            format!("<{}>", form.max_iters),
+        ),
+        field_line(
+            form.active,
+            1,
+            "Reviewer",
+            format!("<{}>", form.backend_label()),
+        ),
         field_line(form.active, 2, "Fixer Command", &form.fixer_cmd),
         styled_line(
             "  Example: claude -p --dangerously-skip-permissions (reads prompt via stdin)",
@@ -394,10 +471,7 @@ fn render_hooks_modal(frame: &mut Frame<'_>, state: &HooksState) {
             "pre-commit + post-commit (lease + log)",
             state.status.core_installed(),
         ),
-        hook_row(
-            "pre-push (HEAD verification gate)",
-            state.status.pre_push,
-        ),
+        hook_row("pre-push (HEAD verification gate)", state.status.pre_push),
     ];
     let mut ls = ListState::default();
     ls.select(Some(state.selected));
@@ -443,7 +517,10 @@ fn render_toggles_modal(frame: &mut Frame<'_>, state: &TogglesState) {
         .map(|r| {
             let val_fg = if r.enabled_style { OK_FG } else { WARN_FG };
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{:<42}", r.label), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!("{:<42}", r.label),
+                    Style::default().fg(Color::White),
+                ),
                 Span::styled(format!("{:<24}", r.source), Style::default().fg(TEXT_MUTED)),
                 Span::styled(
                     r.value.clone(),
@@ -486,10 +563,7 @@ fn render_prompt_preview_modal(frame: &mut Frame<'_>, prev: &PromptPreviewModal)
     ])
     .split(inner);
 
-    frame.render_widget(
-        Paragraph::new(styled_line(&prev.subtitle, OK_FG)),
-        rows[0],
-    );
+    frame.render_widget(Paragraph::new(styled_line(&prev.subtitle, OK_FG)), rows[0]);
     let body_lines: Vec<Line<'static>> = prev
         .content
         .lines()

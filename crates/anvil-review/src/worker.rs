@@ -160,7 +160,10 @@ pub fn enqueue_and_pack_review(
         root,
         include_workdir,
         EnqueueReviewJobInput {
-            task_id: packet.task_id.clone().or_else(|| task_id.map(str::to_string)),
+            task_id: packet
+                .task_id
+                .clone()
+                .or_else(|| task_id.map(str::to_string)),
             commit_sha: None,
             base_ref: None,
             review_type: packet.review_type.clone(),

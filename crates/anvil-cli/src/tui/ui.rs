@@ -1366,7 +1366,12 @@ fn build_verify_decision_card(app: &App) -> DecisionCard {
             tone: VerdictTone::Warn,
             summary: "No checks have run for this task or workspace yet.".to_string(),
             secondary: Some(format!("Profile: {}", app.verify_opts.profile)),
-            actions: vec![("v", "Run checks"), ("p", "Profile"), ("O", "Options"), ("H", "Stop hook")],
+            actions: vec![
+                ("v", "Run checks"),
+                ("p", "Profile"),
+                ("O", "Options"),
+                ("H", "Stop hook"),
+            ],
         };
     };
 
@@ -1838,7 +1843,10 @@ fn render_insights_tab(frame: &mut Frame<'_>, app: &App, layout: TabLayout) {
                         Span::styled(format!("● {} ", r.id), Style::default().fg(INFO_FG)),
                         Span::styled(r.pattern.clone(), Style::default().fg(Color::White)),
                     ]),
-                    styled_line(format!("  {} · hits: {}", r.path_glob, r.hit_count), TEXT_MUTED),
+                    styled_line(
+                        format!("  {} · hits: {}", r.path_glob, r.hit_count),
+                        TEXT_MUTED,
+                    ),
                 ])
             })
             .collect()
@@ -2397,7 +2405,12 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ],
     };
 
-    let global_hints = &[("1-5", "Tabs"), ("T", "Toggles"), ("?", "Help"), ("q", "Quit")];
+    let global_hints = &[
+        ("1-5", "Tabs"),
+        ("T", "Toggles"),
+        ("?", "Help"),
+        ("q", "Quit"),
+    ];
     let right_line = action_hints_line(global_hints);
     let right_w = right_line.width() as u16;
     let bar = Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w)])

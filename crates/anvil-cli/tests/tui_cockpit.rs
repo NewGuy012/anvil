@@ -772,7 +772,10 @@ fn tui_exposes_manual_workflows_across_all_five_tabs() {
     // Tab 3: Profile [p], Stop hook [H], Verify Options [O].
     handle_key_event(&mut app, key(KeyCode::Char('3')));
     handle_key_event(&mut app, key(KeyCode::Char('p')));
-    assert_eq!(app.verify_opts.profile, anvil_intent::VerifyProfile::Release);
+    assert_eq!(
+        app.verify_opts.profile,
+        anvil_intent::VerifyProfile::Release
+    );
     handle_key_event(&mut app, key(KeyCode::Char('H')));
     assert_eq!(
         anvil_intent::load_repo_policy(root)
@@ -883,7 +886,10 @@ fn tui_exposes_manual_workflows_across_all_five_tabs() {
     assert!(!app.banner_is_error, "{}", app.banner_message);
     assert!(
         store
-            .list_review_jobs(Some("MAN-1"), Some(anvil_intent::ReviewJobStatus::Completed))
+            .list_review_jobs(
+                Some("MAN-1"),
+                Some(anvil_intent::ReviewJobStatus::Completed)
+            )
             .unwrap()
             .iter()
             .any(|j| j.summary_md.as_deref() == Some("Async mock review clean"))
@@ -963,7 +969,10 @@ fn tui_toggles_modal_updates_all_inactive_features_safely() {
     handle_key_event(&mut app, key(KeyCode::Char('T')));
     terminal.draw(|f| ui::render(f, &app)).unwrap();
     let txt = buffer_text(&terminal);
-    assert!(txt.contains("Automation & Inactive Feature Toggles"), "{txt}");
+    assert!(
+        txt.contains("Automation & Inactive Feature Toggles"),
+        "{txt}"
+    );
 
     // Row 0: Stop hook mode (policy -> verify).
     handle_key_event(&mut app, key(KeyCode::Char(' ')));
@@ -1003,7 +1012,11 @@ fn tui_toggles_modal_updates_all_inactive_features_safely() {
     // Row 8: .anvil/worker.json auto_run_worker -> true.
     handle_key_event(&mut app, key(KeyCode::Down));
     handle_key_event(&mut app, key(KeyCode::Char(' ')));
-    assert!(anvil_intent::load_worker_config(root).unwrap().auto_run_worker);
+    assert!(
+        anvil_intent::load_worker_config(root)
+            .unwrap()
+            .auto_run_worker
+    );
 
     // Row 9: panel_agents claude -> added.
     handle_key_event(&mut app, key(KeyCode::Down));
@@ -1034,7 +1047,11 @@ fn tui_toggles_modal_updates_all_inactive_features_safely() {
     let mcp_val: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(root.join(".agents/mcp_config.json")).unwrap())
             .unwrap();
-    assert!(mcp_val["mcpServers"]["anvil-readonly"].get("disabled").is_none());
+    assert!(
+        mcp_val["mcpServers"]["anvil-readonly"]
+            .get("disabled")
+            .is_none()
+    );
 
     // Row 17: Global Plugin MCP -> enabled inside plugin_dir_override.
     handle_key_event(&mut app, key(KeyCode::Down)); // row 16 (anvil-reviewer)

@@ -9,9 +9,7 @@ use serde_json::Value;
 use crate::error::{IntentError, Result};
 use crate::glob::GlobMatcher;
 use crate::model::define_str_enum;
-use crate::store::{
-    validate_rel_path_syntax, validate_task_id, write_safe_under_root,
-};
+use crate::store::{validate_rel_path_syntax, validate_task_id, write_safe_under_root};
 
 pub const MAX_POLICY_BYTES: usize = 64_000;
 pub const MAX_WORKER_CONFIG_BYTES: usize = 24_000;
@@ -558,7 +556,12 @@ where
         .map_err(|e| IntentError::InvalidInput(format!("failed serializing anvil.json: {e}")))?;
     out.push('\n');
     let validated = parse_repo_policy_str(&out)?;
-    write_safe_under_root(workspace_root, Path::new("anvil.json"), out.as_bytes(), false)?;
+    write_safe_under_root(
+        workspace_root,
+        Path::new("anvil.json"),
+        out.as_bytes(),
+        false,
+    )?;
     Ok(validated)
 }
 

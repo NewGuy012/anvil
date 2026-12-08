@@ -70,11 +70,7 @@ pub fn set_review_auto_enqueue(workspace_root: &Path, enabled: bool) -> Result<R
             None => format!("---\nauto_enqueue_on_commit: {enabled}\n---\n{raw}"),
             Some((fm, body)) => {
                 let updated_fm = update_frontmatter_bool(fm, "auto_enqueue_on_commit", enabled)?;
-                let sep = if updated_fm.ends_with('\n') {
-                    ""
-                } else {
-                    "\n"
-                };
+                let sep = if updated_fm.ends_with('\n') { "" } else { "\n" };
                 format!("---\n{updated_fm}{sep}---\n{body}")
             }
         },

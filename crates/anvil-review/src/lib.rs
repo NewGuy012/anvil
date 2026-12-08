@@ -19,7 +19,8 @@ pub use compact::{
 };
 pub use config::{
     AgentBackendSpec, CustomReviewType, ReviewConfig, WorkerConfig, lens_instructions,
-    load_review_config, load_worker_config, parse_review_md, resolve_lenses, set_review_auto_enqueue,
+    load_review_config, load_worker_config, parse_review_md, resolve_lenses,
+    set_review_auto_enqueue,
 };
 pub use doctor::{
     DoctorIssue, DoctorOptions, DoctorReport, GardenAudit, GardenViolation, IssueLevel,

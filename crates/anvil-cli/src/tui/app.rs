@@ -14,8 +14,7 @@ use anvil_intent::{
     AnvilStats, AttentionState, CreateLearningInput, CreateTaskInput, Finding, FindingComment,
     FindingStatus, IntentEvent, IntentStore, LearningRule, ListTasksFilter, OpenFindingInput,
     RepoPolicy, ReviewJob, StopHookMode, Task, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
-    WorkerConfig, load_repo_policy, load_worker_config, update_repo_policy,
-    write_safe_under_root,
+    WorkerConfig, load_repo_policy, load_worker_config, update_repo_policy, write_safe_under_root,
 };
 use anvil_review::{
     DoctorOptions, DoctorReport, InitOptions, InsightsReport, PrBundle, RefineReport, ReviewConfig,
@@ -327,11 +326,9 @@ impl App {
 
     pub fn refresh_heavy(&mut self, task_id: Option<&str>) {
         if !self.auditing_garden && !self.doctor_garden {
-            self.doctor_report = doctor_check_with_options(
-                &self.workspace_root,
-                DoctorOptions { garden: false },
-            )
-            .ok();
+            self.doctor_report =
+                doctor_check_with_options(&self.workspace_root, DoctorOptions { garden: false })
+                    .ok();
         }
         self.pr_preview = pr_bundle_with_walkthrough(
             &self.workspace_root,
@@ -397,7 +394,10 @@ impl App {
             match res {
                 Ok(rep) => {
                     let status = if rep.clean {
-                        format!("Refine `{}` passed in {} iter(s)", rep.task_id, rep.iterations)
+                        format!(
+                            "Refine `{}` passed in {} iter(s)",
+                            rep.task_id, rep.iterations
+                        )
                     } else if let Some(ref reason) = rep.breaker_reason {
                         reason.clone()
                     } else {
@@ -705,7 +705,8 @@ impl App {
             return;
         };
         if form.sweep_only || form.task_id.is_none() {
-            let res = IntentStore::open(&self.workspace_root).and_then(|s| s.sweep_expired_claims());
+            let res =
+                IntentStore::open(&self.workspace_root).and_then(|s| s.sweep_expired_claims());
             if self.run_action(res, "Failed sweeping claims", |swept| {
                 format!("Swept {} expired claim(s)", swept.len())
             }) {
@@ -886,10 +887,8 @@ impl App {
     }
 
     pub fn open_run_review_modal(&mut self) {
-        self.modal = ModalState::RunReview(RunReviewForm::new(
-            &self.worker_config,
-            &self.review_config,
-        ));
+        self.modal =
+            ModalState::RunReview(RunReviewForm::new(&self.worker_config, &self.review_config));
     }
 
     pub fn submit_run_review_form(&mut self) {
@@ -998,7 +997,9 @@ impl App {
         let tx = self.refine_tx.clone();
         self.refining = true;
         self.modal = ModalState::None;
-        self.set_info(format!("Running refine loop on `{task_id}` (max {max_iters})..."));
+        self.set_info(format!(
+            "Running refine loop on `{task_id}` (max {max_iters})..."
+        ));
 
         std::thread::spawn(move || {
             let res = refine_task(&ws, &task_id, max_iters, &fixer_cmd, backend.as_deref())
@@ -1295,8 +1296,8 @@ impl App {
             "Running standard doctor hygiene audit..."
         });
         std::thread::spawn(move || {
-            let res = doctor_check_with_options(&ws, DoctorOptions { garden })
-                .map_err(|e| e.to_string());
+            let res =
+                doctor_check_with_options(&ws, DoctorOptions { garden }).map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
     }

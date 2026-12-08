@@ -23,7 +23,7 @@ pub use guard::{
     active_override_token, check_git_command, check_shell_command_for_git, execute_git_guard,
     issue_override_token,
 };
-pub use hooks::{hooks_install, hooks_uninstall};
+pub use hooks::{HooksStatus, hooks_configure, hooks_install, hooks_status, hooks_uninstall};
 pub use worktree::{
     LeaseMatcher, WorktreeLease, audit_markdown_and_governance, audit_snapshot_against_lease,
     audit_worktree_leases, check_path_lease, find_lease_for_path, get_lease, resolve_task_root,

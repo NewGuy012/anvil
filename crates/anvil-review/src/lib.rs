@@ -19,7 +19,7 @@ pub use compact::{
 };
 pub use config::{
     AgentBackendSpec, CustomReviewType, ReviewConfig, WorkerConfig, lens_instructions,
-    load_review_config, load_worker_config, parse_review_md, resolve_lenses,
+    load_review_config, load_worker_config, parse_review_md, resolve_lenses, set_review_auto_enqueue,
 };
 pub use doctor::{
     DoctorIssue, DoctorOptions, DoctorReport, GardenAudit, GardenViolation, IssueLevel,
@@ -45,5 +45,6 @@ pub use insights::{
 pub use packet::{ReviewPackOptions, ReviewPacket, build_review_packet};
 pub use pr::{PrBundle, ReviewWalkthroughSummary, pr_bundle, pr_bundle_with_walkthrough};
 pub use worker::{
-    RefineReport, WorkerRunResult, enqueue_commit_review, refine_task, run_review_job,
+    QueuedReviewPacket, RefineReport, RunReviewOptions, WorkerRunResult, enqueue_and_pack_review,
+    enqueue_commit_review, refine_task, run_review_job, run_review_job_with_options,
 };

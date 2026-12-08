@@ -10,11 +10,12 @@ use anvil_intent::{
 };
 use anvil_review::{
     CompactActionKind, IngestReviewInput, InitOptions, ReviewPackOptions, apply_finding_patch,
-    build_review_packet, compact_findings, doctor_check, enqueue_commit_review, finding_comment,
-    finding_comment_list, finding_list, finding_open, finding_resolve, generate_insights,
-    ingest_review_output, init_workspace, init_workspace_with_options, load_review_config,
-    parse_review_md, pr_bundle, pr_bundle_with_walkthrough, promote_wontfix_to_learning,
-    refine_task, run_review_job, task_close,
+    build_review_packet, compact_findings, doctor_check, enqueue_and_pack_review,
+    enqueue_commit_review, finding_comment, finding_comment_list, finding_list, finding_open,
+    finding_resolve, generate_insights, ingest_review_output, init_workspace,
+    init_workspace_with_options, load_review_config, parse_review_md, pr_bundle,
+    pr_bundle_with_walkthrough, promote_wontfix_to_learning, refine_task, run_review_job,
+    set_review_auto_enqueue, task_close,
 };
 use tempfile::TempDir;
 
@@ -1574,4 +1575,70 @@ fn guideline_checks_structured_findings_and_human_formatter_roundtrip() {
             .outcome
             .contains("[FAIL] REVIEW.md: Robustness & security")
     );
+}
+
+#[test]
+fn set_review_auto_enqueue_and_enqueue_and_pack_review_work_across_formats() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "user.name", "Test"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "init"]);
+
+    let cfg0 = set_review_auto_enqueue(root, true).unwrap();
+    assert!(cfg0.auto_enqueue_on_commit);
+
+    fs::write(
+        root.join("REVIEW.md"),
+        "---\nauto_enqueue_on_commit: false\nmin_severity: medium\n---\n# Policy\n- Keep pure.\n",
+    )
+    .unwrap();
+    let cfg1 = set_review_auto_enqueue(root, true).unwrap();
+    assert!(cfg1.auto_enqueue_on_commit);
+    assert_eq!(cfg1.min_severity, FindingSeverity::Medium);
+    let raw_yaml = fs::read_to_string(root.join("REVIEW.md")).unwrap();
+    assert!(raw_yaml.contains("# Policy"));
+    assert!(raw_yaml.contains("- Keep pure."));
+
+    fs::write(
+        root.join("REVIEW.md"),
+        "---\n{\"auto_enqueue_on_commit\":true,\"min_severity\":\"high\"}\n---\n# JSON Policy\n",
+    )
+    .unwrap();
+    let cfg2 = set_review_auto_enqueue(root, false).unwrap();
+    assert!(!cfg2.auto_enqueue_on_commit);
+    assert_eq!(cfg2.min_severity, FindingSeverity::High);
+    assert!(
+        fs::read_to_string(root.join("REVIEW.md"))
+            .unwrap()
+            .contains("# JSON Policy")
+    );
+
+    let store = IntentStore::open(root).unwrap();
+    let task = store
+        .create_task(CreateTaskInput {
+            id: Some("ANV-PACK-1".to_string()),
+            title: "Pack test".to_string(),
+            description: String::new(),
+            tier: Some(TaskTier::Standard),
+            mode: Some(TaskMode::Implement),
+            acceptance_criteria: vec![],
+            owned_paths: vec!["src/**".to_string()],
+        })
+        .unwrap();
+
+    fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 2 }\n").unwrap();
+    let packed = enqueue_and_pack_review(root, Some(&task.id), Some("security"), true).unwrap();
+    assert_eq!(packed.job.status, ReviewJobStatus::Pending);
+    assert_eq!(packed.job.review_type, "security");
+    assert_eq!(packed.job.agent_backend.as_deref(), Some("antigravity"));
+    assert_eq!(
+        packed.job.prompt_hash.as_deref(),
+        Some(packed.packet.prompt_hash.as_str())
+    );
+    assert!(packed.packet.prompt.contains("security"));
 }

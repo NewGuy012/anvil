@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub use anvil_intent::{AgentBackendSpec, VerifyCommandSpec, WorkerConfig, load_worker_config};
-use anvil_intent::{FindingConfidence, FindingSeverity, TaskTier, read_bounded_file};
+use anvil_intent::{
+    FindingConfidence, FindingSeverity, TaskTier, read_bounded_file, write_safe_under_root,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -57,6 +59,71 @@ pub fn load_review_config(workspace_root: &Path) -> Result<(ReviewConfig, Option
     };
 
     parse_review_md(&content)
+}
+
+/// Toggles `auto_enqueue_on_commit` in `REVIEW.md` frontmatter while preserving comments and Markdown body.
+pub fn set_review_auto_enqueue(workspace_root: &Path, enabled: bool) -> Result<ReviewConfig> {
+    let review_md_path = workspace_root.join("REVIEW.md");
+    let updated = match read_bounded_file(&review_md_path, MAX_REVIEW_MD_BYTES, "REVIEW.md")? {
+        None => format!("---\nauto_enqueue_on_commit: {enabled}\n---\n"),
+        Some(raw) => match split_frontmatter(&raw).map_err(ReviewError::InvalidInput)? {
+            None => format!("---\nauto_enqueue_on_commit: {enabled}\n---\n{raw}"),
+            Some((fm, body)) => {
+                let updated_fm = update_frontmatter_bool(fm, "auto_enqueue_on_commit", enabled)?;
+                let sep = if updated_fm.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                format!("---\n{updated_fm}{sep}---\n{body}")
+            }
+        },
+    };
+    let (cfg, _) = parse_review_md(&updated)?;
+    write_safe_under_root(
+        workspace_root,
+        Path::new("REVIEW.md"),
+        updated.as_bytes(),
+        false,
+    )?;
+    Ok(cfg)
+}
+
+fn update_frontmatter_bool(fm: &str, key: &str, value: bool) -> Result<String> {
+    let trimmed = fm.trim();
+    if trimmed.starts_with('{') {
+        let mut obj: Value = serde_json::from_str(trimmed).map_err(|e| {
+            ReviewError::InvalidInput(format!("invalid REVIEW.md JSON config: {e}"))
+        })?;
+        let map = obj.as_object_mut().ok_or_else(|| {
+            ReviewError::InvalidInput("REVIEW.md JSON frontmatter must be an object".to_string())
+        })?;
+        map.insert(key.to_string(), Value::Bool(value));
+        return serde_json::to_string_pretty(&obj).map_err(|e| {
+            ReviewError::InvalidInput(format!("failed serializing REVIEW.md JSON config: {e}"))
+        });
+    }
+
+    let mut replaced = false;
+    let mut lines = Vec::new();
+    for raw_line in fm.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if !line.starts_with([' ', '\t'])
+            && !line.trim().is_empty()
+            && !line.trim_start().starts_with('#')
+            && let Ok((k, _)) = parse_yaml_kv_line(line)
+            && k == key
+        {
+            lines.push(format!("{key}: {value}"));
+            replaced = true;
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    if !replaced {
+        lines.insert(0, format!("{key}: {value}"));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// Parses `REVIEW.md` with optional `---` frontmatter (JSON or YAML subset) and Markdown body.

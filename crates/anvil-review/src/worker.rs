@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anvil_git::{audit_worktree_leases, resolve_task_root, try_head_sha};
 use anvil_intent::{
     AttentionState, DEFAULT_MAX_OUTPUT_BYTES, EnqueueReviewJobInput, IntentStore, ProcessRequest,
-    ReviewJob, ReviewJobStatus, ReviewVerdict, run_command_bounded,
+    ReviewJob, ReviewJobStatus, ReviewVerdict, builtin_agent_preset, run_command_bounded,
 };
 use anvil_verify::{VerifyOptions, verify_run};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use crate::compact::compact_findings;
 use crate::config::{AgentBackendSpec, load_review_config, load_worker_config};
 use crate::error::{Result, ReviewError};
 use crate::ingest::{IngestReviewInput, ReviewIngestReport, ingest_review_output};
-use crate::packet::{ReviewPackOptions, build_review_packet};
+use crate::packet::{ReviewPackOptions, ReviewPacket, build_review_packet};
 
 /// Result returned when executing a review job via configured CLI backends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +97,81 @@ pub fn enqueue_commit_review(
     Ok(Some(job))
 }
 
+/// Options for triggering a headless or panel AI code review job.
+#[derive(Debug, Clone, Default)]
+pub struct RunReviewOptions {
+    pub job_id: Option<String>,
+    pub task_id: Option<String>,
+    pub backend_override: Option<String>,
+    pub review_type: Option<String>,
+    pub include_workdir: bool,
+}
+
+/// Enqueued review job paired with its packed AST-aware Antigravity review prompt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedReviewPacket {
+    pub job: ReviewJob,
+    pub packet: ReviewPacket,
+}
+
+fn enqueue_task_review_job(
+    store: &IntentStore,
+    root: &Path,
+    include_workdir: bool,
+    mut input: EnqueueReviewJobInput,
+) -> Result<ReviewJob> {
+    let resolved_task = store.resolve_active_task(input.task_id.as_deref())?;
+    let tid = input.task_id.take().or_else(|| resolved_task.map(|t| t.id));
+    let target_root = resolve_task_root(root, tid.as_deref());
+    let sha = if include_workdir {
+        None
+    } else {
+        try_head_sha(&target_root)?
+    };
+    input.task_id = tid.clone();
+    input.commit_sha = sha;
+    let job = store.enqueue_review_job(input)?;
+    store.supersede_pending_reviews(tid.as_deref(), Some(&job.id))?;
+    Ok(job)
+}
+
+/// Enqueues a pending `ReviewJob` for Antigravity and builds the corresponding AST-enriched review prompt.
+pub fn enqueue_and_pack_review(
+    workspace_root: impl AsRef<Path>,
+    task_id: Option<&str>,
+    review_type: Option<&str>,
+    include_workdir: bool,
+) -> Result<QueuedReviewPacket> {
+    let root = workspace_root.as_ref();
+    let packet = build_review_packet(
+        root,
+        ReviewPackOptions {
+            task_id: task_id.map(str::to_string),
+            commit_sha: None,
+            base_ref: None,
+            review_type: review_type.map(str::to_string),
+            include_workdir,
+            max_bytes: None,
+        },
+    )?;
+    let store = IntentStore::open(root)?;
+    let job = enqueue_task_review_job(
+        &store,
+        root,
+        include_workdir,
+        EnqueueReviewJobInput {
+            task_id: packet.task_id.clone().or_else(|| task_id.map(str::to_string)),
+            commit_sha: None,
+            base_ref: None,
+            review_type: packet.review_type.clone(),
+            panel_models: vec!["antigravity".to_string()],
+            agent_backend: Some("antigravity".to_string()),
+            prompt_hash: Some(packet.prompt_hash.clone()),
+        },
+    )?;
+    Ok(QueuedReviewPacket { job, packet })
+}
+
 /// Executes a pending (or new) review job across configured CLI agent runners and ingests the synthesized result.
 pub fn run_review_job(
     workspace_root: impl AsRef<Path>,
@@ -105,41 +180,62 @@ pub fn run_review_job(
     backend_override: Option<&str>,
     include_workdir: bool,
 ) -> Result<WorkerRunResult> {
+    run_review_job_with_options(
+        workspace_root,
+        RunReviewOptions {
+            job_id: job_id.map(str::to_string),
+            task_id: task_id.map(str::to_string),
+            backend_override: backend_override.map(str::to_string),
+            review_type: None,
+            include_workdir,
+        },
+    )
+}
+
+/// Executes a review job with explicit review type and runner options.
+pub fn run_review_job_with_options(
+    workspace_root: impl AsRef<Path>,
+    opts: RunReviewOptions,
+) -> Result<WorkerRunResult> {
     let root = workspace_root.as_ref();
     let store = IntentStore::open(root)?;
     let worker_cfg = load_worker_config(root)?;
+    let task_id = opts.task_id.as_deref();
+    let backend_override = opts.backend_override.as_deref();
+    let include_workdir = opts.include_workdir;
 
-    let job = match job_id {
+    let job = match opts.job_id.as_deref() {
         Some(id) => store.get_review_job(id)?,
         None => {
-            if let Some(pending) = store
-                .list_review_jobs(task_id, Some(ReviewJobStatus::Pending))?
-                .into_iter()
-                .next()
+            if opts.review_type.is_none()
+                && let Some(pending) = store
+                    .list_review_jobs(task_id, Some(ReviewJobStatus::Pending))?
+                    .into_iter()
+                    .next()
             {
                 pending
             } else {
-                let resolved_task = store.resolve_active_task(task_id)?;
-                let tid = task_id
-                    .map(str::to_string)
-                    .or_else(|| resolved_task.map(|t| t.id));
-                let target_root = resolve_task_root(root, tid.as_deref());
-                let sha = if include_workdir {
-                    None
-                } else {
-                    try_head_sha(&target_root)?
-                };
-                let (review_type, panel_models, agent_backend) =
+                let (default_type, panel_models, agent_backend) =
                     review_job_defaults(&worker_cfg.panel_agents, backend_override);
-                store.enqueue_review_job(EnqueueReviewJobInput {
-                    task_id: tid,
-                    commit_sha: sha,
-                    base_ref: None,
-                    review_type,
-                    panel_models,
-                    agent_backend,
-                    prompt_hash: None,
-                })?
+                let review_type = opts
+                    .review_type
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(default_type);
+                enqueue_task_review_job(
+                    &store,
+                    root,
+                    include_workdir,
+                    EnqueueReviewJobInput {
+                        task_id: task_id.map(str::to_string),
+                        commit_sha: None,
+                        base_ref: None,
+                        review_type,
+                        panel_models,
+                        agent_backend,
+                        prompt_hash: None,
+                    },
+                )?
             }
         }
     };
@@ -375,7 +471,7 @@ fn select_backends(
         if let Some(found) = configured.iter().find(|b| b.name == trimmed) {
             return Ok(vec![found.clone()]);
         }
-        if let Some(builtin) = builtin_backend_preset(trimmed) {
+        if let Some(builtin) = builtin_agent_preset(trimmed) {
             return Ok(vec![builtin]);
         }
         return Err(ReviewError::InvalidInput(format!(
@@ -388,42 +484,6 @@ fn select_backends(
         ));
     }
     Ok(configured.to_vec())
-}
-
-fn builtin_backend_preset(name: &str) -> Option<AgentBackendSpec> {
-    match name {
-        "claude" => Some(AgentBackendSpec {
-            name: "claude".to_string(),
-            command: "claude".to_string(),
-            args: vec![
-                "-p".to_string(),
-                "--output-format".to_string(),
-                "text".to_string(),
-            ],
-            model: Some("claude".to_string()),
-            timeout_secs: Some(180),
-        }),
-        "gemini" => Some(AgentBackendSpec {
-            name: "gemini".to_string(),
-            command: "gemini".to_string(),
-            args: vec!["-p".to_string(), "-".to_string()],
-            model: Some("gemini".to_string()),
-            timeout_secs: Some(180),
-        }),
-        "codex" => Some(AgentBackendSpec {
-            name: "codex".to_string(),
-            command: "codex".to_string(),
-            args: vec![
-                "exec".to_string(),
-                "--sandbox".to_string(),
-                "read-only".to_string(),
-                "-".to_string(),
-            ],
-            model: Some("codex".to_string()),
-            timeout_secs: Some(180),
-        }),
-        _ => None,
-    }
 }
 
 fn invoke_agent_cli(spec: &AgentBackendSpec, cwd: &Path, prompt: &str) -> Result<String> {

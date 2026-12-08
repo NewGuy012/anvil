@@ -1137,3 +1137,63 @@ fn stop_hook_policy_and_safe_io_shell_primitives() {
         );
     }
 }
+
+#[test]
+fn update_repo_policy_and_save_worker_config_preserve_sections_and_validate() {
+    use anvil_intent::{
+        StopHookMode, VerifyProfile, WorkerConfig, builtin_agent_preset, load_repo_policy,
+        load_worker_config, save_worker_config, update_repo_policy,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    assert!(update_repo_policy(root, |_| Ok(())).is_err());
+
+    let initial = r#"{
+  "markdown_guard": { "enabled": true, "allow_new_globs": ["README.md"], "governance_paths": [] },
+  "features": {
+    "core": { "description": "Core", "paths": ["src/**"], "entry_points": [], "user_flows": [] }
+  }
+}
+"#;
+    std::fs::write(root.join("anvil.json"), initial).unwrap();
+
+    let updated = update_repo_policy(root, |p| {
+        p.stop_hook.mode = StopHookMode::Verify;
+        p.stop_hook.profile = VerifyProfile::Release;
+        p.comment_guard.forbid_inline_comments = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(updated.stop_hook.mode, StopHookMode::Verify);
+    assert_eq!(updated.stop_hook.profile, VerifyProfile::Release);
+    assert!(updated.comment_guard.forbid_inline_comments);
+
+    let raw_after = std::fs::read_to_string(root.join("anvil.json")).unwrap();
+    let parsed_val: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+    assert!(parsed_val["features"]["core"].get("verify_steps").is_none());
+    assert_eq!(
+        load_repo_policy(root).unwrap().unwrap().stop_hook.mode,
+        StopHookMode::Verify
+    );
+
+    assert!(
+        update_repo_policy(root, |p| {
+            p.stop_hook.max_retries = 9;
+            Ok(())
+        })
+        .is_err()
+    );
+
+    let worker = WorkerConfig {
+        auto_run_worker: true,
+        panel_agents: vec![builtin_agent_preset("claude").expect("claude preset")],
+        ..Default::default()
+    };
+    save_worker_config(root, &worker).unwrap();
+    let loaded = load_worker_config(root).unwrap();
+    assert!(loaded.auto_run_worker);
+    assert_eq!(loaded.panel_agents.len(), 1);
+    assert_eq!(loaded.panel_agents[0].name, "claude");
+}

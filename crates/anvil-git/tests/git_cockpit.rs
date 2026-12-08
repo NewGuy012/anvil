@@ -5,9 +5,9 @@ use std::process::Command;
 use anvil_git::{
     DiffHunk, GitError, GuardDecision, GuardExecOutcome, apply_line_patch, audit_worktree_leases,
     check_git_command, check_path_lease, compute_commit_diff, compute_lines_blake3,
-    compute_merge_base_diff, diff_changed_line_ranges, execute_git_guard, hooks_install,
-    hooks_uninstall, issue_override_token, read_lines_slice, worktree_close, worktree_exec,
-    worktree_list, worktree_open, worktree_prune,
+    compute_merge_base_diff, diff_changed_line_ranges, execute_git_guard, hooks_configure,
+    hooks_install, hooks_status, hooks_uninstall, issue_override_token, read_lines_slice,
+    worktree_close, worktree_exec, worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{CreateTaskInput, IntentStore, TaskMode, TaskTier};
 use tempfile::TempDir;
@@ -746,4 +746,37 @@ fn shell_git_guard_and_fast_lease_lookup_behave_accurately() {
         .expect("lease matched");
     assert_eq!(found.0.task_id, "ANV-L1");
     assert_eq!(found.1, "src/new.rs");
+}
+
+#[test]
+fn hooks_configure_toggles_core_and_pre_push_independently_while_preserving_user_hooks() {
+    let dir = init_test_repo();
+    let root = dir.path();
+
+    let pre_push = root.join(".git/hooks/pre-push");
+    fs::write(&pre_push, "#!/bin/sh\necho user-pre-push\n").unwrap();
+
+    let s0 = hooks_status(root).unwrap();
+    assert!(!s0.core_installed());
+    assert!(!s0.pre_push);
+
+    let s1 = hooks_configure(root, None, true, true).unwrap();
+    assert!(s1.pre_commit);
+    assert!(s1.post_commit);
+    assert!(s1.pre_push);
+    let pre_push_raw = fs::read_to_string(&pre_push).unwrap();
+    assert!(pre_push_raw.contains("echo user-pre-push"));
+    assert!(pre_push_raw.contains("anvil-managed-hook"));
+
+    let s2 = hooks_configure(root, None, true, false).unwrap();
+    assert!(s2.core_installed());
+    assert!(!s2.pre_push);
+    let pre_push_after = fs::read_to_string(&pre_push).unwrap();
+    assert!(pre_push_after.contains("echo user-pre-push"));
+    assert!(!pre_push_after.contains("anvil-managed-hook"));
+
+    let s3 = hooks_configure(root, None, false, false).unwrap();
+    assert!(!s3.pre_commit);
+    assert!(!s3.post_commit);
+    assert!(!s3.pre_push);
 }

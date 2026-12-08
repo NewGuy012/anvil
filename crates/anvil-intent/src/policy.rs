@@ -9,7 +9,9 @@ use serde_json::Value;
 use crate::error::{IntentError, Result};
 use crate::glob::GlobMatcher;
 use crate::model::define_str_enum;
-use crate::store::{validate_rel_path_syntax, validate_task_id};
+use crate::store::{
+    validate_rel_path_syntax, validate_task_id, write_safe_under_root,
+};
 
 pub const MAX_POLICY_BYTES: usize = 64_000;
 pub const MAX_WORKER_CONFIG_BYTES: usize = 24_000;
@@ -382,13 +384,47 @@ pub fn load_worker_config(workspace_root: &Path) -> Result<WorkerConfig> {
     Ok(WorkerConfig::default())
 }
 
-fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
-    let Some(raw) = read_bounded_file(path, MAX_WORKER_CONFIG_BYTES, "worker config")? else {
-        return Ok(None);
-    };
-    let cfg = serde_json::from_str::<WorkerConfig>(&raw).map_err(|e| {
-        IntentError::InvalidInput(format!("invalid worker config '{}': {e}", path.display()))
-    })?;
+pub const BUILTIN_AGENT_PRESET_NAMES: &[&str] = &["claude", "gemini", "codex"];
+
+/// Returns a built-in headless CLI runner specification for `claude`, `gemini`, or `codex`.
+pub fn builtin_agent_preset(name: &str) -> Option<AgentBackendSpec> {
+    match name {
+        "claude" => Some(AgentBackendSpec {
+            name: "claude".to_string(),
+            command: "claude".to_string(),
+            args: vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+            ],
+            model: Some("claude".to_string()),
+            timeout_secs: Some(180),
+        }),
+        "gemini" => Some(AgentBackendSpec {
+            name: "gemini".to_string(),
+            command: "gemini".to_string(),
+            args: vec!["-p".to_string(), "-".to_string()],
+            model: Some("gemini".to_string()),
+            timeout_secs: Some(180),
+        }),
+        "codex" => Some(AgentBackendSpec {
+            name: "codex".to_string(),
+            command: "codex".to_string(),
+            args: vec![
+                "exec".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+                "-".to_string(),
+            ],
+            model: Some("codex".to_string()),
+            timeout_secs: Some(180),
+        }),
+        _ => None,
+    }
+}
+
+/// Validates executable runner and verification command entries in a `WorkerConfig`.
+pub fn validate_worker_config(cfg: &WorkerConfig, label: &str) -> Result<()> {
     for (idx, spec) in cfg.panel_agents.iter().enumerate() {
         if spec.name.trim().is_empty()
             || spec.command.trim().is_empty()
@@ -399,8 +435,7 @@ fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
             || spec.timeout_secs == Some(0)
         {
             return Err(IntentError::InvalidInput(format!(
-                "panel_agents[{idx}] in '{}' must have non-empty name/command without NUL bytes and non-zero timeout_secs",
-                path.display()
+                "panel_agents[{idx}] in '{label}' must have non-empty name/command without NUL bytes and non-zero timeout_secs"
             )));
         }
     }
@@ -411,11 +446,36 @@ fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
             || spec.timeout_secs == Some(0)
         {
             return Err(IntentError::InvalidInput(format!(
-                "verify_commands['{name}'] in '{}' must specify a non-empty command argv without NUL bytes and non-zero timeout_secs",
-                path.display()
+                "verify_commands['{name}'] in '{label}' must specify a non-empty command argv without NUL bytes and non-zero timeout_secs"
             )));
         }
     }
+    Ok(())
+}
+
+/// Validates and atomically writes `.anvil/worker.json` inside `workspace_root`.
+pub fn save_worker_config(workspace_root: &Path, cfg: &WorkerConfig) -> Result<()> {
+    validate_worker_config(cfg, ".anvil/worker.json")?;
+    let mut raw = serde_json::to_string_pretty(cfg)
+        .map_err(|e| IntentError::InvalidInput(format!("failed serializing worker config: {e}")))?;
+    raw.push('\n');
+    write_safe_under_root(
+        workspace_root,
+        Path::new(".anvil/worker.json"),
+        raw.as_bytes(),
+        true,
+    )?;
+    Ok(())
+}
+
+fn read_worker_config_file(path: &Path) -> Result<Option<WorkerConfig>> {
+    let Some(raw) = read_bounded_file(path, MAX_WORKER_CONFIG_BYTES, "worker config")? else {
+        return Ok(None);
+    };
+    let cfg = serde_json::from_str::<WorkerConfig>(&raw).map_err(|e| {
+        IntentError::InvalidInput(format!("invalid worker config '{}': {e}", path.display()))
+    })?;
+    validate_worker_config(&cfg, &path.display().to_string())?;
     Ok(Some(cfg))
 }
 
@@ -427,6 +487,79 @@ pub fn load_repo_policy(workspace_root: &Path) -> Result<Option<RepoPolicy>> {
     };
     let policy = parse_repo_policy_str(&raw)?;
     Ok(Some(policy))
+}
+
+/// Applies a validated declarative mutation to `anvil.json` while preserving untouched sections.
+pub fn update_repo_policy<F>(workspace_root: &Path, mutate: F) -> Result<RepoPolicy>
+where
+    F: FnOnce(&mut RepoPolicy) -> Result<()>,
+{
+    let path = workspace_root.join("anvil.json");
+    let Some(raw) = read_bounded_file(&path, MAX_POLICY_BYTES, "anvil.json")? else {
+        return Err(IntentError::InvalidInput(
+            "anvil.json not found; initialize repo (`anvil init` or [I]) first".to_string(),
+        ));
+    };
+    let mut val: Value = serde_json::from_str(&raw)
+        .map_err(|e| IntentError::InvalidInput(format!("invalid anvil.json: {e}")))?;
+    reject_exec_keys_in_repo_policy(&val)?;
+    let before = parse_repo_policy_str(&raw)?;
+    let mut after = before.clone();
+    mutate(&mut after)?;
+    validate_repo_policy(&after)?;
+
+    let obj = val.as_object_mut().ok_or_else(|| {
+        IntentError::InvalidInput("anvil.json root must be a JSON object".to_string())
+    })?;
+    if after.markdown_guard != before.markdown_guard {
+        obj.insert(
+            "markdown_guard".to_string(),
+            serde_json::to_value(&after.markdown_guard)?,
+        );
+    }
+    if after.comment_guard != before.comment_guard {
+        obj.insert(
+            "comment_guard".to_string(),
+            serde_json::to_value(&after.comment_guard)?,
+        );
+    }
+    if after.structural_rules != before.structural_rules {
+        obj.insert(
+            "structural_rules".to_string(),
+            serde_json::to_value(&after.structural_rules)?,
+        );
+    }
+    if after.verify_steps != before.verify_steps {
+        obj.insert(
+            "verify_steps".to_string(),
+            serde_json::to_value(&after.verify_steps)?,
+        );
+    }
+    if after.features != before.features {
+        obj.insert(
+            "features".to_string(),
+            serde_json::to_value(&after.features)?,
+        );
+    }
+    if after.trust_zones != before.trust_zones {
+        obj.insert(
+            "trust_zones".to_string(),
+            serde_json::to_value(&after.trust_zones)?,
+        );
+    }
+    if after.stop_hook != before.stop_hook {
+        obj.insert(
+            "stop_hook".to_string(),
+            serde_json::to_value(&after.stop_hook)?,
+        );
+    }
+
+    let mut out = serde_json::to_string_pretty(&val)
+        .map_err(|e| IntentError::InvalidInput(format!("failed serializing anvil.json: {e}")))?;
+    out.push('\n');
+    let validated = parse_repo_policy_str(&out)?;
+    write_safe_under_root(workspace_root, Path::new("anvil.json"), out.as_bytes(), false)?;
+    Ok(validated)
 }
 
 /// Parses and validates `anvil.json` content, rejecting executable command keys.

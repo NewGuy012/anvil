@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anvil_cli::{
-    hook::{run_pre_tool_use_hook, run_stop_hook},
+    hook::{explain_pre_tool_use, run_pre_tool_use_hook, run_stop_hook},
     plugin::{plugin_install, plugin_status, plugin_uninstall},
     read_stdin_bounded,
     statusline::render_statusline,
@@ -11,14 +11,14 @@ use anvil_cli::{
 use anvil_ctx::{PackOptions, ctx_fence, ctx_pack};
 use anvil_git::{
     GuardExecOutcome, OVERRIDE_ENV_VAR, audit_worktree_leases, check_path_lease, execute_git_guard,
-    git_health_metrics, hooks_install, hooks_uninstall, issue_override_token, worktree_close,
-    worktree_exec, worktree_list, worktree_open, worktree_prune,
+    git_health_metrics, hooks_install, hooks_uninstall, issue_override_token, resolve_task_root,
+    worktree_close, worktree_exec, worktree_list, worktree_open, worktree_prune,
 };
 use anvil_intent::{
     AnvilStats, AttentionState, CreateLearningInput, CreateTaskInput, FindingCategory,
     FindingConfidence, FindingSeverity, FindingStatus, IntentStore, ListTasksFilter,
-    OpenFindingInput, ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
-    VerifyProfile, merge_feature_paths,
+    OpenFindingInput, RepoPolicy, ReviewJobStatus, TaskMode, TaskStatus, TaskTier, UpdateTaskInput,
+    VerifyProfile, load_repo_policy, merge_feature_paths, validate_safe_token, validate_task_id,
 };
 use anvil_mcp::{AnvilMcpServer, McpAccessMode};
 use anvil_review::{
@@ -30,7 +30,7 @@ use anvil_review::{
     init_workspace_with_options, load_finding_detail, load_worker_config,
     pr_bundle_with_walkthrough, refine_task, run_review_job, task_close,
 };
-use anvil_verify::{VerifyOptions, verify_run, verify_status};
+use anvil_verify::{FastLintReport, VerifyOptions, lint_diff_fast, verify_run, verify_status};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
@@ -117,6 +117,19 @@ enum Commands {
         /// Inspect persisted stamp validity without re-running checks.
         #[arg(long)]
         status_only: bool,
+        /// Run fast single-pass diff policy and AST anti-tautology lints without toolchains or .anvil/ writes.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "status_only",
+                "package",
+                "lang",
+                "update_baselines",
+                "scan_all_tests",
+                "scan_all_policy",
+            ]
+        )]
+        fast: bool,
     },
 
     /// Manage SARIF-lite adversarial review findings.
@@ -248,6 +261,19 @@ enum HookCmd {
     PreToolUse,
     /// Handle Antigravity Stop events (fast <200ms policy/AST check or opt-in verify gate).
     Stop,
+    /// Dry-run PreToolUse guardrails for a shell command or file path without piping stdin JSON.
+    #[command(group(clap::ArgGroup::new("target").required(true).multiple(false)))]
+    Explain {
+        /// Shell command to inspect with Anvil Git Guard.
+        #[arg(long, group = "target")]
+        cmd: Option<String>,
+        /// File path to inspect with Anvil Lease, Governance, Markdown, and Path guards.
+        #[arg(long, group = "target")]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON instead of a one-line summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -855,27 +881,64 @@ fn run() -> Result<ExitCode> {
             scan_all_tests,
             scan_all_policy,
             status_only,
+            fast,
         } => {
-            let report = if status_only {
-                verify_status(ws, task.as_deref())?
-            } else {
-                verify_run(
+            if fast {
+                if let Some(ref tid) = task {
+                    validate_task_id(tid)?;
+                }
+                if let Some(ref base) = base_ref {
+                    validate_safe_token("base_ref", base)?;
+                }
+                let target_root = resolve_task_root(ws, task.as_deref());
+                let policy = match load_repo_policy(&target_root)? {
+                    Some(p) => p,
+                    None if target_root != *ws => load_repo_policy(ws)?.unwrap_or_default(),
+                    None => RepoPolicy::default(),
+                };
+                let report = lint_diff_fast(
                     ws,
-                    VerifyOptions {
-                        task_id: task,
-                        package,
-                        lang,
-                        base_ref,
-                        profile,
-                        update_baselines,
-                        scan_all_tests,
-                        scan_all_policy,
-                    },
-                )?
-            };
-            print_json(&report)?;
-            if !report.clean_stamp {
-                return Ok(ExitCode::FAILURE);
+                    &target_root,
+                    &policy,
+                    task.as_deref(),
+                    base_ref.as_deref(),
+                )?;
+                #[derive(serde::Serialize)]
+                struct FastVerifyOutput<'a> {
+                    clean: bool,
+                    #[serde(flatten)]
+                    report: &'a FastLintReport,
+                }
+                let clean = report.is_clean();
+                print_json(&FastVerifyOutput {
+                    clean,
+                    report: &report,
+                })?;
+                if !clean {
+                    return Ok(ExitCode::FAILURE);
+                }
+            } else {
+                let report = if status_only {
+                    verify_status(ws, task.as_deref())?
+                } else {
+                    verify_run(
+                        ws,
+                        VerifyOptions {
+                            task_id: task,
+                            package,
+                            lang,
+                            base_ref,
+                            profile,
+                            update_baselines,
+                            scan_all_tests,
+                            scan_all_policy,
+                        },
+                    )?
+                };
+                print_json(&report)?;
+                if !report.clean_stamp {
+                    return Ok(ExitCode::FAILURE);
+                }
             }
         }
         Commands::Finding { action } => match action {
@@ -1359,6 +1422,15 @@ fn run() -> Result<ExitCode> {
                 if json {
                     print_json(&report)?;
                 } else if report.installed {
+                    let hook_state = if !report.hooks_configured {
+                        "missing"
+                    } else if !report.hooks_healthy {
+                        "broken (missing binary or invalid hooks.json)"
+                    } else if !report.hook_bin_matches_current {
+                        "stale (differs from current binary; run `anvil plugin install` to refresh)"
+                    } else {
+                        "ok"
+                    };
                     println!(
                         "anvil plugin: installed (v{}, current binary v{}) at {}",
                         report.installed_version.as_deref().unwrap_or("unknown"),
@@ -1366,8 +1438,8 @@ fn run() -> Result<ExitCode> {
                         report.plugin_dir
                     );
                     println!(
-                        "  hooks={} mcp={} skills=[{}]",
-                        report.hooks_configured,
+                        "  hooks={hook_state} hook_bin={} mcp={} skills=[{}]",
+                        report.hook_bin.as_deref().unwrap_or("none"),
                         report.mcp_enabled,
                         report.skills.join(", ")
                     );
@@ -1395,6 +1467,16 @@ fn run() -> Result<ExitCode> {
             }
             HookCmd::Stop => {
                 println!("{}", run_stop_hook(ws)?);
+            }
+            HookCmd::Explain { cmd, path, json } => {
+                let out = explain_pre_tool_use(ws, cmd.as_deref(), path.as_deref())?;
+                if json {
+                    print_json(&out)?;
+                } else if let Some(reason) = out.reason {
+                    println!("{}: {reason}", out.decision);
+                } else {
+                    println!("{}", out.decision);
+                }
             }
         },
     }
@@ -1465,5 +1547,14 @@ mod tests {
             }
             other => panic!("expected Init command, got {other:?}"),
         }
+
+        assert!(Cli::try_parse_from(["anvil", "verify", "--fast"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "verify", "--fast", "--status-only"]).is_err());
+        assert!(Cli::try_parse_from(["anvil", "hook", "explain"]).is_err());
+        assert!(
+            Cli::try_parse_from(["anvil", "hook", "explain", "--cmd", "ls", "--path", "a"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["anvil", "hook", "explain", "--cmd", "git status"]).is_ok());
     }
 }

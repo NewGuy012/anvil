@@ -47,7 +47,7 @@ This installs the Antigravity plugin under `~/.gemini/config/plugins/anvil/` wit
 
 - **Destructive Git protection everywhere:** Commands like `git reset`, `clean`, `stash`, `--amend`, or force/delete `push` pause for one-click approval. Safe commands (`status`, `diff`, `log`, `add`, `commit`) pass right through.
 - **3 on-demand slash commands:** Run `/verify`, `/code-review`, and `/pr-bundle` whenever you want them, with zero MCP context overhead.
-- **Manage anytime:** Check or remove the plugin with `anvil plugin status` or `anvil plugin uninstall`, or toggle it in Antigravity Customizations. *(Upgrading from an older per-repo setup? Delete any legacy `.agents/hooks.json` so hooks don't fire twice.)*
+- **Manage anytime:** Check plugin/hook binary health or remove the plugin with `anvil plugin status` or `anvil plugin uninstall`, or toggle it in Antigravity Customizations. *(Upgrading from an older per-repo setup? `anvil doctor` flags any legacy `.agents/hooks.json` so hooks don't fire twice.)*
 
 ### 2. Optional: Add project rules to a repo
 

@@ -32,7 +32,12 @@ pub struct PluginStatusReport {
     pub plugin_dir: String,
     pub installed_version: Option<String>,
     pub current_version: String,
+    pub current_bin: Option<String>,
     pub hooks_configured: bool,
+    pub hook_bin: Option<String>,
+    pub hook_bin_exists: bool,
+    pub hook_bin_matches_current: bool,
+    pub hooks_healthy: bool,
     pub mcp_enabled: bool,
     pub skills: Vec<String>,
 }
@@ -184,40 +189,177 @@ pub fn plugin_install(
     })
 }
 
+#[derive(Default)]
+struct HooksHealth {
+    configured: bool,
+    hook_bin: Option<String>,
+    bin_exists: bool,
+    bin_matches_current: bool,
+    healthy: bool,
+}
+
+fn unquote_first_posix_token(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut tok = String::new();
+    let mut chars = trimmed.chars();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            break;
+        }
+        match c {
+            '\'' => loop {
+                match chars.next() {
+                    Some('\'') => break,
+                    Some(ch) => tok.push(ch),
+                    None => return None,
+                }
+            },
+            '"' => loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some('\\') => match chars.next() {
+                        Some(esc @ ('"' | '\\' | '$' | '`')) => tok.push(esc),
+                        Some(other) => {
+                            tok.push('\\');
+                            tok.push(other);
+                        }
+                        None => return None,
+                    },
+                    Some(ch) => tok.push(ch),
+                    None => return None,
+                }
+            },
+            '\\' => {
+                tok.push(chars.next()?);
+            }
+            other => tok.push(other),
+        }
+    }
+    (!tok.is_empty()).then_some(tok)
+}
+
+fn binary_exists(bin: &str) -> bool {
+    if bin.is_empty() || bin.contains('\0') {
+        return false;
+    }
+    if bin.contains(['/', '\\']) {
+        return fs::metadata(Path::new(bin)).is_ok_and(|m| m.is_file());
+    }
+    env::var_os("PATH")
+        .map(|paths| {
+            env::split_paths(&paths)
+                .any(|dir| fs::metadata(dir.join(bin)).is_ok_and(|m| m.is_file()))
+        })
+        .unwrap_or(false)
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn inspect_hooks_health(hooks_path: &Path, current_bin: Option<&Path>) -> HooksHealth {
+    let Ok(Some(raw)) = read_bounded_file(hooks_path, 64 * 1024, "hooks.json") else {
+        return HooksHealth::default();
+    };
+    let mut health = HooksHealth {
+        configured: true,
+        ..Default::default()
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return health;
+    };
+    let Some(guard) = val.get("anvil-guard").and_then(Value::as_object) else {
+        return health;
+    };
+
+    let mut commands = Vec::new();
+    let mut pre_count = 0usize;
+    if let Some(pre) = guard.get("PreToolUse").and_then(Value::as_array) {
+        for matcher in pre {
+            let Some(hooks) = matcher.get("hooks").and_then(Value::as_array) else {
+                return health;
+            };
+            for h in hooks {
+                let Some(cmd) = h.get("command").and_then(Value::as_str) else {
+                    return health;
+                };
+                pre_count += 1;
+                commands.push(cmd);
+            }
+        }
+    }
+    let mut stop_count = 0usize;
+    if let Some(stop) = guard.get("Stop").and_then(Value::as_array) {
+        for h in stop {
+            let Some(cmd) = h.get("command").and_then(Value::as_str) else {
+                return health;
+            };
+            stop_count += 1;
+            commands.push(cmd);
+        }
+    }
+    if pre_count == 0 || stop_count == 0 {
+        return health;
+    }
+
+    let mut bins = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        match unquote_first_posix_token(cmd) {
+            Some(b) => bins.push(b),
+            None => return health,
+        }
+    }
+    let first = &bins[0];
+    let all_same = bins.iter().all(|b| b == first);
+    health.hook_bin = Some(first.clone());
+    health.bin_exists = bins.iter().all(|b| binary_exists(b));
+    health.bin_matches_current =
+        all_same && current_bin.is_some_and(|cur| paths_match(Path::new(first), cur));
+    health.healthy = all_same && health.bin_exists;
+    health
+}
+
 /// Inspects the installation status of the global Antigravity `anvil` plugin.
 pub fn plugin_status(override_dir: Option<&Path>) -> Result<PluginStatusReport> {
     let dir = resolve_plugin_dir(override_dir)?;
     let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let current_bin_path = resolve_anvil_binary(None).ok();
+    let current_bin = current_bin_path.as_ref().map(|p| p.display().to_string());
+    let not_installed = || PluginStatusReport {
+        installed: false,
+        plugin_dir: dir.display().to_string(),
+        installed_version: None,
+        current_version: current_version.clone(),
+        current_bin: current_bin.clone(),
+        hooks_configured: false,
+        hook_bin: None,
+        hook_bin_exists: false,
+        hook_bin_matches_current: false,
+        hooks_healthy: false,
+        mcp_enabled: false,
+        skills: Vec::new(),
+    };
+
     if reject_if_symlink(&dir, "plugin directory")?.is_none() || !dir.is_dir() {
-        return Ok(PluginStatusReport {
-            installed: false,
-            plugin_dir: dir.display().to_string(),
-            installed_version: None,
-            current_version,
-            hooks_configured: false,
-            mcp_enabled: false,
-            skills: Vec::new(),
-        });
+        return Ok(not_installed());
     }
 
     let manifest_raw = read_bounded_file(&dir.join("plugin.json"), 64 * 1024, "plugin.json")?;
     let Some(raw) = manifest_raw else {
-        return Ok(PluginStatusReport {
-            installed: false,
-            plugin_dir: dir.display().to_string(),
-            installed_version: None,
-            current_version,
-            hooks_configured: false,
-            mcp_enabled: false,
-            skills: Vec::new(),
-        });
+        return Ok(not_installed());
     };
     let parsed: Value = serde_json::from_str(&raw).context("invalid plugin.json")?;
     let installed_version = parsed
         .get("version")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let hooks_configured = dir.join("hooks.json").is_file();
+    let hooks = inspect_hooks_health(&dir.join("hooks.json"), current_bin_path.as_deref());
     let mcp_enabled = dir.join("mcp_config.json").is_file();
 
     let mut skills = Vec::new();
@@ -237,7 +379,12 @@ pub fn plugin_status(override_dir: Option<&Path>) -> Result<PluginStatusReport> 
         plugin_dir: dir.display().to_string(),
         installed_version,
         current_version,
-        hooks_configured,
+        current_bin,
+        hooks_configured: hooks.configured,
+        hook_bin: hooks.hook_bin,
+        hook_bin_exists: hooks.bin_exists,
+        hook_bin_matches_current: hooks.bin_matches_current,
+        hooks_healthy: hooks.healthy,
         mcp_enabled,
         skills,
     })

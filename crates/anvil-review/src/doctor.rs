@@ -103,8 +103,16 @@ pub fn doctor_check_with_options(
     let mut always_on_tokens = 0usize;
 
     let has_policy = root.join("anvil.json").symlink_metadata().is_ok();
+    reject_if_symlink(&root.join(".agents"), ".agents directory")?;
     let has_agents_scaffold = root.join("AGENTS.md").symlink_metadata().is_ok()
-        || root.join(".agents").symlink_metadata().is_ok();
+        || [
+            ".agents/rules",
+            ".agents/skills",
+            ".agents/mcp_config.json",
+            ".agents/workflows",
+        ]
+        .iter()
+        .any(|p| root.join(p).symlink_metadata().is_ok());
 
     if has_agents_scaffold {
         check_agents_and_claude(
@@ -596,6 +604,15 @@ fn check_local_state(
             "legacy_review_config",
             ".anvil/review.json",
             "Legacy .anvil/review.json is deprecated and ignored; move settings into REVIEW.md frontmatter and delete .anvil/review.json",
+        );
+    }
+    if root.join(".agents/hooks.json").symlink_metadata().is_ok() {
+        push_issue(
+            warnings,
+            IssueLevel::Warning,
+            "legacy_hooks_config",
+            ".agents/hooks.json",
+            "Legacy .agents/hooks.json found; delete it and use the global plugin (`anvil plugin install`) so PreToolUse and Stop hooks do not fire twice",
         );
     }
     Ok(())

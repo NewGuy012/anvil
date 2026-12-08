@@ -126,6 +126,27 @@ fn read_hook_stdin() -> Result<String> {
     read_stdin_bounded(MAX_HOOK_STDIN_BYTES, "hook")
 }
 
+/// Dry-runs `PreToolUse` guardrails for a shell command (`cmd`) or file path (`path`).
+pub fn explain_pre_tool_use(
+    cli_workspace: &Path,
+    cmd: Option<&str>,
+    path: Option<&Path>,
+) -> Result<PreToolUseOutput> {
+    let resolved = resolve_session_workspace(cli_workspace, None, &[], None, None);
+    let cwd = if resolved.is_absolute() {
+        resolved
+    } else {
+        env::current_dir()
+            .map(|d| lexical_clean(&d.join(&resolved)))
+            .unwrap_or(resolved)
+    };
+    match (cmd, path) {
+        (Some(c), None) => Ok(eval_shell_command(&cwd, c)),
+        (None, Some(p)) => Ok(eval_write_path(&cwd, &p.to_string_lossy())),
+        _ => anyhow::bail!("specify exactly one of --cmd or --path"),
+    }
+}
+
 /// Evaluates an Antigravity `PreToolUse` JSON payload (fail-open on malformed payloads).
 pub fn evaluate_pre_tool_use(cli_workspace: &Path, stdin_json: &str) -> PreToolUseOutput {
     if stdin_json.trim().is_empty() {
@@ -170,9 +191,13 @@ fn eval_run_command(cwd: &Path, args: &Value) -> PreToolUseOutput {
             if p.is_absolute() { p } else { cwd.join(p) }
         })
         .unwrap_or_else(|| cwd.to_path_buf());
+    eval_shell_command(&effective_cwd, cmd_line)
+}
+
+fn eval_shell_command(cwd: &Path, cmd_line: &str) -> PreToolUseOutput {
     let override_token = env::var(OVERRIDE_ENV_VAR).ok();
 
-    match check_shell_command_for_git(&effective_cwd, cmd_line, override_token.as_deref()) {
+    match check_shell_command_for_git(cwd, cmd_line, override_token.as_deref()) {
         Ok(GuardDecision::Block(report)) => PreToolUseOutput::force_ask(format!(
             "Anvil Git Guard: {} (command: `{}`)",
             report.reason, report.command
@@ -189,6 +214,10 @@ fn eval_file_write(cwd: &Path, args: &Value) -> PreToolUseOutput {
     let Some(raw_path) = first_str_arg(args, &["Path", "TargetFile", "path", "file_path"]) else {
         return PreToolUseOutput::allow();
     };
+    eval_write_path(cwd, raw_path)
+}
+
+fn eval_write_path(cwd: &Path, raw_path: &str) -> PreToolUseOutput {
     let candidate = Path::new(raw_path);
     let abs_target = lexical_clean(&if candidate.is_absolute() {
         candidate.to_path_buf()

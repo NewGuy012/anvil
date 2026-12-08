@@ -794,6 +794,20 @@ fn init_workspace_installs_git_hooks_and_runs_doctor() {
     assert!(non_git.path().join("anvil.json").exists());
     assert!(!non_git.path().join(".agents").exists());
 
+    // Legacy .agents/hooks.json in a lean anvil.json repo emits only legacy_hooks_config warning.
+    fs::create_dir_all(non_git.path().join(".agents")).unwrap();
+    fs::write(non_git.path().join(".agents/hooks.json"), "{}").unwrap();
+    let hooks_warn_doc = doctor_check(non_git.path()).unwrap();
+    assert!(!hooks_warn_doc.ok);
+    assert!(hooks_warn_doc.errors.is_empty());
+    assert!(
+        hooks_warn_doc
+            .warnings
+            .iter()
+            .any(|w| w.check == "legacy_hooks_config")
+    );
+    fs::remove_dir_all(non_git.path().join(".agents")).unwrap();
+
     // 2. Git repository respects `install_hooks: false`, then installs pre/post-commit by default.
     let repo = TempDir::new().unwrap();
     run_git(repo.path(), &["init"]);

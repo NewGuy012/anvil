@@ -840,6 +840,40 @@ fn hook_pre_tool_use_and_stop_end_to_end() {
         s3.get("decision").is_none(),
         "circuit breaker should allow stop: {s3}"
     );
+
+    // 3b. `anvil hook explain` and `anvil verify --fast` expose PreToolUse & Stop checks without `.anvil/`.
+    let exp_cmd_out = run_anvil_ok(
+        root,
+        &[
+            "hook",
+            "explain",
+            "--cmd",
+            "git reset --hard HEAD",
+            "--json",
+        ],
+    );
+    let exp_cmd: Value = serde_json::from_slice(&exp_cmd_out).unwrap();
+    assert_eq!(exp_cmd["decision"], "force_ask");
+
+    let exp_path_out = run_anvil_ok(root, &["hook", "explain", "--path", "PLAN.md"]);
+    let exp_path_txt = String::from_utf8_lossy(&exp_path_out);
+    assert!(exp_path_txt.starts_with("deny: Anvil Markdown Guard:"));
+
+    let fast_dirty = run_anvil(root, &["verify", "--fast"]);
+    assert!(!fast_dirty.status.success());
+    let fast_json: Value = serde_json::from_slice(&fast_dirty.stdout).unwrap();
+    assert_eq!(fast_json["clean"], false);
+    assert!(
+        fast_json["policy_violations"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|item| item["rule_id"] == "no-anyhow"))
+    );
+    assert!(!root.join(".anvil").exists());
+
+    fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let fast_clean_out = run_anvil_ok(root, &["verify", "--fast"]);
+    let fast_clean: Value = serde_json::from_slice(&fast_clean_out).unwrap();
+    assert_eq!(fast_clean["clean"], true);
     assert!(!root.join(".anvil").exists());
 
     // 4. Active worktree lease denies out-of-scope edits on PreToolUse.
@@ -916,6 +950,47 @@ fn plugin_install_status_and_uninstall_lifecycle() {
         "'/opt/my'\\''s/anvil' hook stop"
     );
 
+    // Missing `--anvil-bin` target reports broken hook health with extracted path.
+    let broken_st: Value = serde_json::from_slice(&run_anvil_ok(
+        tmp.path(),
+        &["plugin", "status", "--dir", &p_str, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(broken_st["hook_bin"], "/opt/my's/anvil");
+    assert_eq!(broken_st["hook_bin_exists"], false);
+    assert_eq!(broken_st["hook_bin_matches_current"], false);
+    assert_eq!(broken_st["hooks_healthy"], false);
+
+    // Existing non-current binary reports healthy hooks but stale binary mismatch.
+    let alt_bin = tmp.path().join("other-anvil");
+    fs::write(&alt_bin, b"#!/bin/sh\n").unwrap();
+    run_anvil_ok(
+        tmp.path(),
+        &[
+            "plugin",
+            "install",
+            "--dir",
+            &p_str,
+            "--anvil-bin",
+            &alt_bin.to_string_lossy(),
+            "--json",
+        ],
+    );
+    let stale_st: Value = serde_json::from_slice(&run_anvil_ok(
+        tmp.path(),
+        &["plugin", "status", "--dir", &p_str, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(stale_st["hook_bin_exists"], true);
+    assert_eq!(stale_st["hook_bin_matches_current"], false);
+    assert_eq!(stale_st["hooks_healthy"], true);
+    let stale_text = String::from_utf8_lossy(&run_anvil_ok(
+        tmp.path(),
+        &["plugin", "status", "--dir", &p_str],
+    ))
+    .into_owned();
+    assert!(stale_text.contains("hooks=stale"));
+
     // 2. `--with-mcp` adds mcp_config.json, and `status` reports installed state accurately.
     run_anvil_ok(
         tmp.path(),
@@ -926,6 +1001,9 @@ fn plugin_install_status_and_uninstall_lifecycle() {
     let st: Value = serde_json::from_slice(&status_out).unwrap();
     assert_eq!(st["installed"], true);
     assert_eq!(st["hooks_configured"], true);
+    assert_eq!(st["hook_bin_exists"], true);
+    assert_eq!(st["hook_bin_matches_current"], true);
+    assert_eq!(st["hooks_healthy"], true);
     assert_eq!(st["mcp_enabled"], true);
 
     // 3. Reinstall without `--with-mcp` cleans up stale mcp_config.json.

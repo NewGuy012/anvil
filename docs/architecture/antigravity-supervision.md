@@ -67,12 +67,13 @@ flowchart LR
 ```bash
 cargo install --path crates/anvil-cli
 anvil plugin install               # installs ~/.gemini/config/plugins/anvil/ (hooks + 3 skills, zero MCP)
-anvil plugin status                # inspect installed version, binary path, hooks, skills, MCP
+anvil plugin status                # inspect installed version, hook binary health/staleness, skills, MCP
 anvil plugin uninstall             # validates plugin.json ownership before removing directory
 ```
 
-- `anvil plugin install` writes `plugin.json`, `assets/anvil-logo.jpg`, `hooks.json` (`PreToolUse` for `run_command` and `edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content`, plus `Stop`), and `skills/{verify,code-review,pr-bundle}/SKILL.md` under `~/.gemini/config/plugins/anvil/`. It resolves and POSIX-quotes the canonical `anvil` executable path (`--anvil-bin` to override) so GUI/Electron Antigravity sessions work even when `~/.cargo/bin` is not in launchd's `$PATH`.
-- **Upgrading from per-repo `.agents/hooks.json`:** Remove any legacy `.agents/hooks.json` in repositories once the global plugin is installed so `PreToolUse` and `Stop` hooks do not run twice.
+- `anvil plugin install` writes `plugin.json`, `assets/anvil-logo.jpg`, `hooks.json` (`PreToolUse` for `run_command` and `edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content`, plus `Stop`), and `skills/{verify,code-review,pr-bundle}/SKILL.md` under `~/.gemini/config/plugins/anvil/`. It resolves and POSIX-quotes the canonical `anvil` executable path (`--anvil-bin` to override) so GUI/Electron Antigravity sessions work even when `~/.cargo/bin` is not in launchd's `$PATH`. `anvil plugin status` verifies that the embedded hook binary exists and matches the active `anvil` executable.
+- **Upgrading from per-repo `.agents/hooks.json`:** Remove any legacy `.agents/hooks.json` in repositories once the global plugin is installed so `PreToolUse` and `Stop` hooks do not run twice (`anvil doctor` flags legacy `.agents/hooks.json` with a `legacy_hooks_config` warning).
+- **Terminal dry-run & fast check:** Run `anvil hook explain --cmd "..."` or `--path "..."` to test `PreToolUse` guardrails without piping hook stdin JSON, and `anvil verify --fast` to run the `<200ms` single-pass policy/AST lint directly without Cargo or `.anvil/` writes.
 - **Native Antigravity hook responses:**
   - `PreToolUse` (`run_command`): **Anvil Git Guard** → inline `force_ask`.
   - `PreToolUse` (edit/write in `anvil.json`/`.anvil/` repos): **Anvil Governance Guard** → inline `force_ask` (`governance_paths`); **Anvil Markdown Guard**, **Anvil Lease Guard**, and **Anvil Path Guard** → immediate `deny`.

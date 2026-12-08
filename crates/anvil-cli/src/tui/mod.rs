@@ -75,6 +75,9 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) {
             if let Err(e) = app.refresh() {
                 app.set_error(format!("Refresh failed: {e}"));
             } else {
+                if app.doctor_garden {
+                    app.refresh_doctor_async();
+                }
                 app.set_info("Refreshed workspace state.");
             }
         }

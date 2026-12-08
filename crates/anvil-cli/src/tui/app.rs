@@ -326,12 +326,10 @@ impl App {
     }
 
     pub fn refresh_heavy(&mut self, task_id: Option<&str>) {
-        if !self.auditing_garden {
+        if !self.auditing_garden && !self.doctor_garden {
             self.doctor_report = doctor_check_with_options(
                 &self.workspace_root,
-                DoctorOptions {
-                    garden: self.doctor_garden,
-                },
+                DoctorOptions { garden: false },
             )
             .ok();
         }
@@ -1278,7 +1276,16 @@ impl App {
             return;
         }
         self.doctor_garden = !self.doctor_garden;
-        let garden = self.doctor_garden;
+        self.spawn_doctor_audit(self.doctor_garden);
+    }
+
+    pub fn refresh_doctor_async(&mut self) {
+        if !self.auditing_garden {
+            self.spawn_doctor_audit(self.doctor_garden);
+        }
+    }
+
+    fn spawn_doctor_audit(&mut self, garden: bool) {
         let ws = self.workspace_root.clone();
         let tx = self.doctor_tx.clone();
         self.auditing_garden = true;

@@ -101,6 +101,7 @@ Run `anvil --help` to explore all subcommands.
 
 ## Documentation
 
+- [Onboarding & High-Level Architecture](docs/architecture/onboarding.md) — Mental model, 7-crate dependency DAG, runtime flows, and contributor cheat sheet.
 - [Antigravity Plugin & Supervision Guide](docs/architecture/antigravity-supervision.md) — Hook lifecycle, global plugin setup, and `anvil ui` controls.
 - [Architecture Overview](docs/architecture/overview.md) — Crate layout, `.anvil/` storage, and plugin layout.
 - [Local AI Code Review Engine](docs/architecture/review-engine.md) — Review queues, panel synthesis, learnings, and refine loop.

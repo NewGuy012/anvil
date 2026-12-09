@@ -1,5 +1,7 @@
 # Anvil Architecture Overview
 
+> **New to the repo?** Start with the [Onboarding & High-Level Architecture](onboarding.md) guide for the mental model, crate dependency DAG, and runtime flow diagrams.
+
 `anvil` compiles to a single binary (`./target/release/anvil`) from a 7-crate workspace with zero C Git/YAML, async runtime, or external time/glob dependencies, providing a local CLI, optional TUI cockpit (`tui` feature, on by default), and synchronous stdio JSON-RPC 2.0 MCP server for Google Antigravity.
 
 ## Workspace Crate Boundaries
